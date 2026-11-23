@@ -749,6 +749,18 @@ def _run_embedding_split_eval(
     return metrics
 
 
+def _is_volume_config(config: DictConfig) -> bool:
+    """True for a `centered_volume` config.
+
+    Reads the key without requiring the rest of the config, so incomplete configs still
+    fail where they did before.
+    """
+    head = OmegaConf.select(
+        config, "model_config.head_configs.centered_volume", default=None
+    )
+    return head is not None
+
+
 def run_training(
     config: DictConfig,
     train_labels: Optional[List[sio.Labels]] = None,
@@ -770,7 +782,7 @@ def run_training(
     sleap_nn._use_training_rank(
         OmegaConf.select(config, "trainer_config.trainer_devices", default=None)
     )
-    if dry_run and get_model_type_from_cfg(config) == "centered_volume":
+    if dry_run and _is_volume_config(config):
         raise NotImplementedError(
             "--dry-run is not supported for `centered_volume` yet; train with a small "
             "trainer_config.max_epochs / train_steps_per_epoch instead."
@@ -788,7 +800,7 @@ def run_training(
     logger.info(f"Started training at: {start_timestamp}")
     logger.info(get_startup_info_string())
 
-    if get_model_type_from_cfg(config) == "centered_volume":
+    if _is_volume_config(config):
         # Multi-camera volumetric model: its own data and loop, and no 2D
         # post-training evaluation (its validation numbers are logged in training).
         from sleap_nn.training.volume import train_volume
