@@ -58,6 +58,7 @@ strictly into a plain model, and resuming puts it back.
 """
 
 import copy
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -201,6 +202,39 @@ def backbone_feature(backbone_outputs: Any) -> torch.Tensor:
         return backbone_outputs[-1]
     feat = backbone_outputs.get("last_tap")
     return backbone_outputs["middle_output"] if feat is None else feat
+
+
+def _pyramid_features(model: nn.Module, backbone_outputs: Any) -> List[torch.Tensor]:
+    """Return multi-scale pyramid features if ``model`` is a hierarchical DETR pyramid, else ``[backbone_feature]``."""
+    strides = getattr(getattr(model, "backbone", None), "level_strides", None)
+    if (
+        strides is not None
+        and len(strides) > 1
+        and isinstance(backbone_outputs, (list, tuple))
+        and len(backbone_outputs) == len(strides)
+    ):
+        return list(backbone_outputs)
+    return [backbone_feature(backbone_outputs)]
+
+
+@torch.no_grad()
+def _probe_pyramid_features(
+    model: nn.Module, size: int
+) -> List[Tuple[int, Tuple[int, int]]]:
+    """Channels and spatial sizes of each pyramid level (or single deepest feature) at ``size``."""
+    was_training = model.training
+    model.eval()
+    try:
+        in_ch = int(model.backbone_config.in_channels)
+        x = torch.zeros(1, in_ch, size, size)
+        if getattr(model, "model_type", None) == "bbox_detr":
+            bb = model.backbone(x)
+        else:
+            _, bb = model(x, return_backbone_outputs=True)
+    finally:
+        model.train(was_training)
+    feats = _pyramid_features(model, bb)
+    return [(int(f.shape[1]), tuple(f.shape[-2:])) for f in feats]
 
 
 def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
@@ -549,6 +583,8 @@ class BoxDistiller(Distiller):
         teacher_input_scale: float = 1.0,
         teacher_bf16: bool = True,
         projector: Optional[nn.Module] = None,
+        keypoint_map: Optional[List[int]] = None,
+        teacher_feat_levels: Optional[List[int]] = None,
     ):
         """Initialize from resolved settings (see `attach_distillation`)."""
         super().__init__(
@@ -571,20 +607,26 @@ class BoxDistiller(Distiller):
         self.class_map = [int(c) for c in class_map]
         self.target_encoder = target_encoder
         self.score_threshold = float(score_threshold)
+        self.keypoint_map = list(keypoint_map) if keypoint_map is not None else None
+        self.teacher_feat_levels = (
+            list(teacher_feat_levels) if teacher_feat_levels is not None else None
+        )
 
     @torch.no_grad()
-    def run_box_teacher(self, x: torch.Tensor) -> Tuple[List, Optional[torch.Tensor]]:
-        """The teacher's detections on ``x`` (in ``x``'s pixels) and its feature.
+    def run_box_teacher(self, x: torch.Tensor) -> Tuple[List, Optional[Any]]:
+        """The teacher's detections on ``x`` (in ``x``'s pixels) and its feature(s).
 
         The teacher reads ``x`` resampled by ``teacher_input_scale`` to a multiple
-        of its ``max_stride``; its boxes are scaled back to ``x``.
+        of its ``max_stride``; its boxes (and keypoints when enabled) are scaled
+        back to ``x``.
 
         Args:
             x: The student's normalized input ``(B, C, H, W)``.
 
         Returns:
-            ``([(boxes (n, 4), classes (n,)) per image], feature or None)``:
-            boxes in ``x`` pixels, classes as student category ids.
+            ``(detections, feature_or_list_or_None)``: boxes in ``x`` pixels,
+            classes as student category ids (plus keypoints & weights when
+            ``keypoint_map`` is set).
         """
         stride = _max_stride(self.teacher)
         h, w = x.shape[-2:]
@@ -602,23 +644,67 @@ class BoxDistiller(Distiller):
         if self.teacher_type == "bbox_centernet":
             raw = dict(raw)
             raw["BBoxCenterHead"] = torch.sigmoid(raw["BBoxCenterHead"])
-        boxes, scores, classes = self.teacher_decoder(raw, img_hw=(th, tw))
-        scale = boxes.new_tensor([w / tw, h / th, w / tw, h / th])
-        class_map = torch.as_tensor(self.class_map, device=classes.device)
+
+        scale = x.new_tensor([w / tw, h / th, w / tw, h / th], dtype=torch.float32)
+        class_map = torch.as_tensor(self.class_map, device=x.device)
         out = []
-        for b, sc, c in zip(boxes.float(), scores.float(), classes.long()):
-            keep = torch.isfinite(sc) & (sc >= self.score_threshold)
-            b, c = b[keep] * scale, class_map[c[keep].clamp(min=0)]
-            b = torch.stack(
-                [b[:, 0].clamp(0, w), b[:, 1].clamp(0, h)]
-                + [b[:, 2].clamp(0, w), b[:, 3].clamp(0, h)],
-                dim=-1,
+
+        if self.keypoint_map is not None:
+            boxes, scores, classes, points, point_scores = (
+                self.teacher_decoder.decode_keypoints(raw, img_hw=(th, tw))
             )
-            keep = (c >= 0) & (b[:, 2] - b[:, 0] >= 1) & (b[:, 3] - b[:, 1] >= 1)
-            out.append((b[keep], c[keep]))
+            kpt_idx = torch.as_tensor(self.keypoint_map, device=points.device, dtype=torch.long)
+            pt_scale = x.new_tensor([w / tw, h / th], dtype=torch.float32)
+            vis_thr = max(float(getattr(self.teacher_decoder, "visibility_threshold", 0.5)), 0.5)
+            for b, sc, c, pts, psc in zip(
+                boxes.float(),
+                scores.float(),
+                classes.long(),
+                points.float(),
+                point_scores.float(),
+            ):
+                keep = torch.isfinite(sc) & (sc >= self.score_threshold)
+                b = b[keep] * scale
+                c = class_map[c[keep].clamp(min=0)]
+                pts = pts[keep].index_select(1, kpt_idx) * pt_scale
+                psc = psc[keep].index_select(1, kpt_idx)
+                b = torch.stack(
+                    [b[:, 0].clamp(0, w), b[:, 1].clamp(0, h)]
+                    + [b[:, 2].clamp(0, w), b[:, 3].clamp(0, h)],
+                    dim=-1,
+                )
+                valid_box = (c >= 0) & (b[:, 2] - b[:, 0] >= 1) & (b[:, 3] - b[:, 1] >= 1)
+                b, c, pts, psc = b[valid_box], c[valid_box], pts[valid_box], psc[valid_box]
+                vis_ok = torch.isfinite(pts).all(-1) & torch.isfinite(psc) & (psc >= vis_thr)
+                pts = torch.stack(
+                    [pts[..., 0].clamp(0, w), pts[..., 1].clamp(0, h)], dim=-1
+                )
+                pts = pts.masked_fill(~vis_ok[..., None], float("nan"))
+                kw = torch.ones_like(psc, dtype=torch.float32)
+                out.append((b, c, pts, kw))
+        else:
+            boxes, scores, classes = self.teacher_decoder(raw, img_hw=(th, tw))
+            for b, sc, c in zip(boxes.float(), scores.float(), classes.long()):
+                keep = torch.isfinite(sc) & (sc >= self.score_threshold)
+                b, c = b[keep] * scale, class_map[c[keep].clamp(min=0)]
+                b = torch.stack(
+                    [b[:, 0].clamp(0, w), b[:, 1].clamp(0, h)]
+                    + [b[:, 2].clamp(0, w), b[:, 3].clamp(0, h)],
+                    dim=-1,
+                )
+                keep = (c >= 0) & (b[:, 2] - b[:, 0] >= 1) & (b[:, 3] - b[:, 1] >= 1)
+                out.append((b[keep], c[keep]))
+
         feat = None
         if self.projector is not None:
-            feat = backbone_feature(t_bb).float()
+            t_levels = _pyramid_features(self.teacher, t_bb)
+            if isinstance(self.projector, nn.ModuleList):
+                idx = self.teacher_feat_levels or list(range(len(t_levels)))
+                feat = [t_levels[i].float() for i in idx]
+            elif self.teacher_feat_levels is not None:
+                feat = t_levels[self.teacher_feat_levels[0]].float()
+            else:
+                feat = backbone_feature(t_bb).float()
         return out, feat
 
     def pseudo_targets(
@@ -626,10 +712,23 @@ class BoxDistiller(Distiller):
     ) -> Dict[str, torch.Tensor]:
         """The teacher's detections as a batch of the student's training targets."""
         if hasattr(self.target_encoder, "max_targets"):
-            self.target_encoder.max_targets = max([1] + [len(b) for b, _ in detections])
-        encoded = [
-            self.target_encoder(b.cpu(), c.cpu(), tuple(img_hw)) for b, c in detections
-        ]
+            self.target_encoder.max_targets = max([1] + [len(d[0]) for d in detections])
+        if self.keypoint_map is not None:
+            encoded = [
+                self.target_encoder(
+                    b.cpu(),
+                    c.cpu(),
+                    tuple(img_hw),
+                    keypoints=pts.cpu(),
+                    keypoint_weights=kw.cpu(),
+                )
+                for b, c, pts, kw in detections
+            ]
+        else:
+            encoded = [
+                self.target_encoder(b.cpu(), c.cpu(), tuple(img_hw))
+                for b, c in detections
+            ]
         return {k: torch.stack([e[k] for e in encoded]).to(device) for k in encoded[0]}
 
     def box_loss_terms(
@@ -655,13 +754,24 @@ class BoxDistiller(Distiller):
         box_loss, _ = student._compute_losses(outputs, targets)
         terms = {"box": box_loss}
         if self.projector is not None and t_feat is not None:
-            s_feat = backbone_feature(backbone_outputs)
-            if t_feat.shape[-2:] != s_feat.shape[-2:]:
-                t_feat = F.interpolate(
-                    t_feat, size=s_feat.shape[-2:], mode="bilinear", align_corners=False
-                )
-            terms["feat"] = F.mse_loss(self.projector(s_feat).float(), t_feat)
-        n_boxes = sum(len(b) for b, _ in detections) / max(len(detections), 1)
+            if isinstance(self.projector, nn.ModuleList):
+                s_levels = _pyramid_features(student.model, backbone_outputs)
+                lvl_losses = []
+                for proj, sf, tf in zip(self.projector, s_levels, t_feat):
+                    if tf.shape[-2:] != sf.shape[-2:]:
+                        tf = F.interpolate(
+                            tf, size=sf.shape[-2:], mode="bilinear", align_corners=False
+                        )
+                    lvl_losses.append(F.mse_loss(proj(sf).float(), tf))
+                terms["feat"] = torch.stack(lvl_losses).mean()
+            else:
+                s_feat = backbone_feature(backbone_outputs)
+                if t_feat.shape[-2:] != s_feat.shape[-2:]:
+                    t_feat = F.interpolate(
+                        t_feat, size=s_feat.shape[-2:], mode="bilinear", align_corners=False
+                    )
+                terms["feat"] = F.mse_loss(self.projector(s_feat).float(), t_feat)
+        n_boxes = sum(len(d[0]) for d in detections) / max(len(detections), 1)
         return terms, float(n_boxes)
 
     def combine(
@@ -720,17 +830,11 @@ def _check_box_input_geometry(student: nn.Module, teacher_cfg: DictConfig) -> No
 
 def _attach_box_distillation(student: nn.Module, get) -> BoxDistiller:
     """`attach_distillation` for a box-detector student (see `BoxDistiller`)."""
+    from sleap_nn.architectures.detr.model import detr_keypoints_config
     from sleap_nn.config.utils import get_model_type_from_cfg
     from sleap_nn.data.bboxes import bbox_head_categories, get_bbox_target_encoder
     from sleap_nn.inference.bbox import BBoxDecoder
 
-    if getattr(getattr(student.model, "detr", None), "num_keypoints", 0):
-        raise ValueError(
-            "Box distillation does not support a bbox_detr student with keypoints "
-            "(the experimental head_configs.bbox_detr.detr.keypoints branch): the "
-            "teacher's detections carry no keypoints to train it on. Train the "
-            "keypoint model without trainer_config.distillation."
-        )
     if int(get("stage", 1)) != 1:
         raise ValueError(
             "Distillation of box detectors is stage 1 (teacher -> student) only; "
@@ -749,6 +853,39 @@ def _attach_box_distillation(student: nn.Module, get) -> BoxDistiller:
             f"({list(BOX_DISTILLATION_MODEL_TYPES)}), not {t_type!r}."
         )
     t_heads = teacher_cfg.model_config.head_configs
+
+    # Keypoint branch (experimental): allow distillation when teacher also has
+    # matching DETR keypoints; fail cleanly when teacher has no keypoints.
+    s_kpts = int(getattr(getattr(student.model, "detr", None), "num_keypoints", 0))
+    t_kpts = int(getattr(getattr(teacher, "detr", None), "num_keypoints", 0))
+    keypoint_map: Optional[List[int]] = None
+    if s_kpts > 0:
+        if t_type != "bbox_detr" or t_kpts == 0:
+            raise ValueError(
+                "Box distillation of a keypoint bbox_detr student requires a "
+                "keypoint bbox_detr teacher: the teacher's detections carry no "
+                "keypoints to train it on."
+            )
+        s_kcfg = detr_keypoints_config(student.head_configs.bbox_detr.detr)
+        t_kcfg = detr_keypoints_config(t_heads.bbox_detr.detr)
+        s_names = list(getattr(s_kcfg, "part_names", None) or [])
+        t_names = list(getattr(t_kcfg, "part_names", None) or [])
+        if s_names and t_names:
+            missing_k = [n for n in s_names if n not in t_names]
+            if missing_k:
+                raise ValueError(
+                    f"Box distillation: teacher keypoints {t_names} lack student "
+                    f"keypoints {missing_k}."
+                )
+            keypoint_map = [t_names.index(n) for n in s_names]
+        elif s_kpts == t_kpts:
+            keypoint_map = list(range(s_kpts))
+        else:
+            raise ValueError(
+                f"Box distillation: student has {s_kpts} keypoints but teacher has "
+                f"{t_kpts} (and part_names are unset)."
+            )
+
     s_cats = list(student.categories)
     t_cats = bbox_head_categories(t_type, t_heads)
     class_map = [s_cats.index(c) if c in s_cats else -1 for c in t_cats]
@@ -774,13 +911,34 @@ def _attach_box_distillation(student: nn.Module, get) -> BoxDistiller:
     threshold = float(get("teacher_score_threshold", 0.5))
     decoder = BBoxDecoder.from_head_configs(t_type, t_heads, score_threshold=threshold)
     projector = None
+    teacher_feat_levels: Optional[List[int]] = None
     alpha = float(get("alpha", 1.0))
     if alpha > 0:
         size = 2 * max(_max_stride(student.model), _max_stride(teacher))
-        cs, _ = _probe_features(student.model, size)
-        ct, _ = _probe_features(teacher, size)
-        projector = nn.Conv2d(cs, ct, kernel_size=1)
-        feat_note = f"feature {cs}->{ct} ch"
+        s_levels = _probe_pyramid_features(student.model, size)
+        t_levels = _probe_pyramid_features(teacher, size)
+        if len(s_levels) > 1 and len(s_levels) == len(t_levels):
+            projector = nn.ModuleList(
+                [nn.Conv2d(cs, ct, kernel_size=1) for (cs, _), (ct, _) in zip(s_levels, t_levels)]
+            )
+            teacher_feat_levels = list(range(len(t_levels)))
+            pairs_s = ", ".join(f"{cs}->{ct}" for (cs, _), (ct, _) in zip(s_levels, t_levels))
+            feat_note = f"multi-scale features [{pairs_s}] ch"
+        elif len(s_levels) == 1 and len(t_levels) > 1:
+            # Match student's single stride to the teacher pyramid level with closest stride.
+            s_h = max(s_levels[0][1][0], 1)
+            best_i = min(
+                range(len(t_levels)),
+                key=lambda i: abs(math.log(max(t_levels[i][1][0], 1) / s_h)),
+            )
+            cs, ct = s_levels[0][0], t_levels[best_i][0]
+            projector = nn.Conv2d(cs, ct, kernel_size=1)
+            teacher_feat_levels = [best_i]
+            feat_note = f"feature {cs}->{ct} ch (teacher level {best_i})"
+        else:
+            cs, ct = s_levels[-1][0], t_levels[-1][0]
+            projector = nn.Conv2d(cs, ct, kernel_size=1)
+            feat_note = f"feature {cs}->{ct} ch"
     else:
         feat_note = "no feature term"
     distiller = BoxDistiller(
@@ -799,11 +957,14 @@ def _attach_box_distillation(student: nn.Module, get) -> BoxDistiller:
         teacher_input_scale=teacher_scale,
         teacher_bf16=get("teacher_precision", "bf16") == "bf16",
         projector=projector,
+        keypoint_map=keypoint_map,
+        teacher_feat_levels=teacher_feat_levels,
     )
     shared = sum(c >= 0 for c in class_map)
+    kpt_note = f", {len(keypoint_map)} keypoints" if keypoint_map is not None else ""
     logger.info(
         f"Box distillation (experimental) from a {t_type} teacher: {feat_note}, "
-        f"{shared} shared categories, teacher boxes >= {threshold}, "
+        f"{shared} shared categories{kpt_note}, teacher boxes >= {threshold}, "
         f"alpha={distiller.alpha}, beta={distiller.beta}, "
         f"supervised_weight={distiller.supervised_weight}, decay={distiller.decay}, "
         f"teacher_input_scale={distiller.teacher_input_scale}."
