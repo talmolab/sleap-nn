@@ -318,9 +318,11 @@ class Model(nn.Module):
             self.heads = []
             self.head_layers = nn.ModuleList([])
             self.backbone = build_detr_backbone(backbone_type, backbone_config)
+            level_channels = getattr(self.backbone, "level_channels", None)
             self.detr = build_bbox_detr_head(
                 head_configs.detr,
                 in_channels=self.backbone.out_channels * self.backbone.num_taps,
+                level_channels=level_channels,
             )
             return
 

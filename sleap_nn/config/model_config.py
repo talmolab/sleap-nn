@@ -1833,6 +1833,7 @@ class DetrKeypointsConfig:
     part_names: Optional[List[str]] = None
     loss_weight: float = field(default=5.0, validator=validators.ge(0))
     visibility_loss_weight: float = field(default=1.0, validator=validators.ge(0))
+    unmatched_vis_weight: float = field(default=0.0, validator=validators.ge(0))
     visibility_threshold: float = field(
         default=0.5, validator=[validators.ge(0), validators.le(1)]
     )
@@ -1951,6 +1952,7 @@ class DetrHeadConfig:
     lr_component_decay: float = field(
         default=0.7, validator=[validators.gt(0), validators.le(1)]
     )
+    iter_box_refine: bool = False
     keypoints: Optional[DetrKeypointsConfig] = None
 
 

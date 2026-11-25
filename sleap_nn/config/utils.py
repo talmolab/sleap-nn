@@ -342,16 +342,19 @@ def _set_pretrained_decoder_mode(config: OmegaConf, model_type: str) -> None:
     pretrained_cfg = config.model_config.backbone_config.pretrained
     mode = OmegaConf.select(pretrained_cfg, "mode", default="auto")
     if model_type == "bbox_detr":
-        # The DETR projector reads the tapped token maps themselves.
-        if mode not in ("auto", "tokens"):
+        # Plain ViTs return tapped token maps (`mode='tokens'`); hierarchical
+        # encoders (e.g. DINOv3-ConvNeXt) return multi-scale stage maps
+        # (`mode='encoder'`).
+        if mode not in ("auto", "tokens", "encoder"):
             message = (
                 f"model_config.backbone_config.pretrained.mode={mode!r} is not valid "
-                "for bbox_detr, whose backbone returns the tapped token maps; use "
-                "mode='tokens' (or 'auto', which resolves to it)."
+                "for bbox_detr; use mode='tokens' (plain ViT), mode='encoder' "
+                "(hierarchical multi-scale pyramid), or 'auto'."
             )
             logger.error(message)
             raise ValueError(message)
-        pretrained_cfg.mode = "tokens"
+        if mode == "auto":
+            pretrained_cfg.mode = "tokens"
         return
     if mode != "auto":
         return

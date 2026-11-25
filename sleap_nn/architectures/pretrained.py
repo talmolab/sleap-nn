@@ -1514,6 +1514,8 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
 
     def _build_encoder_only(self, strides: List[int], channels: List[int]) -> None:
         """Case B: expose a pooled bottleneck for a class-vectors/embedding head."""
+        self._pyramid_strides = list(strides)
+        self._pyramid_channels = list(channels)
         self.max_stride = strides[-1]
         hidden = channels[-1]
         # No decoder: outputs=[] routes every head to `middle_output`.

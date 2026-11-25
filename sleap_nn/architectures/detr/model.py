@@ -48,7 +48,10 @@ from sleap_nn.architectures.detr.decoder import (
 from sleap_nn.architectures.detr.deformable_attention import (
     MultiScaleDeformableAttention,
 )
-from sleap_nn.architectures.detr.projector import ScaleProjector
+from sleap_nn.architectures.detr.projector import (
+    MultiScaleFPNProjector,
+    ScaleProjector,
+)
 
 #: Proposal width/height (normalized) of the two-stage token proposals.
 PROPOSAL_WH = 0.05
@@ -116,11 +119,14 @@ class BBoxDetrHead(nn.Module):
         projector_activation: str = "silu",
         decoder_activation: str = "relu",
         num_keypoints: int = 0,
+        level_channels: Optional[Sequence[int]] = None,
+        iter_box_refine: bool = False,
+        vis_prior_prob: Optional[float] = None,
     ):
         """Initialize the detector.
 
         Args:
-            in_channels: Channels of the concatenated backbone taps.
+            in_channels: Channels of the concatenated backbone taps (single-scale).
             num_classes: Number of object classes.
             hidden_dim: Width of the memory and queries.
             num_queries: Queries per group.
@@ -138,27 +144,47 @@ class BBoxDetrHead(nn.Module):
             num_keypoints: Keypoints per query (experimental; see
                 :meth:`keypoint_outputs`). ``0`` (default): boxes only, and no
                 keypoint module is built.
+            level_channels: Optional channel widths of a multi-scale pyramid
+                (finest-to-coarsest). When length > 1, uses
+                :class:`MultiScaleFPNProjector` + learned ``level_embed`` and
+                multi-level deformable attention.
+            iter_box_refine: If ``True``, enable Deformable-DETR / DINO iterative
+                reference-box refinement across decoder layers.
         """
         super().__init__()
         self.num_classes = num_classes
         self.hidden_dim = hidden_dim
         self.num_queries = num_queries
         self.group_detr = group_detr
+        self.iter_box_refine = bool(iter_box_refine)
 
-        self.projector = ScaleProjector(
-            in_channels,
-            hidden_dim,
-            num_blocks=c2f_num_blocks,
-            expansion=c2f_expansion,
-            activation=projector_activation,
-        )
+        if level_channels is not None and len(level_channels) > 1:
+            self.n_levels = len(level_channels)
+            self.projector = MultiScaleFPNProjector(
+                level_channels,
+                hidden_dim,
+                num_blocks=c2f_num_blocks,
+                expansion=c2f_expansion,
+                activation=projector_activation,
+            )
+            self.level_embed = nn.Parameter(torch.empty(self.n_levels, hidden_dim))
+        else:
+            self.n_levels = 1
+            self.projector = ScaleProjector(
+                in_channels,
+                hidden_dim,
+                num_blocks=c2f_num_blocks,
+                expansion=c2f_expansion,
+                activation=projector_activation,
+            )
+            self.level_embed = None
         self.decoder = Decoder(
             num_layers=dec_layers,
             d_model=hidden_dim,
             sa_nheads=sa_nheads,
             ca_nheads=ca_nheads,
             n_points=dec_n_points,
-            n_levels=1,
+            n_levels=self.n_levels,
             dim_feedforward=dim_feedforward,
             dropout=dropout,
             activation=decoder_activation,
@@ -194,6 +220,11 @@ class BBoxDetrHead(nn.Module):
             # Every point starts at its box center.
             nn.init.zeros_(self.keypoint_embed.layers[-1].weight)
             nn.init.zeros_(self.keypoint_embed.layers[-1].bias)
+            if vis_prior_prob is not None and 0.0 < vis_prior_prob < 1.0:
+                nn.init.constant_(
+                    self.keypoint_visibility_embed.bias,
+                    -math.log((1.0 - vis_prior_prob) / vis_prior_prob),
+                )
 
     @torch.no_grad()
     def _reset_parameters(self):
@@ -211,6 +242,8 @@ class BBoxDetrHead(nn.Module):
         for module in self.decoder.modules():
             if isinstance(module, (GroupSelfAttention, MultiScaleDeformableAttention)):
                 module.reset_parameters()
+        if self.level_embed is not None:
+            nn.init.normal_(self.level_embed)
         nn.init.zeros_(self.reference_point_embed.weight)
         prior_prob = 0.01
         nn.init.constant_(
@@ -241,11 +274,11 @@ class BBoxDetrHead(nn.Module):
         """
         query = self.enc_output_norm[group](self.enc_output[group](memory))
         logits = self.enc_out_class_embed[group](query)
-        boxes = refine_boxes(proposals, self.enc_out_bbox_embed[group](query))
         scores = logits.masked_fill(invalid, float("-inf")).max(-1).values
         topk = scores.topk(self.num_queries, dim=1).indices
         logits = logits.gather(1, topk[..., None].expand(-1, -1, logits.shape[-1]))
-        boxes = boxes.gather(1, topk[..., None].expand(-1, -1, 4))
+        topk_query = query.gather(1, topk[..., None].expand(-1, -1, query.shape[-1]))
+        boxes = refine_boxes(proposals[topk], self.enc_out_bbox_embed[group](topk_query))
         return logits, boxes, boxes.detach()
 
     def keypoint_outputs(
@@ -291,15 +324,34 @@ class BBoxDetrHead(nn.Module):
         Raises:
             ValueError: If the map has fewer tokens than ``num_queries``.
         """
-        memory = self.projector(features)
-        batch, _, h, w = memory.shape
-        if not torch.jit.is_tracing() and h * w < self.num_queries:
-            raise ValueError(
-                f"The {h}x{w} token map has fewer tokens than num_queries "
-                f"({self.num_queries}); use a larger input or fewer queries."
-            )
-        spatial_shapes = [(h, w)]
-        memory = memory.flatten(2).transpose(1, 2)  # (B, S, D)
+        if self.n_levels == 1:
+            memory = self.projector(features)
+            batch, _, h, w = memory.shape
+            if not torch.jit.is_tracing() and h * w < self.num_queries:
+                raise ValueError(
+                    f"The {h}x{w} token map has fewer tokens than num_queries "
+                    f"({self.num_queries}); use a larger input or fewer queries."
+                )
+            spatial_shapes = [(h, w)]
+            memory = memory.flatten(2).transpose(1, 2)  # (B, S, D)
+        else:
+            maps = self.projector(features)
+            batch = maps[0].shape[0]
+            spatial_shapes = [(m.shape[2], m.shape[3]) for m in maps]
+            total_tokens = sum(h * w for h, w in spatial_shapes)
+            if not torch.jit.is_tracing() and total_tokens < self.num_queries:
+                raise ValueError(
+                    f"The multi-scale maps {spatial_shapes} have fewer tokens "
+                    f"({total_tokens}) than num_queries ({self.num_queries}); "
+                    "use a larger input or fewer queries."
+                )
+            memory = torch.cat(
+                [
+                    m.flatten(2).transpose(1, 2) + self.level_embed[i]
+                    for i, m in enumerate(maps)
+                ],
+                dim=1,
+            )  # (B, S, D)
         proposals, invalid = token_proposals(
             spatial_shapes, memory.device, memory.dtype
         )
@@ -322,9 +374,21 @@ class BBoxDetrHead(nn.Module):
         )
         queries = self.query_feat.weight[:num_total][None].expand(batch, -1, -1)
 
-        hidden = self.decoder(queries, reference, memory, spatial_shapes, groups)
-        logits = self.class_embed(hidden)  # (L, B, G * Q, C + 1)
-        boxes = refine_boxes(reference, self.bbox_embed(hidden))
+        if self.iter_box_refine:
+            hidden, layer_refs = self.decoder(
+                queries,
+                reference,
+                memory,
+                spatial_shapes,
+                groups,
+                bbox_embed=self.bbox_embed,
+            )
+            logits = self.class_embed(hidden)  # (L, B, G * Q, C + 1)
+            boxes = refine_boxes(layer_refs, self.bbox_embed(hidden))
+        else:
+            hidden = self.decoder(queries, reference, memory, spatial_shapes, groups)
+            logits = self.class_embed(hidden)  # (L, B, G * Q, C + 1)
+            boxes = refine_boxes(reference, self.bbox_embed(hidden))
 
         out = {
             "pred_logits": logits[-1],
@@ -347,7 +411,10 @@ class BBoxDetrHead(nn.Module):
 
 
 def build_bbox_detr_head(
-    detr_config, in_channels: int, num_classes: Optional[int] = None
+    detr_config,
+    in_channels: int,
+    num_classes: Optional[int] = None,
+    level_channels: Optional[Sequence[int]] = None,
 ) -> BBoxDetrHead:
     """Build a :class:`BBoxDetrHead` from a ``DetrHeadConfig`` (or its DictConfig).
 
@@ -356,6 +423,7 @@ def build_bbox_detr_head(
         in_channels: Channels of the concatenated backbone taps.
         num_classes: Overrides the class count (default: ``len(categories)``, or
             1 when categories are unset).
+        level_channels: Optional multi-scale pyramid channel widths.
 
     Returns:
         The detector head.
@@ -363,6 +431,10 @@ def build_bbox_detr_head(
     if num_classes is None:
         num_classes = len(detr_config.categories or [None])
     num_keypoints = detr_num_keypoints(detr_config)
+    iter_box_refine = bool(_get(detr_config, "iter_box_refine") or False)
+    kpt_cfg = detr_keypoints_config(detr_config)
+    unmatched_vis_w = float(_get(kpt_cfg, "unmatched_vis_weight") or 0.0)
+    vis_prior_prob = 0.05 if (num_keypoints > 0 and unmatched_vis_w > 0.0) else None
     return BBoxDetrHead(
         in_channels=in_channels,
         num_classes=num_classes,
@@ -378,6 +450,9 @@ def build_bbox_detr_head(
         c2f_num_blocks=detr_config.c2f_num_blocks,
         c2f_expansion=detr_config.c2f_expansion,
         num_keypoints=num_keypoints,
+        level_channels=level_channels,
+        iter_box_refine=iter_box_refine,
+        vis_prior_prob=vis_prior_prob,
     )
 
 

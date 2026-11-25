@@ -15,7 +15,7 @@ prefixes only.
 """
 
 import math
-from typing import List, Tuple
+from typing import List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -330,33 +330,76 @@ class Decoder(nn.Module):
         memory: torch.Tensor,
         spatial_shapes: List[Tuple[int, int]],
         num_groups: int = 1,
-    ) -> torch.Tensor:
+        bbox_embed: Optional[nn.Module] = None,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Decode the queries.
 
         Args:
             queries: ``(B, G * Q, d_model)`` initial content queries.
-            reference_boxes: ``(B, G * Q, 4)`` normalized ``cxcywh``, used by every
-                layer.
+            reference_boxes: ``(B, G * Q, 4)`` normalized ``cxcywh``.
             memory: ``(B, S, d_model)`` flattened feature maps.
             spatial_shapes: ``(h, w)`` of each feature level.
             num_groups: Query groups ``G``.
+            bbox_embed: Optional box MLP for Deformable-DETR / DINO iterative
+                reference-box refinement. When ``None`` (RF-DETR default), every
+                layer attends around the same ``reference_boxes`` and a single
+                tensor ``(num_layers, B, G * Q, d_model)`` is returned. When set,
+                each layer updates the next layer's detached reference box and
+                ``(hidden, layer_refs)`` is returned.
 
         Returns:
-            ``(num_layers, B, G * Q, d_model)`` normed output of every layer.
+            ``(num_layers, B, G * Q, d_model)`` normed output of every layer, or
+            ``(hidden, layer_refs)`` when ``bbox_embed`` is provided.
         """
-        query_pos = self.ref_point_head(
-            sine_position_embedding(reference_boxes, num_pos_feats=self.d_model // 2)
-        )
         hidden_states = queries
         intermediate = []
-        for layer in self.layers:
+        if bbox_embed is None:
+            query_pos = self.ref_point_head(
+                sine_position_embedding(
+                    reference_boxes, num_pos_feats=self.d_model // 2
+                )
+            )
+            for layer in self.layers:
+                hidden_states = layer(
+                    hidden_states,
+                    query_pos,
+                    reference_boxes,
+                    memory,
+                    spatial_shapes,
+                    num_groups,
+                )
+                intermediate.append(self.layernorm(hidden_states))
+            return torch.stack(intermediate)
+
+        ref = reference_boxes
+        refs = []
+        n_layers = len(self.layers)
+        for i, layer in enumerate(self.layers):
+            query_pos = self.ref_point_head(
+                sine_position_embedding(ref, num_pos_feats=self.d_model // 2)
+            )
             hidden_states = layer(
                 hidden_states,
                 query_pos,
-                reference_boxes,
+                ref,
                 memory,
                 spatial_shapes,
                 num_groups,
             )
-            intermediate.append(self.layernorm(hidden_states))
-        return torch.stack(intermediate)
+            normed = self.layernorm(hidden_states)
+            intermediate.append(normed)
+            refs.append(ref)
+            if i < n_layers - 1:
+                deltas = bbox_embed(normed).detach()
+                safe_deltas = torch.cat(
+                    [deltas[..., :2], deltas[..., 2:].clamp(-5.0, 5.0)], dim=-1
+                )
+                new_ref = refine_boxes(ref.detach(), safe_deltas)
+                ref = torch.cat(
+                    [
+                        new_ref[..., :2].clamp(1e-4, 1.0 - 1e-4),
+                        new_ref[..., 2:].clamp(1e-4, 1.0),
+                    ],
+                    dim=-1,
+                )
+        return torch.stack(intermediate), torch.stack(refs)

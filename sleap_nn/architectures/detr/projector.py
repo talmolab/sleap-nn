@@ -7,9 +7,10 @@ giving one ``hidden_dim`` map at the token stride. Module and parameter names
 follow HF's so RF-DETR weights load by renaming prefixes only.
 """
 
-from typing import Sequence
+from typing import List, Sequence
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 _ACTIVATIONS = {"silu": nn.SiLU, "relu": nn.ReLU, "gelu": nn.GELU}
@@ -163,3 +164,61 @@ class ScaleProjector(nn.Module):
     def forward(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:
         """Project ``taps`` (each ``(B, D, h, w)``) to one ``(B, out, h, w)`` map."""
         return self.layer_norm(self.projector_layer(torch.cat(list(taps), dim=1)))
+
+
+class MultiScaleFPNProjector(nn.Module):
+    """Multi-scale lateral + top-down FPN + C2f projector for hierarchical backbones.
+
+    Accepts ``L`` feature maps ordered finest-to-coarsest (e.g. ``[P3, P4, P5]`` at
+    strides ``[8, 16, 32]``), projects each to ``out_channels``, fuses top-down from
+    coarsest to finest with bilinear upsampling and a :class:`C2FLayer`, and applies
+    per-level :class:`LayerNorm2d`.
+    """
+
+    def __init__(
+        self,
+        level_channels: Sequence[int],
+        out_channels: int = 256,
+        num_blocks: int = 2,
+        expansion: float = 0.5,
+        activation: str = "silu",
+        eps: float = 1e-5,
+    ):
+        super().__init__()
+        self.level_channels = [int(c) for c in level_channels]
+        self.out_channels = int(out_channels)
+        n_levels = len(self.level_channels)
+        self.lateral_convs = nn.ModuleList(
+            ConvNormLayer(c, self.out_channels, 1, activation, eps)
+            for c in self.level_channels
+        )
+        self.fpn_blocks = nn.ModuleList(
+            C2FLayer(
+                self.out_channels if i == n_levels - 1 else 2 * self.out_channels,
+                self.out_channels,
+                num_blocks=num_blocks,
+                expansion=expansion,
+                activation=activation,
+                eps=eps,
+            )
+            for i in range(n_levels)
+        )
+        self.layer_norms = nn.ModuleList(
+            LayerNorm2d(self.out_channels, eps=1e-6) for _ in range(n_levels)
+        )
+
+    def forward(self, features: Sequence[torch.Tensor]) -> List[torch.Tensor]:
+        """Project ``features`` (finest-to-coarsest) into ``L`` ``(B, out, h_l, w_l)`` maps."""
+        laterals = [conv(f) for conv, f in zip(self.lateral_convs, features)]
+        n_levels = len(laterals)
+        fused: List[torch.Tensor] = [laterals[-1]] * n_levels
+        fused[-1] = self.fpn_blocks[-1](laterals[-1])
+        for i in range(n_levels - 2, -1, -1):
+            up = F.interpolate(
+                fused[i + 1],
+                size=laterals[i].shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            )
+            fused[i] = self.fpn_blocks[i](torch.cat([laterals[i], up], dim=1))
+        return [norm(m) for norm, m in zip(self.layer_norms, fused)]

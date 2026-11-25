@@ -21,57 +21,197 @@ projector instead of feeding a neck and decoder.
   nothing).
 """
 
-from typing import Dict, List, Optional
+import re
+from typing import Dict, List, Optional, Tuple
 
 import torch
 from loguru import logger
 from omegaconf import DictConfig
 
+from sleap_nn.architectures.common import run_encoder
 from sleap_nn.architectures.detr.backbones import (
     register_detr_backbone,
     rfdetr_layer_decay_groups,
 )
 from sleap_nn.architectures.pretrained import PretrainedBackbone, encoder_param_depths
 
+_STAGE_BLOCK_RE = re.compile(r"stages\.(\d+)\.blocks\.(\d+)\.")
+_STAGE_ONLY_RE = re.compile(r"stages\.(\d+)\.")
+
+
+def _hierarchical_param_depths(
+    named: List[Tuple[str, torch.Tensor]], max_buckets: int = 12
+) -> Tuple[List[Tuple[torch.Tensor, int]], int]:
+    """Map ConvNeXt/hierarchical encoder params to layer-decay depths ``0..num_layers``.
+
+    For ConvNeXt-style models with ``stages.<S>.blocks.<B>``, orders all blocks
+    globally and groups them into ``min(max_buckets, total_blocks)`` evenly spaced
+    buckets (matching Meta's ConvNeXt 12-layer decay recipe where every 3 of 36
+    blocks share a depth), with ``stem`` at depth 0 and stage downsamples matching
+    the first block of their stage. Falls back to stage index when blocks are not
+    named ``stages.S.blocks.B``.
+    """
+    stage_blocks: Dict[int, int] = {}
+    stages_seen = set()
+    for name, _ in named:
+        m = _STAGE_BLOCK_RE.search(name)
+        if m:
+            s, b = int(m.group(1)), int(m.group(2))
+            stage_blocks[s] = max(stage_blocks.get(s, -1), b)
+            stages_seen.add(s)
+        else:
+            ms = _STAGE_ONLY_RE.search(name)
+            if ms:
+                stages_seen.add(int(ms.group(1)))
+
+    if stage_blocks:
+        ordered_stages = sorted(stage_blocks)
+        offsets: Dict[int, int] = {}
+        total_blocks = 0
+        for s in ordered_stages:
+            offsets[s] = total_blocks
+            total_blocks += stage_blocks[s] + 1
+        num_buckets = min(max_buckets, total_blocks)
+
+        def to_bucket(global_block: int) -> int:
+            return 1 + (global_block * num_buckets) // total_blocks
+
+        depths: List[Tuple[torch.Tensor, int]] = []
+        seen_stage = False
+        for name, param in named:
+            m = _STAGE_BLOCK_RE.search(name)
+            if m:
+                seen_stage = True
+                s, b = int(m.group(1)), int(m.group(2))
+                depth = to_bucket(offsets[s] + b)
+            else:
+                ms = _STAGE_ONLY_RE.search(name)
+                if ms:
+                    seen_stage = True
+                    s = int(ms.group(1))
+                    depth = to_bucket(offsets.get(s, 0))
+                else:
+                    depth = (num_buckets + 1) if seen_stage else 0
+            depths.append((param, depth))
+        return depths, num_buckets
+
+    if stages_seen:
+        ordered_stages = sorted(stages_seen)
+        stage_to_depth = {s: i + 1 for i, s in enumerate(ordered_stages)}
+        num_stages = len(ordered_stages)
+        depths = []
+        seen_stage = False
+        for name, param in named:
+            ms = _STAGE_ONLY_RE.search(name)
+            if ms:
+                seen_stage = True
+                depth = stage_to_depth[int(ms.group(1))]
+            else:
+                depth = (num_stages + 1) if seen_stage else 0
+            depths.append((param, depth))
+        return depths, num_stages
+
+    return [(p, 1) for _, p in named], 1
+
 
 class PretrainedDetrBackbone(PretrainedBackbone):
-    """A pretrained plain ViT's tapped token maps, for ``bbox_detr``.
+    """A pretrained HF/timm backbone for ``bbox_detr``.
 
-    Implements the :class:`~sleap_nn.architectures.detr.backbones.DetrBackbone`
-    interface. Takes :class:`PretrainedBackbone`'s arguments; ``mode`` is always
-    ``"tokens"``.
+    Supports two paths:
+
+    * **Plain ViT** (``mode="tokens"`` or ``"auto"``): returns tapped single-stride
+      token maps (e.g. DINOv3 ViT-B/16), projected by :class:`ScaleProjector`.
+    * **Hierarchical pyramid** (``mode="encoder"``): returns multi-scale stage maps
+      from finest to coarsest (e.g. DINOv3 ConvNeXt-Base ``out_indices=[1, 2, 3]``
+      at strides ``[8, 16, 32]``), projected by :class:`MultiScaleFPNProjector`.
 
     Attributes:
-        out_channels: Token width (``hidden_size``).
-        num_taps: Number of tapped layers.
-        stride: The token stride.
+        out_channels: Token width (plain ViT) or coarsest stage width (pyramid).
+        num_taps: Number of tapped maps.
+        stride: Divisibility stride of the input (``token_stride`` or coarsest
+            pyramid stride).
+        level_channels: ``None`` for plain ViT, or ``[C_0, ..., C_{L-1}]`` for a
+            multi-scale hierarchical pyramid.
+        level_strides: ``None`` for plain ViT, or ``[s_0, ..., s_{L-1}]`` for a
+            multi-scale hierarchical pyramid.
     """
 
     def __init__(self, *args, mode: str = "tokens", **kwargs):
         """Build the encoder and its taps (see :class:`PretrainedBackbone`)."""
-        if mode not in ("auto", "tokens"):
-            logger.warning(
-                f"pretrained.mode={mode!r} does not apply to a bbox_detr backbone, "
-                "which always returns the tapped token maps (mode 'tokens')."
-            )
+        if mode == "encoder":
+            target_mode = "encoder"
+        else:
+            if mode not in ("auto", "tokens"):
+                logger.warning(
+                    f"pretrained.mode={mode!r} does not apply to a bbox_detr backbone; "
+                    "using mode='tokens'."
+                )
+            target_mode = "tokens"
         kwargs.pop("spatial_heads", None)
-        super().__init__(*args, mode="tokens", **kwargs)
-        self.out_channels = self.hidden_size
-        self.num_taps = len(self.layers)
-        self.stride = self.token_stride
+        super().__init__(*args, mode=target_mode, **kwargs)
+        if self.mode == "tokens":
+            self.out_channels = self.hidden_size
+            self.num_taps = len(self.layers)
+            self.stride = self.token_stride
+            self.level_channels: Optional[List[int]] = None
+            self.level_strides: Optional[List[int]] = None
+        else:
+            strides = list(getattr(self, "_pyramid_strides", [self.max_stride]))
+            channels = list(getattr(self, "_pyramid_channels", []))
+            if not channels:
+                raise ValueError(
+                    f"Hierarchical bbox_detr backbone '{self.model_name}' exposed no "
+                    "pyramid channels."
+                )
+            self.level_strides = strides
+            self.level_channels = channels if len(channels) > 1 else None
+            self.out_channels = channels[-1]
+            self.num_taps = len(channels)
+            self.stride = max(strides)
+            self._freeze_dead_stage_params()
+
+    def _freeze_dead_stage_params(self) -> None:
+        """Exclude encoder parameters that do not feed the selected pyramid stages."""
+        size = max(256, 4 * self.stride)
+        was_training = self.enc.training
+        self.enc.eval()
+        x = torch.zeros(1, self.in_channels, size, size)
+        try:
+            with torch.enable_grad():
+                feats = self._stage_maps(x)
+                sum(f.float().mean() for f in feats).backward()
+        finally:
+            if was_training:
+                self.enc.train()
+        dead = [
+            name
+            for name, p in self.enc.named_parameters()
+            if p.requires_grad and p.grad is None
+        ]
+        for p in self.parameters():
+            p.grad = None
+        if dead:
+            dead_names = set(dead)
+            for name, p in self.enc.named_parameters():
+                if name in dead_names:
+                    p.requires_grad_(False)
+            logger.info(
+                f"{len(dead)} parameter tensors of '{self.model_name}' do not feed "
+                f"pyramid stages {self.level_strides} (e.g. {dead[0]}); excluded from "
+                "training."
+            )
 
     def forward(self, x: torch.Tensor) -> List[torch.Tensor]:
-        """Token maps of the tapped layers.
+        """Feature maps of the tapped layers/stages.
 
         Args:
             x: ``(B, C, H, W)`` images in ``[0, 1]``; ``H`` and ``W`` must be
                 multiples of :attr:`stride`.
 
         Returns:
-            ``num_taps`` maps, each ``(B, hidden_size, H / stride, W / stride)``.
-
-        Raises:
-            ValueError: If the input size is not a multiple of the stride.
+            List of ``(B, C_i, H / s_i, W / s_i)`` maps (single-stride taps for
+            plain ViT, or finest-to-coarsest pyramid stages for hierarchical
+            encoders).
         """
         height, width = x.shape[-2:]
         if height % self.stride or width % self.stride:
@@ -79,7 +219,9 @@ class PretrainedDetrBackbone(PretrainedBackbone):
                 f"The pretrained bbox_detr backbone needs input sides that are "
                 f"multiples of {self.stride}, got {height}x{width}."
             )
-        return self.token_maps(x)
+        if self.mode == "tokens":
+            return self.token_maps(x)
+        return run_encoder(self._stage_maps, self._normalize(x))
 
     def encoder_param_groups(
         self,
@@ -87,30 +229,18 @@ class PretrainedDetrBackbone(PretrainedBackbone):
         encoder_lr_scale: Optional[float] = None,
         layer_decay: Optional[float] = None,
     ) -> Optional[List[Dict]]:
-        """Optimizer groups with RF-DETR's layer-wise learning-rate decay.
-
-        Depths follow :func:`~sleap_nn.architectures.pretrained.
-        encoder_param_depths` (embeddings and tokens 0, block ``k`` ``k + 1``),
-        with RF-DETR's count ``D = max(layers) + 1``: the final norm and any tap
-        norm outside the encoder are depth ``D + 1`` (undecayed). See
-        :func:`~sleap_nn.architectures.detr.backbones.rfdetr_layer_decay_groups`.
-
-        Args:
-            base_lr: The backbone's learning rate before layer decay.
-            encoder_lr_scale: Multiplies ``base_lr``; ``None`` keeps the config's
-                ``encoder_lr_scale``.
-            layer_decay: The per-layer decay; ``None`` keeps the config's
-                ``layer_decay`` (``None`` or 0: no decay).
-
-        Returns:
-            ``None`` when every parameter trains at ``base_lr``, else
-            ``{"params", "lr", "name"}`` groups over the trainable parameters.
-        """
+        """Optimizer groups with RF-DETR's layer-wise learning-rate decay."""
         scale = self.encoder_lr_scale if encoder_lr_scale is None else encoder_lr_scale
         decay = self.layer_decay if layer_decay is None else layer_decay
-        num_layers = max(self.layers) + 1
         enc = [(n, p) for n, p in self.enc.named_parameters() if p.requires_grad]
-        depths = encoder_param_depths(enc, self.num_layers, after_depth=num_layers + 1)
+        if self.mode == "tokens":
+            num_layers = max(self.layers) + 1
+            depths = encoder_param_depths(
+                enc, self.num_layers, after_depth=num_layers + 1
+            )
+        else:
+            depths, num_buckets = _hierarchical_param_depths(enc, max_buckets=12)
+            num_layers = num_buckets + 1
         depths += [
             (p, num_layers + 1)
             for n, p in self.named_parameters()

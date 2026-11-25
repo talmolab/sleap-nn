@@ -262,10 +262,32 @@ def loss_keypoints(
     bce = F.binary_cross_entropy_with_logits(logits, visible, reduction="none")
     on_weight = (weights * visible).sum().detach().clamp(min=1.0)
     weight = weights.sum().detach().clamp(min=1.0)
-    return {
+    out = {
         "loss_keypoints": (weights * error).sum() / on_weight,
         "loss_keypoint_vis": (weights * bce).sum() / weight,
     }
+    if getattr(criterion, "unmatched_vis_weight", 0.0) > 0.0:
+        # Direction 4B: supervise unmatched background & negative-frame queries toward
+        # vis=0 using focal negative weighting (p^gamma, excluding ignore boxes),
+        # normalized by num_boxes * K to match loss_ce scale.
+        all_logits = outputs["pred_keypoint_logits"]  # (B, Q, K)
+        unmatched = torch.ones(
+            all_logits.shape[:2], dtype=torch.bool, device=all_logits.device
+        )
+        unmatched[idx] = False
+        ignored = _queries_in_ignore_boxes(
+            outputs["pred_boxes"], targets, getattr(criterion, "ignore_min_cover", 0.5)
+        )
+        if ignored is not None:
+            unmatched = unmatched & (~ignored)
+        p_vis = all_logits.sigmoid()
+        neg_w = (p_vis ** criterion.focal_gamma) * unmatched[..., None].to(
+            all_logits.dtype
+        )
+        neg_bce = neg_w * F.softplus(all_logits)
+        k_dim = max(int(all_logits.shape[-1]), 1)
+        out["loss_keypoint_vis_neg"] = neg_bce.sum() / (num_boxes * k_dim)
+    return out
 
 
 @register_loss_term("cardinality")
@@ -502,6 +524,9 @@ def build_set_criterion(detr_config, num_classes: Optional[int] = None) -> SetCr
         losses = losses + ("keypoints",)
         weight_dict["loss_keypoints"] = float(keypoints.loss_weight)
         weight_dict["loss_keypoint_vis"] = float(keypoints.visibility_loss_weight)
+        unmatched_w = float(getattr(keypoints, "unmatched_vis_weight", 0.0) or 0.0)
+        if unmatched_w > 0.0:
+            weight_dict["loss_keypoint_vis_neg"] = unmatched_w
     matcher = HungarianMatcher(
         cost_class=detr_config.set_cost_class,
         cost_bbox=detr_config.set_cost_bbox,
@@ -509,7 +534,7 @@ def build_set_criterion(detr_config, num_classes: Optional[int] = None) -> SetCr
         focal_alpha=detr_config.focal_alpha,
         focal_gamma=detr_config.focal_gamma,
     )
-    return SetCriterion(
+    crit = SetCriterion(
         num_classes,
         matcher=matcher,
         weight_dict=weight_dict,
@@ -518,3 +543,8 @@ def build_set_criterion(detr_config, num_classes: Optional[int] = None) -> SetCr
         focal_gamma=detr_config.focal_gamma,
         group_detr=detr_config.group_detr,
     )
+    if keypoints is not None:
+        crit.unmatched_vis_weight = float(
+            getattr(keypoints, "unmatched_vis_weight", 0.0) or 0.0
+        )
+    return crit
