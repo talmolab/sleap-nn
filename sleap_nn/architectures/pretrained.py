@@ -820,9 +820,11 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             if out_indices is not None:
                 self._timm_stage_indices = [int(i) for i in out_indices]
         elif self.mode == "encoder":
-            # Case B: single reshaped spatial bottleneck (tokens stripped, LN'd).
+            # Case B: single reshaped spatial bottleneck by default, or explicit
+            # multi-scale pyramid stages when `out_indices` is provided (e.g.
+            # hierarchical CNNs for multi-scale bbox_detr).
             backbone_kwargs = dict(
-                out_indices=(-1,),
+                out_indices=tuple(out_indices) if out_indices is not None else (-1,),
                 reshape_hidden_states=True,
                 apply_layernorm=True,
             )
