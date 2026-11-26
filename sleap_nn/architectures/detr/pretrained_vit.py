@@ -27,12 +27,14 @@ from typing import Dict, List, Optional, Tuple
 import torch
 from loguru import logger
 from omegaconf import DictConfig
+from torch import nn
 
 from sleap_nn.architectures.common import run_encoder
 from sleap_nn.architectures.detr.backbones import (
     register_detr_backbone,
     rfdetr_layer_decay_groups,
 )
+from sleap_nn.architectures.detr.projector import LayerNorm2d
 from sleap_nn.architectures.pretrained import PretrainedBackbone, encoder_param_depths
 
 _STAGE_BLOCK_RE = re.compile(r"stages\.(\d+)\.blocks\.(\d+)\.")
@@ -148,8 +150,72 @@ class PretrainedDetrBackbone(PretrainedBackbone):
                 )
             target_mode = "tokens"
         kwargs.pop("spatial_heads", None)
+        detr_vit_neck = kwargs.get("vit_neck", "dpt")
+        detr_detail_stem = bool(kwargs.get("detail_stem", False))
+        # Intercept vit_neck="sfp" before PretrainedBackbone.__init__, which otherwise
+        # restricts sfp to 1 layer tap in decoder mode; DETR taps 4 layers and builds
+        # a multi-scale SimpleFPN (P3/P4/P5 at strides 8/16/32) on top.
+        if target_mode == "tokens" and detr_vit_neck == "sfp":
+            kwargs = dict(kwargs)
+            kwargs["vit_neck"] = "dpt"
+            kwargs["detail_stem"] = False
         super().__init__(*args, mode=target_mode, **kwargs)
-        if self.mode == "tokens":
+        self._detr_vit_sfp = False
+        self._detr_detail_stem = False
+        if self.mode == "tokens" and detr_vit_neck == "sfp":
+            self._detr_vit_sfp = True
+            self._detr_detail_stem = detr_detail_stem
+            tap_ch = self.hidden_size * len(self.layers)
+            p4_ch, p3_vit_ch, p5_ch = 512, 256, 512
+            self.vit_p4_fuse = nn.Sequential(
+                nn.Conv2d(tap_ch, p4_ch, kernel_size=1, bias=False),
+                LayerNorm2d(p4_ch, eps=1e-6),
+                nn.GELU(),
+            )
+            self.vit_p3_up = nn.Sequential(
+                nn.ConvTranspose2d(
+                    p4_ch, p3_vit_ch, kernel_size=2, stride=2, bias=False
+                ),
+                LayerNorm2d(p3_vit_ch, eps=1e-6),
+                nn.GELU(),
+            )
+            self.vit_p5_down = nn.Sequential(
+                nn.Conv2d(
+                    p4_ch, p5_ch, kernel_size=3, stride=2, padding=1, bias=False
+                ),
+                LayerNorm2d(p5_ch, eps=1e-6),
+                nn.GELU(),
+            )
+            stem_ch = 0
+            if detr_detail_stem:
+                stem_ch = 128
+                self.vit_detail_stem = nn.Sequential(
+                    nn.Conv2d(
+                        self.in_channels, 32, kernel_size=3, stride=2, padding=1, bias=False
+                    ),
+                    LayerNorm2d(32, eps=1e-6),
+                    nn.GELU(),
+                    nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1, bias=False),
+                    LayerNorm2d(64, eps=1e-6),
+                    nn.GELU(),
+                    nn.Conv2d(
+                        64, stem_ch, kernel_size=3, stride=2, padding=1, bias=False
+                    ),
+                    LayerNorm2d(stem_ch, eps=1e-6),
+                    nn.GELU(),
+                )
+            else:
+                self.vit_detail_stem = None
+            self.level_strides = [
+                self.token_stride // 2,
+                self.token_stride,
+                self.token_stride * 2,
+            ]
+            self.level_channels = [p3_vit_ch + stem_ch, p4_ch, p5_ch]
+            self.out_channels = p5_ch
+            self.num_taps = 3
+            self.stride = max(self.level_strides)
+        elif self.mode == "tokens":
             self.out_channels = self.hidden_size
             self.num_taps = len(self.layers)
             self.stride = self.token_stride
@@ -220,7 +286,20 @@ class PretrainedDetrBackbone(PretrainedBackbone):
                 f"multiples of {self.stride}, got {height}x{width}."
             )
         if self.mode == "tokens":
-            return self.token_maps(x)
+            taps = self.token_maps(x)
+            if not self._detr_vit_sfp:
+                return taps
+            p4 = self.vit_p4_fuse(torch.cat(taps, dim=1))
+            p3 = self.vit_p3_up(p4)
+            if self.vit_detail_stem is not None:
+                stem = self.vit_detail_stem(self._normalize(x))
+                if stem.shape[-2:] != p3.shape[-2:]:
+                    stem = nn.functional.interpolate(
+                        stem, size=p3.shape[-2:], mode="bilinear", align_corners=False
+                    )
+                p3 = torch.cat([p3, stem], dim=1)
+            p5 = self.vit_p5_down(p4)
+            return [p3, p4, p5]
         return run_encoder(self._stage_maps, self._normalize(x))
 
     def encoder_param_groups(
