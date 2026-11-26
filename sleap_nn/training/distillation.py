@@ -585,6 +585,7 @@ class BoxDistiller(Distiller):
         projector: Optional[nn.Module] = None,
         keypoint_map: Optional[List[int]] = None,
         teacher_feat_levels: Optional[List[int]] = None,
+        student_feat_level: Optional[int] = None,
     ):
         """Initialize from resolved settings (see `attach_distillation`)."""
         super().__init__(
@@ -611,6 +612,7 @@ class BoxDistiller(Distiller):
         self.teacher_feat_levels = (
             list(teacher_feat_levels) if teacher_feat_levels is not None else None
         )
+        self.student_feat_level = student_feat_level
 
     @torch.no_grad()
     def run_box_teacher(self, x: torch.Tensor) -> Tuple[List, Optional[Any]]:
@@ -765,7 +767,12 @@ class BoxDistiller(Distiller):
                     lvl_losses.append(F.mse_loss(proj(sf).float(), tf))
                 terms["feat"] = torch.stack(lvl_losses).mean()
             else:
-                s_feat = backbone_feature(backbone_outputs)
+                if self.student_feat_level is not None:
+                    s_feat = _pyramid_features(student.model, backbone_outputs)[
+                        self.student_feat_level
+                    ]
+                else:
+                    s_feat = backbone_feature(backbone_outputs)
                 if t_feat.shape[-2:] != s_feat.shape[-2:]:
                     t_feat = F.interpolate(
                         t_feat, size=s_feat.shape[-2:], mode="bilinear", align_corners=False
@@ -912,6 +919,7 @@ def _attach_box_distillation(student: nn.Module, get) -> BoxDistiller:
     decoder = BBoxDecoder.from_head_configs(t_type, t_heads, score_threshold=threshold)
     projector = None
     teacher_feat_levels: Optional[List[int]] = None
+    student_feat_level: Optional[int] = None
     alpha = float(get("alpha", 1.0))
     if alpha > 0:
         size = 2 * max(_max_stride(student.model), _max_stride(teacher))
@@ -935,6 +943,17 @@ def _attach_box_distillation(student: nn.Module, get) -> BoxDistiller:
             projector = nn.Conv2d(cs, ct, kernel_size=1)
             teacher_feat_levels = [best_i]
             feat_note = f"feature {cs}->{ct} ch (teacher level {best_i})"
+        elif len(s_levels) > 1 and len(t_levels) == 1:
+            # Match teacher's single stride to the student pyramid level with closest stride.
+            t_h = max(t_levels[0][1][0], 1)
+            best_i = min(
+                range(len(s_levels)),
+                key=lambda i: abs(math.log(max(s_levels[i][1][0], 1) / t_h)),
+            )
+            cs, ct = s_levels[best_i][0], t_levels[0][0]
+            projector = nn.Conv2d(cs, ct, kernel_size=1)
+            student_feat_level = best_i
+            feat_note = f"feature {cs}->{ct} ch (student level {best_i})"
         else:
             cs, ct = s_levels[-1][0], t_levels[-1][0]
             projector = nn.Conv2d(cs, ct, kernel_size=1)
@@ -959,6 +978,7 @@ def _attach_box_distillation(student: nn.Module, get) -> BoxDistiller:
         projector=projector,
         keypoint_map=keypoint_map,
         teacher_feat_levels=teacher_feat_levels,
+        student_feat_level=student_feat_level,
     )
     shared = sum(c >= 0 for c in class_map)
     kpt_note = f", {len(keypoint_map)} keypoints" if keypoint_map is not None else ""
