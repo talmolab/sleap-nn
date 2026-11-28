@@ -485,6 +485,7 @@ class IntensityConfig:
     # Experimental appearance ops (sleap_nn.data.photometric_extra); crop_pipeline=
     # "warp" and, with frame_photometric, bbox_detr frames. All off by default.
     gray_p: float = field(default=0.0, validator=validate_proportion)
+    red_light_p: float = field(default=0.0, validator=validate_proportion)
     channel_shuffle_p: float = field(default=0.0, validator=validate_proportion)
     channel_gain_max: float = field(default=0.0, validator=validators.ge(0))
     channel_gain_p: float = field(default=0.0, validator=validate_proportion)
@@ -721,6 +722,15 @@ class DetrAugmentationConfig:
     flip_p: float = field(default=0.5, validator=validate_proportion)
     vflip_p: float = field(default=0.0, validator=validate_proportion)
     rot90_p: float = field(default=0.0, validator=validate_proportion)
+    dihedral_views: Optional[List[str]] = None
+    dihedral_allowed_views: List[str] = ("top", "bottom")
+    translucent_occl_p: float = field(default=0.0, validator=validate_proportion)
+    translucent_occl_alpha_min: float = field(
+        default=0.25, validator=validate_proportion
+    )
+    translucent_occl_alpha_max: float = field(
+        default=0.58, validator=validate_proportion
+    )
     zoom_out_p: float = field(default=0.0, validator=validate_proportion)
     zoom_out_min: float = field(default=0.4, validator=validators.gt(0))
     zoom_out_max: float = field(default=1.0, validator=validators.le(1))
