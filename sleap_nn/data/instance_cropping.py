@@ -8,7 +8,11 @@ import sleap_io as sio
 import torch
 from sleap_nn.data.instance_centroids import generate_centroids
 from sleap_nn.data.resizing import compute_eff_scale
-from sleap_nn.data.skia_augmentation import crop_and_resize_skia as crop_and_resize
+from sleap_nn.data.skia_augmentation import (
+    crop_and_resize_skia as crop_and_resize,
+    crop_and_resize_skia_window,
+    crop_window_bounds,
+)
 from sleap_nn.data.utils import embedding_detections
 
 
@@ -659,11 +663,23 @@ def generate_crops(
     )  # (n_samples=1, 4, 2)
 
     # Generate cropped image of shape (n_samples, C, crop_H, crop_W)
-    instance_image = crop_and_resize(
-        image,
-        boxes=instance_bbox,
-        size=box_size,
-    )
+    size = (int(box_size[0]), int(box_size[1]))
+    if bool(torch.isfinite(instance_bbox).all()):
+        frame_hw = (int(image.shape[-2]), int(image.shape[-1]))
+        y0, y1, x0, x1 = crop_window_bounds(instance_bbox, frame_hw)
+        instance_image = crop_and_resize_skia_window(
+            image[..., y0:y1, x0:x1],
+            (x0, y0),
+            frame_hw,
+            boxes=instance_bbox,
+            size=size,
+        )
+    else:
+        instance_image = crop_and_resize(
+            image,
+            boxes=instance_bbox,
+            size=size,
+        )
 
     # Access top left point (x,y) of bounding box and subtract this offset from
     # position of nodes.
