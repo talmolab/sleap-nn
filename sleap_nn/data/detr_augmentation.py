@@ -475,3 +475,190 @@ def hull_mask(
     if feather_px > 0:
         canvas = canvas.filter(ImageFilter.GaussianBlur(float(feather_px)))
     return torch.from_numpy(np.asarray(canvas, dtype=np.float32) / 255.0)
+
+
+def apply_translucent_shelter_or_jacket(
+    image: torch.Tensor,
+    boxes: torch.Tensor,
+    alpha_range: Tuple[float, float] = (0.25, 0.58),
+    rng: Optional["np.random.Generator"] = None,
+    mode: Optional[str] = None,
+) -> torch.Tensor:
+    """Lightweight synthetic translucent plastic shelter dome or torso jacket/harness band.
+
+    Zero-SAM2, zero-inference-cost appearance augmentation targeting:
+      - Mode A (``"shelter"``, 55%): Translucent plastic shelter dome (e.g. L115 red Igloo)
+        overlaying a soft-feathered tinted ellipse over a mouse box on positive frames OR a
+        random arena region on negative/empty frames.
+      - Mode B (``"band"``, 45%): Narrow angled fabric/jacket/harness/tether band (e.g. L18
+        recording jackets) crossing 1-2 mouse boxes on positive frames OR 1-2 random mouse-scale
+        arena regions on negative/empty frames so neither domes nor fabric bands become positive-
+        only shortcuts!
+
+    Args:
+        image: ``(C, H, W)`` or ``(1, C, H, W)`` image tensor (uint8 or float).
+        boxes: ``(n, 4)`` xyxy bounding boxes in image pixel coordinates.
+        alpha_range: ``(min_alpha, max_alpha)`` for translucent shelter tint blending.
+        rng: Optional ``np.random.Generator`` (falls back to ``np.random.default_rng()``).
+        mode: Optional explicit mode override (``"shelter"`` or ``"band"``); ``None`` draws
+            shelter 55% / fabric band 45% identically on positive and negative frames.
+
+    Returns:
+        Augmented image tensor with identical shape and dtype as ``image``.
+    """
+    import cv2
+    import numpy as np
+
+    if rng is None:
+        rng = np.random.default_rng()
+
+    squeeze_batch = image.ndim == 4
+    x = image[0] if squeeze_batch else image
+    C, H, W = x.shape
+    orig_dtype = x.dtype
+    is_float = orig_dtype.is_floating_point
+    hwc = x.permute(1, 2, 0).contiguous().numpy()
+    scale_255 = 1.0 if (not is_float or float(hwc.max()) > 1.5) else 255.0
+    img_f = hwc.astype(np.float32) * (1.0 if scale_255 == 1.0 else 255.0)
+
+    # Filter valid positive boxes with positive area
+    if boxes is not None and boxes.numel() > 0:
+        b_np = boxes.detach().cpu().numpy().reshape(-1, 4)
+        valid = (
+            np.all(np.isfinite(b_np), axis=-1)
+            & ((b_np[:, 2] - b_np[:, 0]) > 4.0)
+            & ((b_np[:, 3] - b_np[:, 1]) > 4.0)
+        )
+        b_np = b_np[valid]
+    else:
+        b_np = np.zeros((0, 4), dtype=np.float32)
+
+    has_boxes = len(b_np) > 0
+    if mode is not None:
+        if mode not in ("shelter", "band"):
+            raise ValueError(f"mode must be 'shelter', 'band', or None; got {mode!r}")
+        use_shelter = mode == "shelter"
+    else:
+        # Balanced 55% shelter / 45% fabric band on BOTH positive and negative frames
+        use_shelter = bool(rng.random() < 0.55)
+
+    mask = np.zeros((H, W), dtype=np.float32)
+    if use_shelter:
+        if has_boxes:
+            bi = int(rng.integers(0, len(b_np)))
+            x1, y1, x2, y2 = b_np[bi]
+            bw, bh = max(x2 - x1, 8.0), max(y2 - y1, 8.0)
+            cx = 0.5 * (x1 + x2) + float(rng.uniform(-0.35, 0.35)) * bw
+            cy = 0.5 * (y1 + y2) + float(rng.uniform(-0.35, 0.35)) * bh
+            rx = max(12, int(round(float(rng.uniform(0.85, 1.75)) * 0.5 * max(bw, bh))))
+            ry = max(12, int(round(float(rng.uniform(0.75, 1.55)) * 0.5 * max(bw, bh))))
+        else:
+            cx = float(rng.uniform(0.15 * W, 0.85 * W))
+            cy = float(rng.uniform(0.15 * H, 0.85 * H))
+            base = float(rng.uniform(0.08, 0.22)) * min(H, W)
+            rx = max(12, int(round(base * float(rng.uniform(0.8, 1.3)))))
+            ry = max(12, int(round(base * float(rng.uniform(0.8, 1.3)))))
+
+        angle = float(rng.uniform(0.0, 180.0))
+        cv2.ellipse(
+            mask,
+            (int(round(cx)), int(round(cy))),
+            (rx, ry),
+            angle,
+            0.0,
+            360.0,
+            1.0,
+            thickness=-1,
+        )
+        # Soft translucent rim feathering
+        k = max(3, int(round(0.15 * min(rx, ry))) | 1)
+        k = min(k, 31)
+        mask = cv2.GaussianBlur(mask, (k, k), 0)
+
+        # Realistic translucent plastic shelter palette (red Igloo, deep ruby, amber, smoky polycarbonate, blue)
+        palettes = [
+            (185.0, 22.0, 22.0),
+            (150.0, 15.0, 20.0),
+            (175.0, 80.0, 20.0),
+            (70.0, 70.0, 75.0),
+            (35.0, 65.0, 130.0),
+        ]
+        # Bias 60% toward red/amber plastic shelters (matching L115 / lab Igloos)
+        p_idx = int(rng.choice(len(palettes), p=[0.35, 0.20, 0.15, 0.20, 0.10]))
+        tint_rgb = np.array(palettes[p_idx], dtype=np.float32) * float(
+            rng.uniform(0.8, 1.15)
+        )
+        tint = tint_rgb[:C] if C <= 3 else np.pad(tint_rgb, (0, C - 3))
+        if C == 1:
+            tint = np.array([float(np.mean(tint_rgb))], dtype=np.float32)
+        alpha = float(rng.uniform(alpha_range[0], alpha_range[1]))
+        blend_w = (alpha * mask)[..., None]
+        img_f = (1.0 - blend_w) * img_f + blend_w * tint[None, None, :]
+    else:
+        # Mode B: Narrow torso jacket / harness / tether band (across 1..2 mouse boxes on positive
+        # frames, or 1..2 random mouse-scale arena spots on empty/negative frames).
+        if has_boxes:
+            n_pick = min(len(b_np), int(rng.integers(1, 3)))
+            chosen = rng.choice(len(b_np), size=n_pick, replace=False)
+            targets = []
+            for bi in chosen:
+                x1, y1, x2, y2 = b_np[int(bi)]
+                bw, bh = max(x2 - x1, 8.0), max(y2 - y1, 8.0)
+                cx = 0.5 * (x1 + x2) + float(rng.uniform(-0.15, 0.15)) * bw
+                cy = 0.5 * (y1 + y2) + float(rng.uniform(-0.15, 0.15)) * bh
+                targets.append((cx, cy, bw, bh))
+        else:
+            n_pick = int(rng.integers(1, 3))
+            targets = []
+            for _ in range(n_pick):
+                cx = float(rng.uniform(0.15 * W, 0.85 * W))
+                cy = float(rng.uniform(0.15 * H, 0.85 * H))
+                base = max(16.0, float(rng.uniform(0.06, 0.16)) * min(H, W))
+                bw = base * float(rng.uniform(0.75, 1.35))
+                bh = base * float(rng.uniform(0.75, 1.35))
+                targets.append((cx, cy, bw, bh))
+
+        j_palettes = [
+            (220.0, 220.0, 225.0),
+            (145.0, 145.0, 150.0),
+            (45.0, 45.0, 50.0),
+            (55.0, 95.0, 165.0),
+            (165.0, 55.0, 55.0),
+        ]
+        for cx, cy, bw, bh in targets:
+            band_len = float(rng.uniform(0.75, 1.15)) * max(bw, bh)
+            band_w = max(3.0, float(rng.uniform(0.14, 0.28)) * min(bw, bh))
+            theta = float(rng.uniform(0.0, math.pi))
+            dx, dy = math.cos(theta) * 0.5 * band_len, math.sin(theta) * 0.5 * band_len
+            nx, ny = -math.sin(theta) * 0.5 * band_w, math.cos(theta) * 0.5 * band_w
+            poly = np.array(
+                [
+                    [cx - dx - nx, cy - dy - ny],
+                    [cx + dx - nx, cy + dy - ny],
+                    [cx + dx + nx, cy + dy + ny],
+                    [cx - dx + nx, cy - dy + ny],
+                ],
+                dtype=np.int32,
+            )
+            local_m = np.zeros((H, W), dtype=np.float32)
+            cv2.fillConvexPoly(local_m, poly, 1.0)
+            local_m = cv2.GaussianBlur(local_m, (3, 3), 0)
+            j_rgb = np.array(
+                j_palettes[int(rng.integers(0, len(j_palettes)))], dtype=np.float32
+            ) * float(rng.uniform(0.85, 1.15))
+            j_col = j_rgb[:C] if C <= 3 else np.pad(j_rgb, (0, C - 3))
+            if C == 1:
+                j_col = np.array([float(np.mean(j_rgb))], dtype=np.float32)
+            alpha = float(rng.uniform(0.55, 0.90))
+            bw_m = (alpha * local_m)[..., None]
+            img_f = (1.0 - bw_m) * img_f + bw_m * j_col[None, None, :]
+
+    img_f = np.clip(img_f, 0.0, 255.0)
+    if is_float:
+        out_np = (img_f / scale_255).astype(hwc.dtype)
+    else:
+        out_np = np.rint(img_f).astype(np.uint8)
+    out_t = (
+        torch.from_numpy(np.ascontiguousarray(out_np)).permute(2, 0, 1).to(orig_dtype)
+    )
+    return out_t[None] if squeeze_batch else out_t
