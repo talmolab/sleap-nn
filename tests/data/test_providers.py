@@ -740,7 +740,7 @@ def test_clear_legacy_hidden_points_real_old_file(minimal_instance, tmp_path):
     inst0.points["visible"][0] = False
     path = tmp_path / "old.slp"
     sio.save_slp(labels, path, legacy_format=True, embed=False)
-    old = sio.load_slp(path)
+    old = sio.load_slp(path, clean_legacy_points=False)
     inst0, inst1 = old[0].instances[:2]
     assert not inst1.is_empty  # stale coordinates read as occluded estimates
     assert clear_legacy_hidden_points(old) == 3
@@ -841,7 +841,7 @@ def test_detect_boxes_ignores_legacy_stale_hidden_points(minimal_instance, tmp_p
     path = tmp_path / "legacy_db.slp"
     sio.save_slp(labels, path, legacy_format=True, embed=False)
 
-    old = sio.load_slp(path)
+    old = sio.load_slp(path, clean_legacy_points=False)
     dets = FrameDetections(
         boxes=[
             np.array([[vis_pt[0] - 5, vis_pt[1] - 5, vis_pt[0] + 5, vis_pt[1] + 5]])
