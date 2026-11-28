@@ -429,6 +429,10 @@ def export(
         metadata_crop_centering = None
         metadata_max_hw = (None, None)
         metadata_normalization = "0_to_1"
+        metadata_prompt_channels = None
+        metadata_prompt_sigma = None
+        metadata_prompt_vis_power = None
+        prompt_channels = 0
 
         if model_type == "centroid":
             wrapper = CentroidONNXWrapper(
@@ -443,15 +447,56 @@ def export(
             node_names = resolve_node_names(cfg, model_type)
             edge_inds = resolve_edge_inds(cfg, node_names)
         elif model_type == "centered_instance" and network_only:
-            from sleap_nn.export.wrappers.network import NetworkONNXWrapper
+            from omegaconf import OmegaConf
 
-            wrapper = NetworkONNXWrapper(
-                torch_model, head_names=["CenteredInstanceConfmapsHead"]
+            from sleap_nn.export.wrappers.network import (
+                NetworkONNXWrapper,
+                PromptedNetworkONNXWrapper,
             )
+
+            backbone_mod = getattr(torch_model, "backbone", None)
+            prompt_channels = int(getattr(backbone_mod, "prompt_channels", 0) or 0)
+            if prompt_channels > 0:
+                wrapper = PromptedNetworkONNXWrapper(
+                    torch_model, head_names=["CenteredInstanceConfmapsHead"]
+                )
+                metadata_prompt_channels = prompt_channels
+                metadata_prompt_sigma = float(
+                    getattr(backbone_mod, "prompt_sigma", 16.0) or 16.0
+                )
+                bb_vp = getattr(backbone_mod, "prompt_vis_power", None)
+                pre_vp = OmegaConf.select(
+                    cfg, "data_config.preprocessing.prompt_vis_power", default=None
+                )
+                if bb_vp is not None and float(bb_vp) != 1.0:
+                    metadata_prompt_vis_power = float(bb_vp)
+                elif pre_vp is not None:
+                    metadata_prompt_vis_power = float(pre_vp)
+                else:
+                    metadata_prompt_vis_power = 1.0
+            else:
+                wrapper = NetworkONNXWrapper(
+                    torch_model, head_names=["CenteredInstanceConfmapsHead"]
+                )
             output_names = ["CenteredInstanceConfmapsHead"]
             node_names = resolve_node_names(cfg, model_type)
             edge_inds = resolve_edge_inds(cfg, node_names)
         elif model_type == "centered_instance":
+            if (
+                int(
+                    getattr(
+                        getattr(torch_model, "backbone", None), "prompt_channels", 0
+                    )
+                    or 0
+                )
+                > 0
+            ):
+                logger.warning(
+                    "Exporting a spatially prompted centered_instance model without "
+                    "--network-only produces a 1-input box-only graph (prompts omitted). "
+                    "Pass --network-only to export the 2-input (image, prompt_maps) graph "
+                    "for prompted Stage-1 -> Stage-2 inference."
+                )
             wrapper = CenteredInstanceONNXWrapper(
                 torch_model,
                 output_stride=output_stride,
@@ -704,6 +749,17 @@ def export(
             nh, nw = _network_only_hw(resolved_crop_size, resolved_scale, ns)
             input_shape = (input_shape[0], input_shape[1], nh, nw)
 
+        extra_inputs = (
+            {
+                "prompt_maps": (
+                    (input_shape[0], prompt_channels, input_shape[2], input_shape[3]),
+                    torch.float32,
+                )
+            }
+            if network_only and prompt_channels > 0
+            else None
+        )
+
         export_to_onnx(
             wrapper,
             model_out_path,
@@ -716,6 +772,7 @@ def export(
             # a static height / width is the only correct graph.
             static_hw=True if model_type == "bbox_detr" else None,
             verify=verify,
+            extra_inputs=extra_inputs,
         )
 
         cfg_out = cfg if node_idx else None
@@ -772,6 +829,9 @@ def export(
             crop_centering=metadata_crop_centering,
             max_height=metadata_max_hw[0],
             max_width=metadata_max_hw[1],
+            prompt_channels=metadata_prompt_channels,
+            prompt_sigma=metadata_prompt_sigma,
+            prompt_vis_power=metadata_prompt_vis_power,
         )
 
         metadata.save(export_dir / "export_metadata.json")
@@ -848,6 +908,7 @@ def export(
                     strongly_typed=strongly_typed,
                     force_precision=force_precision,
                     fp32_islands=fp32_islands,
+                    extra_inputs=extra_inputs,
                 )
             except BaseException:
                 # A failed build still prints the warnings held back above.
@@ -889,6 +950,9 @@ def export(
                 crop_centering=metadata_crop_centering,
                 max_height=metadata_max_hw[0],
                 max_width=metadata_max_hw[1],
+                prompt_channels=metadata_prompt_channels,
+                prompt_sigma=metadata_prompt_sigma,
+                prompt_vis_power=metadata_prompt_vis_power,
             )
             trt_metadata.save(export_dir / "model.trt.metadata.json")
             if network_only:

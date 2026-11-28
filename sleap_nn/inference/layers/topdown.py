@@ -36,6 +36,7 @@ from sleap_nn.data.instance_cropping import (
     letterbox_crops,
     make_centered_bboxes,
     points_from_crop,
+    points_to_crop,
     window_corners,
 )
 from sleap_nn.inference.layers.backends.torch_backend import TorchBackend
@@ -89,6 +90,7 @@ class TopDownLayer:
         return_crops: bool = False,
         bbox_crop: Optional[BBoxCropSpec] = None,
         crop_max_hw: Optional[Tuple[Optional[int], Optional[int]]] = None,
+        prompt_vis_power: Optional[float] = None,
     ) -> None:
         """Stash the inner layers and crop knobs."""
         self.centroid_layer = centroid_layer
@@ -99,11 +101,17 @@ class TopDownLayer:
         self.return_crops = return_crops
         self.bbox_crop = bbox_crop
         self.crop_max_hw = crop_max_hw
+        if prompt_vis_power is None:
+            prompt_vis_power = float(
+                getattr(centered_instance_layer, "prompt_vis_power", 1.0) or 1.0
+            )
+        self.prompt_vis_power = float(prompt_vis_power)
 
     # Defaults for subclasses whose __init__ does not take the box-stage knobs (the
     # predictor sets them on the instance when stage 1 is a box detector).
     bbox_crop: Optional[BBoxCropSpec] = None
     crop_max_hw: Optional[Tuple[Optional[int], Optional[int]]] = None
+    prompt_vis_power: float = 1.0
 
     def predict(
         self,
@@ -207,6 +215,17 @@ class TopDownLayer:
                     "boxes: a bbox_centernet / bbox_ssd detector, or GT boxes."
                 )
             stage_2_kwargs["boxes"] = boxes * eff_scale.view(-1, 1, 1).to(boxes.device)
+        if (
+            getattr(self.centered_instance_layer, "prompt_channels", 0) > 0
+            and centroid_out.pred_bbox_keypoints is not None
+        ):
+            stage_2_kwargs["bbox_keypoints"] = (
+                centroid_out.pred_bbox_keypoints
+                * eff_scale.view(-1, 1, 1, 1).to(
+                    centroid_out.pred_bbox_keypoints.device
+                )
+            )
+            stage_2_kwargs["bbox_keypoint_vis"] = centroid_out.pred_bbox_keypoint_vis
         out = self._run_stage_2(
             x_sized,
             sized_centroids,
@@ -317,6 +336,8 @@ class TopDownLayer:
         valid_mask: torch.Tensor,
         eff_scale: Optional[torch.Tensor] = None,
         boxes: Optional[torch.Tensor] = None,
+        bbox_keypoints: Optional[torch.Tensor] = None,
+        bbox_keypoint_vis: Optional[torch.Tensor] = None,
     ) -> Outputs:
         """Crop around valid centroids, run model, lift back to image space.
 
@@ -392,8 +413,45 @@ class TopDownLayer:
                 image_4d, bboxes, sample_inds, crop_size=(crop_h, crop_w)
             )
 
+        # Optional spatial prompt rendering from Stage-1 canonical keypoints.
+        prompts = None
+        if (
+            bbox_keypoints is not None
+            and getattr(self.centered_instance_layer, "prompt_channels", 0) > 0
+        ):
+            from sleap_nn.architectures.prompt_adapter import render_spatial_prompt
+
+            valid_kpts = bbox_keypoints[valid_idx[:, 0], valid_idx[:, 1]].to(
+                device=crops.device, dtype=torch.float32
+            )
+            if bbox_keypoint_vis is not None:
+                valid_vis = bbox_keypoint_vis[valid_idx[:, 0], valid_idx[:, 1]].to(
+                    device=crops.device, dtype=torch.float32
+                )
+            else:
+                valid_vis = None
+            if windows is not None:
+                crop_kpts = points_to_crop(
+                    valid_kpts,
+                    windows.to(device=crops.device, dtype=torch.float32),
+                    scales.to(device=crops.device, dtype=torch.float32),
+                )
+            else:
+                crop_kpts = valid_kpts - bboxes[:, 0:1, :].to(
+                    device=crops.device, dtype=torch.float32
+                )
+            vis_power = float(getattr(self, "prompt_vis_power", 1.0) or 1.0)
+            if valid_vis is not None and vis_power != 1.0:
+                valid_vis = valid_vis.clamp(0.0, 1.0).pow(vis_power)
+            prompts = render_spatial_prompt(
+                crop_kpts,
+                valid_vis,
+                (crop_h, crop_w),
+                sigma=self.centered_instance_layer.prompt_sigma,
+            )
+
         # Run centered-instance model on the crops.
-        stage2_out = self._predict_crops(crops, valid_mask)
+        stage2_out = self._predict_crops(crops, valid_mask, prompts=prompts)
 
         # All downstream arithmetic + scatter must run on the device where the
         # centered-instance model actually executed. In the GT-centroid path the
@@ -546,7 +604,12 @@ class TopDownLayer:
             crops=full_crops,
         )
 
-    def _predict_crops(self, crops: torch.Tensor, valid_mask: torch.Tensor) -> Outputs:
+    def _predict_crops(
+        self,
+        crops: torch.Tensor,
+        valid_mask: torch.Tensor,
+        prompts: Optional[torch.Tensor] = None,
+    ) -> Outputs:
         """Run the stage-2 model on ``crops`` (one per valid stage-1 slot).
 
         A compiled ``TorchBackend`` automatically pads each crop batch to the
@@ -555,6 +618,8 @@ class TopDownLayer:
         again inside the backend so they never produce instances.
         """
         _ = valid_mask
+        if prompts is not None:
+            return self.centered_instance_layer.predict(crops, prompts=prompts)
         return self.centered_instance_layer.predict(crops)
 
     # ──────────────────────────────────────────────────────────────────

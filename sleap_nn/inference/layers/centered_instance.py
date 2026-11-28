@@ -86,9 +86,62 @@ class CenteredInstanceLayer(InferenceLayer):
         self.flip_test = flip_test
         self.flip_idx = flip_idx
 
+    @property
+    def prompt_channels(self) -> int:
+        """Number of spatial prompt channels expected by the wrapped model (0 if off)."""
+        m = getattr(self.backend, "model", None)
+        direct = getattr(m, "prompt_channels", None)
+        if direct is not None:
+            return int(direct or 0)
+        net = getattr(m, "model", m)
+        bb = getattr(net, "backbone", None)
+        return int(getattr(bb, "prompt_channels", 0) or 0)
+
+    @property
+    def prompt_sigma(self) -> float:
+        """Spatial prompt Gaussian sigma (crop pixels) of the wrapped model."""
+        m = getattr(self.backend, "model", None)
+        direct = getattr(m, "prompt_sigma", None)
+        if direct is not None:
+            return float(direct or 16.0)
+        net = getattr(m, "model", m)
+        bb = getattr(net, "backbone", None)
+        return float(getattr(bb, "prompt_sigma", 16.0) or 16.0)
+
+    @property
+    def prompt_vis_power(self) -> float:
+        """Visibility power applied to Stage-1 keypoint visibilities for prompts."""
+        m = getattr(self.backend, "model", None)
+        direct = getattr(m, "prompt_vis_power", None)
+        if direct is not None:
+            return float(direct or 1.0)
+        net = getattr(m, "model", m)
+        bb = getattr(net, "backbone", None)
+        return float(getattr(bb, "prompt_vis_power", 1.0) or 1.0)
+
     # ──────────────────────────────────────────────────────────────────
     # predict(): model path or GT path
     # ──────────────────────────────────────────────────────────────────
+
+    def _pack_with_prompts(
+        self, x: torch.Tensor, prompts: torch.Tensor
+    ) -> torch.Tensor:
+        """Concatenate ``[0, 255]`` crops ``(N, 1, C, H, W)`` with ``[0, 1]`` prompts."""
+        x_f = x.float()
+        p = prompts.to(device=x_f.device, dtype=x_f.dtype)
+        if p.ndim == 4:
+            p = p.unsqueeze(1)  # (N, 1, Cp, Hp, Wp)
+        if p.shape[-2:] != x_f.shape[-2:]:
+            th, tw = x_f.shape[-2], x_f.shape[-1]
+            ph, pw = p.shape[-2], p.shape[-1]
+            if ph <= th and pw <= tw:
+                p = torch.nn.functional.pad(p, (0, tw - pw, 0, th - ph))
+            else:
+                p4 = torch.nn.functional.interpolate(
+                    p.squeeze(1), size=(th, tw), mode="bilinear", align_corners=False
+                )
+                p = p4.unsqueeze(1)
+        return torch.cat([x_f, p], dim=2)
 
     def predict(
         self,
@@ -96,6 +149,7 @@ class CenteredInstanceLayer(InferenceLayer):
         centroids: Optional[torch.Tensor] = None,
         instances: Optional[torch.Tensor] = None,
         centroid_vals: Optional[torch.Tensor] = None,
+        prompts: Optional[torch.Tensor] = None,
     ) -> Outputs:
         """Run keypoint prediction.
 
@@ -112,6 +166,8 @@ class CenteredInstanceLayer(InferenceLayer):
                 centroid model. Carried through as the instance score on the
                 GT path (legacy parity — legacy reported ``score=centroid_val``);
                 falls back to all-ones when not provided.
+            prompts: Optional ``(N, Cp, cH, cW)`` spatial prompt tensor for
+                prompt-conditioned ViT pose models.
 
         Returns:
             ``Outputs`` populated with ``pred_keypoints`` and
@@ -125,11 +181,31 @@ class CenteredInstanceLayer(InferenceLayer):
                     "nearest GT instance)."
                 )
             return self._predict_from_gt(centroids, instances, centroid_vals)
-        if not self.flip_test:
-            return super().predict(crops)
+        if prompts is None:
+            if not self.flip_test:
+                return super().predict(crops)
+            x, info = self.preprocess(crops)
+            cms = self._extract_confmaps(self.backend(x))
+            cms_flipped = self._extract_confmaps(self.backend(torch.flip(x, dims=[-1])))
+            fused = fuse_flip_confmaps(
+                cms,
+                cms_flipped,
+                flip_idx=self.flip_idx,
+                output_stride=self.output_stride,
+                input_width=x.shape[-1],
+            )
+            return self.postprocess({self._TORCH_OUTPUT_KEY: fused}, info)
+
         x, info = self.preprocess(crops)
-        cms = self._extract_confmaps(self.backend(x))
-        cms_flipped = self._extract_confmaps(self.backend(torch.flip(x, dims=[-1])))
+        packed = self._pack_with_prompts(x, prompts)
+        if not self.flip_test:
+            return self.postprocess(self.backend(packed), info)
+        cms = self._extract_confmaps(self.backend(packed))
+        p_flip = torch.flip(prompts, dims=[-1])
+        if p_flip.shape[-3] == 5:
+            p_flip = p_flip[:, [0, 2, 1, 3, 4]]
+        packed_flip = self._pack_with_prompts(torch.flip(x, dims=[-1]), p_flip)
+        cms_flipped = self._extract_confmaps(self.backend(packed_flip))
         fused = fuse_flip_confmaps(
             cms,
             cms_flipped,

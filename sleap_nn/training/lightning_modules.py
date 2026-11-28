@@ -577,6 +577,18 @@ class LightningModel(L.LightningModule):
         if model_type == "centered_instance":
             # Experimental `trainer_config.coordinate_losses` (None when unset).
             lightning_model.coord_losses = build_coordinate_losses(config)
+            pre_vp = OmegaConf.select(
+                config, "data_config.preprocessing.prompt_vis_power", default=None
+            )
+            bb_vp = OmegaConf.select(
+                config,
+                "model_config.backbone_config.pretrained.prompt_vis_power",
+                default=None,
+            )
+            if bb_vp is not None and float(bb_vp) != 1.0:
+                lightning_model._prompt_vis_power = float(bb_vp)
+            elif pre_vp is not None:
+                lightning_model._prompt_vis_power = float(pre_vp)
 
         lightning_model.confmap_fg_bg_diagnostics = OmegaConf.select(
             config, "trainer_config.confmap_fg_bg_diagnostics", default=None
@@ -1378,9 +1390,13 @@ class LightningModel(L.LightningModule):
         return self
 
     def _forward_train(
-        self, X: torch.Tensor
+        self, X: torch.Tensor, prompt: Optional[torch.Tensor] = None
     ) -> Tuple[Dict[str, torch.Tensor], Optional[Dict[str, Any]]]:
         """Head outputs for a training step, plus the backbone's while distilling."""
+        if prompt is not None:
+            if self.distiller is None:
+                return self.model(X, prompt=prompt), None
+            return self.model(X, return_backbone_outputs=True, prompt=prompt)
         if self.distiller is None:
             return self.model(X), None
         return self.model(X, return_backbone_outputs=True)
@@ -2137,6 +2153,9 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         )
 
         self.node_names = self.head_configs.centered_instance.confmaps.part_names
+        self._prompt_vis_power = float(
+            getattr(self.model.backbone, "prompt_vis_power", 1.0) or 1.0
+        )
         # Experimental coordinate losses (`sleap_nn.training.coordinate_losses`),
         # set from `trainer_config.coordinate_losses` by
         # `get_lightning_model_from_config`; None = plain confmap training.
@@ -2182,11 +2201,55 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         plot_peaks(data.gt_instances, data.pred_peaks, paired=data.is_paired)
         return fig
 
-    def forward(self, img):
+    def forward(self, img, prompt: Optional[torch.Tensor] = None):
         """Forward pass of the model."""
         img = torch.squeeze(img, dim=1).to(self.device)
+        in_ch = int(self.model.backbone_config.in_channels)
+        prompt_ch = int(getattr(self.model.backbone, "prompt_channels", 0) or 0)
+        if (
+            prompt is None
+            and prompt_ch > 0
+            and (
+                img.shape[-3] == in_ch + prompt_ch
+                or (
+                    img.shape[-3] != in_ch
+                    and img.shape[-3] in (1 + prompt_ch, 3 + prompt_ch)
+                )
+            )
+        ):
+            prompt = img[:, -prompt_ch:].float()
+            img = img[:, :-prompt_ch]
         img = normalize_on_gpu(img)
+        if prompt is not None:
+            return self.model(img, prompt=prompt)["CenteredInstanceConfmapsHead"]
         return self.model(img)["CenteredInstanceConfmapsHead"]
+
+    def _prompt_from_batch(
+        self, batch: Dict, X: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """Render ``(B, C_p, H, W)`` spatial prompt on GPU when active in the model."""
+        prompt_ch = int(getattr(self.model.backbone, "prompt_channels", 0) or 0)
+        if prompt_ch <= 0 or "prompt_kpts" not in batch:
+            return None
+        from sleap_nn.architectures.prompt_adapter import render_spatial_prompt
+
+        sigma = float(getattr(self.model.backbone, "prompt_sigma", 16.0) or 16.0)
+        vis = batch.get("prompt_vis")
+        if vis is not None:
+            vis = vis.to(device=X.device, dtype=torch.float32)
+            vis_power = float(
+                getattr(self, "_prompt_vis_power", None)
+                or getattr(self.model.backbone, "prompt_vis_power", 1.0)
+                or 1.0
+            )
+            if vis_power != 1.0:
+                vis = vis.clamp(0.0, 1.0).pow(vis_power)
+        return render_spatial_prompt(
+            batch["prompt_kpts"].to(device=X.device),
+            vis,
+            tuple(X.shape[-2:]),
+            sigma=sigma,
+        )
 
     def _confmap_targets(self, batch, X):
         """Batch confidence maps, rendered on the GPU when the loader skipped them.
@@ -2255,8 +2318,9 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         X = torch.squeeze(batch["instance_image"], dim=1)
         y = self._confmap_targets(batch, X)
         X = normalize_on_gpu(X)
+        prompt = self._prompt_from_batch(batch, X)
 
-        outputs, backbone_outputs = self._forward_train(X)
+        outputs, backbone_outputs = self._forward_train(X, prompt=prompt)
         y_preds = outputs["CenteredInstanceConfmapsHead"]
 
         # Per-node weighted MSE (plain nn.MSELoss() without `node_weights`).
@@ -2298,8 +2362,11 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         X = torch.squeeze(batch["instance_image"], dim=1)
         y = self._confmap_targets(batch, X)
         X = normalize_on_gpu(X)
+        prompt = self._prompt_from_batch(batch, X)
 
-        y_preds = self.model(X)["CenteredInstanceConfmapsHead"]
+        y_preds = (
+            self.model(X, prompt=prompt) if prompt is not None else self.model(X)
+        )["CenteredInstanceConfmapsHead"]
         if coord is not None:
             # Logged only: val/loss stays the confmap loss.
             self._coordinate_term(y_preds, batch, "val")

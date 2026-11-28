@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Iterable, Optional, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 import torch
 from loguru import logger
@@ -215,6 +215,7 @@ def export_to_tensorrt(
     strongly_typed: bool = False,
     force_precision: bool = False,
     fp32_islands: Optional[str] = "auto",
+    extra_inputs: Optional[Dict[str, Tuple[Iterable[int], torch.dtype]]] = None,
 ) -> Path:
     """Export a PyTorch model to TensorRT format.
 
@@ -273,6 +274,9 @@ def export_to_tensorrt(
             fp16 kernels accumulate Q.K^T in fp16); on TensorRT 10 such a build is
             then strongly typed. Any other build is unchanged. ``None``: plain fp16
             (as before for ViTs).
+        extra_inputs: Optional mapping of secondary input tensor names to
+            ``(shape, dtype)`` specs passed through when exporting ONNX on the fly
+            for multi-input graphs (e.g. spatial prompt maps).
 
     Returns:
         Path to the exported TensorRT engine.
@@ -423,6 +427,7 @@ def export_to_tensorrt(
                 _build_info=info,
                 strongly_typed=strongly_typed,
                 fp32_islands=fp32_islands,
+                extra_inputs=extra_inputs,
             )
     elif method == "jit":
         return _export_tensorrt_jit(
@@ -618,6 +623,7 @@ def _export_tensorrt_onnx(
     _build_info: Optional[dict] = None,
     strongly_typed: bool = False,
     fp32_islands: Optional[str] = None,
+    extra_inputs: Optional[Dict[str, Tuple[Iterable[int], torch.dtype]]] = None,
 ) -> Path:
     """Export via ONNX, then compile to TensorRT engine."""
     import tensorrt as trt
@@ -652,10 +658,15 @@ def _export_tensorrt_onnx(
             onnx_path,
             input_shape=input_shape,
             input_dtype=input_dtype,
-            input_names=["images"],
-            dynamic_axes={"images": {0: "batch", 2: "height", 3: "width"}},
+            input_names=["image"] if extra_inputs else ["images"],
+            dynamic_axes=(
+                {"image": {0: "batch", 2: "height", 3: "width"}}
+                if extra_inputs
+                else {"images": {0: "batch", 2: "height", 3: "width"}}
+            ),
             verify=False,
             static_hw=static_hw,
+            extra_inputs=extra_inputs,
         )
 
         if verbose:
@@ -876,6 +887,23 @@ def _export_tensorrt_onnx(
     if verbose:
         print(f"  Profile Min/Opt/Max: {min_shape} / {opt_shape} / {max_shape}")
     profile.set_shape(input_name, min_shape, opt_shape, max_shape)
+    for idx in range(1, int(getattr(network, "num_inputs", 1) or 1)):
+        extra = network.get_input(idx)
+        extra_dims = tuple(extra.shape)
+        extra_c = (
+            int(extra_dims[1])
+            if len(extra_dims) >= 4 and int(extra_dims[1]) > 0
+            else min_shape[1]
+        )
+        e_min, e_opt, e_max = _pin_static_dims(
+            extra_dims,
+            (min_shape[0], extra_c, min_shape[2], min_shape[3]),
+            (opt_shape[0], extra_c, opt_shape[2], opt_shape[3]),
+            (max_shape[0], extra_c, max_shape[2], max_shape[3]),
+        )
+        if verbose:
+            print(f"  Profile '{extra.name}' Min/Opt/Max: {e_min} / {e_opt} / {e_max}")
+        profile.set_shape(extra.name, e_min, e_opt, e_max)
     config.add_optimization_profile(profile)
 
     # Build engine

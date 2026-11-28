@@ -8258,9 +8258,26 @@ def _get_warp_centered_instance_datasets(
         ValueError: If the config cannot use the warp pipeline (it needs
             ``crop_mode="bbox"``, a resolved ``crop_size`` and ``scale=1.0``).
     """
+    from sleap_nn.architectures.prompt_adapter import PromptAugConfig
     from sleap_nn.data.topdown_warp import InstanceFilter, WarpCenteredInstanceDataset
 
     pre = config.data_config.preprocessing
+    prompt_mode = pre.get("prompt_mode", None)
+    prompt_role_nodes = pre.get("prompt_role_nodes", None)
+    if prompt_role_nodes is not None:
+        prompt_role_nodes = OmegaConf.to_container(prompt_role_nodes, resolve=True)
+    prompt_aug = (
+        PromptAugConfig(
+            dropout_p=float(pre.get("prompt_dropout_p", 0.30)),
+            kpt_drop_p=float(pre.get("prompt_kpt_drop_p", 0.10)),
+            jitter_sigma=float(pre.get("prompt_jitter_sigma", 0.06)),
+            jitter_tail_sigma=float(pre.get("prompt_jitter_tail_sigma", 0.14)),
+            jitter_tail_p=float(pre.get("prompt_jitter_tail_p", 0.25)),
+            single_corrupt_p=float(pre.get("prompt_single_corrupt_p", 0.15)),
+        )
+        if prompt_mode is not None
+        else None
+    )
     bbox_crop = BBoxCropSpec.from_config(config)
     if bbox_crop is None:
         raise ValueError("crop_pipeline='warp' needs preprocessing.crop_mode='bbox'.")
@@ -8308,6 +8325,9 @@ def _get_warp_centered_instance_datasets(
         ensure_rgb=pre.ensure_rgb,
         ensure_grayscale=pre.ensure_grayscale,
         user_instances_only=config.data_config.user_instances_only,
+        prompt_mode=prompt_mode,
+        prompt_role_nodes=prompt_role_nodes,
+        prompt_aug=prompt_aug,
         **node_weight_kwargs,
     )
     train_dataset = WarpCenteredInstanceDataset(

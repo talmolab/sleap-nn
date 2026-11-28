@@ -2155,6 +2155,9 @@ class PretrainedConfig:
     vit_decoder: str = "unet"
     vit_decoder_channels: int = 256
     vit_final_norm: Optional[bool] = None
+    prompt_channels: int = 0
+    prompt_sigma: float = 16.0
+    prompt_vis_power: float = 1.0
 
 
 @define

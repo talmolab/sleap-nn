@@ -77,6 +77,11 @@ class ExportMetadata:
     max_height: Optional[int] = None
     max_width: Optional[int] = None
 
+    # Spatial prompt conditioning (optional, 2-input network-only pose exports)
+    prompt_channels: Optional[int] = None
+    prompt_sigma: Optional[float] = None
+    prompt_vis_power: Optional[float] = None
+
     # Training config reference
     training_config_embedded: bool = False
     training_config_hash: str = ""
@@ -130,6 +135,9 @@ class ExportMetadata:
             crop_centering=data.get("crop_centering"),
             max_height=data.get("max_height"),
             max_width=data.get("max_width"),
+            prompt_channels=data.get("prompt_channels"),
+            prompt_sigma=data.get("prompt_sigma"),
+            prompt_vis_power=data.get("prompt_vis_power"),
             centroid_method=data.get("centroid_method"),
             training_config_embedded=bool(data.get("training_config_embedded", False)),
             training_config_hash=data.get("training_config_hash", ""),
@@ -199,6 +207,9 @@ def build_base_metadata(
     crop_centering: Optional[str] = None,
     max_height: Optional[int] = None,
     max_width: Optional[int] = None,
+    prompt_channels: Optional[int] = None,
+    prompt_sigma: Optional[float] = None,
+    prompt_vis_power: Optional[float] = None,
 ) -> ExportMetadata:
     """Create an ExportMetadata instance with standard defaults."""
     return ExportMetadata(
@@ -235,6 +246,9 @@ def build_base_metadata(
         crop_centering=crop_centering,
         max_height=max_height,
         max_width=max_width,
+        prompt_channels=prompt_channels,
+        prompt_sigma=prompt_sigma,
+        prompt_vis_power=prompt_vis_power,
         centroid_method=centroid_method,
         training_config_embedded=training_config_embedded,
         training_config_hash=training_config_hash,

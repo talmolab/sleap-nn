@@ -318,6 +318,26 @@ class PreprocessingConfig:
     crop_bbox_jitter_min_cover: float = field(
         default=0.0, validator=[validators.ge(0), validators.le(1)]
     )
+    prompt_mode: Optional[str] = field(
+        default=None, validator=validators.optional(validators.in_(("kpt4",)))
+    )
+    prompt_sigma: float = field(default=16.0, validator=validators.ge(0))
+    prompt_dropout_p: float = field(
+        default=0.30, validator=[validators.ge(0), validators.le(1)]
+    )
+    prompt_kpt_drop_p: float = field(
+        default=0.10, validator=[validators.ge(0), validators.le(1)]
+    )
+    prompt_jitter_sigma: float = field(default=0.06, validator=validators.ge(0))
+    prompt_jitter_tail_sigma: float = field(default=0.14, validator=validators.ge(0))
+    prompt_jitter_tail_p: float = field(
+        default=0.25, validator=[validators.ge(0), validators.le(1)]
+    )
+    prompt_single_corrupt_p: float = field(
+        default=0.15, validator=[validators.ge(0), validators.le(1)]
+    )
+    prompt_vis_power: float = field(default=1.0, validator=validators.gt(0))
+    prompt_role_nodes: Optional[Dict[str, List[str]]] = None
     tiling: TilingConfig = field(factory=TilingConfig)
     burn_in: bool = False
     background_fill: str = "black"

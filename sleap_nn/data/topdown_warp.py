@@ -39,13 +39,20 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import sleap_io as sio
 import torch
 from loguru import logger
 from torch.utils.data import DataLoader, Dataset, Sampler
+
+from sleap_nn.architectures.prompt_adapter import (
+    PROMPT_MODES,
+    PromptAugConfig,
+    augment_prompt_keypoints,
+    resolve_prompt_indices,
+)
 
 from sleap_nn.data.bboxes import (
     bbox_category_name,
@@ -129,6 +136,13 @@ class InstanceTable:
     filtered: Dict[str, int] = field(default_factory=dict)
     # Crop box origin counts: "gt" and, with detector boxes, "detector".
     box_sources: Dict[str, int] = field(default_factory=dict)
+    # Optional 4-keypoint spatial prompt data (`prompt_mode="kpt4"`):
+    # - prompt_kpts: (n, 4, 2) float32 in frame pixels [nose, left_ear, right_ear, tail_base]
+    # - frame_prompt_kpts: (n_frame_insts, 4, 2) float32 for all instances in each frame
+    # - frame_prompt_range: (n, 3) int32 [start, end, self_idx] into frame_prompt_kpts
+    prompt_kpts: Optional[np.ndarray] = None
+    frame_prompt_kpts: Optional[np.ndarray] = None
+    frame_prompt_range: Optional[np.ndarray] = None
 
     def __len__(self) -> int:
         """Number of samples (or batches)."""
@@ -194,6 +208,8 @@ def build_instance_table(
     crop_bbox_detector: Optional[str] = None,
     crop_bbox_min_score: float = 0.0,
     crop_bbox_fallback: str = "gt",
+    prompt_mode: Optional[str] = None,
+    prompt_role_nodes: Optional[Mapping[str, Sequence[str]]] = None,
 ) -> InstanceTable:
     """Flatten labels into an :class:`InstanceTable` on the model's node list.
 
@@ -227,7 +243,12 @@ def build_instance_table(
         raise ValueError(
             f"crop_bbox_fallback must be 'gt' or 'drop', got {crop_bbox_fallback!r}."
         )
+    if prompt_mode is not None and prompt_mode not in PROMPT_MODES:
+        raise ValueError(
+            f"prompt_mode must be None or one of {PROMPT_MODES}, got {prompt_mode!r}."
+        )
     use_det = crop_bbox_source == "detector"
+    use_prompt = prompt_mode == "kpt4"
     K = len(node_names)
     count_idx = None
     if instance_filter is not None and instance_filter.count_nodes:
@@ -255,6 +276,9 @@ def build_instance_table(
             "num_instances",
         )
     }
+    prompt_kpts_col: List[np.ndarray] = []
+    frame_prompt_kpts_all: List[np.ndarray] = []
+    frame_prompt_range_col: List[Tuple[int, int, int]] = []
     n_small = n_few = n_empty = n_no_det = 0
     box_sources = {"gt": 0, "detector": 0} if use_det else {"gt": 0}
     # Per-file node masks (skeleton order), computed once; a mask that leaves no
@@ -278,6 +302,10 @@ def build_instance_table(
         sk_names = labels.skeletons[0].node_names
         src = np.array([sk_names.index(n) if n in sk_names else -1 for n in node_names])
         has = src >= 0
+        p_idx = (
+            resolve_prompt_indices(sk_names, prompt_role_nodes) if use_prompt else None
+        )
+        p_has = (p_idx >= 0) if p_idx is not None else None
         w_sk = file_sk_weights[li]
         source = resolve_bbox_source(labels, bbox_source)
         if source == "masks":
@@ -290,6 +318,19 @@ def build_instance_table(
             insts = lf.user_instances if user_instances_only else lf.instances
             if not insts:
                 continue
+            frame_p_start = frame_p_end = 0
+            frame_pk_list: Optional[List[np.ndarray]] = None
+            if use_prompt:
+                frame_pk_list = []
+                for inst_f in insts:
+                    pts_vis = inst_f.numpy(invisible_as_nan=True)
+                    pk4 = np.full((4, 2), np.nan, dtype=np.float32)
+                    if p_has is not None and p_has.any():
+                        pk4[p_has] = pts_vis[p_idx[p_has]]
+                    frame_pk_list.append(pk4)
+                frame_p_start = len(frame_prompt_kpts_all)
+                frame_prompt_kpts_all.extend(frame_pk_list)
+                frame_p_end = len(frame_prompt_kpts_all)
             linked = {}
             if source == "bboxes":
                 for b in frame_user_bboxes(lf):
@@ -311,7 +352,7 @@ def build_instance_table(
                 pid = path_ids.setdefault(path, len(paths))
                 if pid == len(paths):
                     paths.append(path)
-            for inst in insts:
+            for inst_pos, inst in enumerate(insts):
                 w_inst, pts = instance_node_weights(
                     inst, w_sk, inst.numpy(), supervise_occluded=supervise_occluded
                 )
@@ -357,6 +398,11 @@ def build_instance_table(
                 cols["kpts"].append(k)
                 cols["weight"].append(w_file)
                 cols["num_instances"].append(len(insts))
+                if use_prompt and frame_pk_list is not None:
+                    prompt_kpts_col.append(frame_pk_list[inst_pos])
+                    frame_prompt_range_col.append(
+                        (frame_p_start, frame_p_end, frame_p_start + inst_pos)
+                    )
     if not cols["labels_idx"]:
         raise ValueError("No training instances left after filtering.")
     table = InstanceTable(
@@ -378,6 +424,17 @@ def build_instance_table(
             **({"no_detector_box": n_no_det} if use_det else {}),
         },
         box_sources=box_sources,
+        prompt_kpts=(
+            np.stack(prompt_kpts_col).astype(np.float32) if use_prompt else None
+        ),
+        frame_prompt_kpts=(
+            np.stack(frame_prompt_kpts_all).astype(np.float32)
+            if use_prompt and frame_prompt_kpts_all
+            else None
+        ),
+        frame_prompt_range=(
+            np.asarray(frame_prompt_range_col, dtype=np.int32) if use_prompt else None
+        ),
     )
     return table
 
@@ -1136,6 +1193,9 @@ class WarpCenteredInstanceDataset(Dataset):
         crop_bbox_jitter_tail_p: float = 0.0,
         crop_bbox_jitter_min_cover: float = 0.0,
         teacher_crop_size=None,
+        prompt_mode: Optional[str] = None,
+        prompt_role_nodes: Optional[Mapping[str, Sequence[str]]] = None,
+        prompt_aug: Optional[PromptAugConfig] = None,
     ):
         """Initialize."""
         if cv2 is None:  # pragma: no cover
@@ -1208,6 +1268,8 @@ class WarpCenteredInstanceDataset(Dataset):
             logger.warning(
                 "flip_p > 0 but no symmetric node pairs: flips swap nothing."
             )
+        self.prompt_mode = prompt_mode
+        self.prompt_aug = prompt_aug or PromptAugConfig()
         self.table = build_instance_table(
             labels,
             self.node_names,
@@ -1221,6 +1283,8 @@ class WarpCenteredInstanceDataset(Dataset):
             crop_bbox_detector=crop_bbox_detector,
             crop_bbox_min_score=crop_bbox_min_score,
             crop_bbox_fallback=crop_bbox_fallback,
+            prompt_mode=prompt_mode,
+            prompt_role_nodes=prompt_role_nodes,
         )
         if crop_bbox_jitter < 0:
             raise ValueError(f"crop_bbox_jitter must be >= 0, got {crop_bbox_jitter}.")
@@ -1499,6 +1563,34 @@ class WarpCenteredInstanceDataset(Dataset):
             sample["node_weights"] = torch.from_numpy(
                 np.ascontiguousarray(w, dtype=np.float32)
             ).unsqueeze(0)
+        if self.prompt_mode == "kpt4" and t.prompt_kpts is not None:
+            pk = t.prompt_kpts[i].astype(np.float64) @ M[:2, :2].T + M[:2, 2]
+            pk = pk.astype(np.float32)
+            if flipped:
+                pk = pk[[0, 2, 1, 3]]
+            nbr_pk = None
+            if (
+                self.apply_aug
+                and t.frame_prompt_kpts is not None
+                and t.frame_prompt_range is not None
+            ):
+                f_start, f_end, self_pos = (int(v) for v in t.frame_prompt_range[i])
+                if f_end - f_start > 1:
+                    nbr_rows = [r for r in range(f_start, f_end) if r != self_pos]
+                    raw_nbr = t.frame_prompt_kpts[nbr_rows].astype(np.float64)
+                    nbr_pk = (raw_nbr @ M[:2, :2].T + M[:2, 2]).astype(np.float32)
+                    if flipped:
+                        nbr_pk = nbr_pk[:, [0, 2, 1, 3], :]
+            aug_pk, aug_vis = augment_prompt_keypoints(
+                pk,
+                (H, W),
+                rng,
+                apply_aug=self.apply_aug,
+                aug_cfg=self.prompt_aug,
+                neighbor_kpts_crop=nbr_pk,
+            )
+            sample["prompt_kpts"] = torch.from_numpy(np.ascontiguousarray(aug_pk))
+            sample["prompt_vis"] = torch.from_numpy(np.ascontiguousarray(aug_vis))
         if self.return_geometry:
             # Frame -> crop geometry of the un-augmented crop, for mapping
             # validation predictions back to the frame. Left out of training

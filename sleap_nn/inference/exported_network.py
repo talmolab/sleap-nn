@@ -21,7 +21,7 @@ from __future__ import annotations
 import contextvars
 import json
 from pathlib import Path
-from typing import Dict, Union
+from typing import Dict, Optional, Union
 
 import torch
 from torch import nn
@@ -147,6 +147,36 @@ class ExportedNetwork(nn.Module):
             )
         _check_config_hash(self.export_dir, meta)
         self.backend = _build_export_backend(self.runtime, path, device)
+        backend_inputs = list(
+            getattr(self.backend, "input_names", None)
+            or getattr(self.backend, "_input_names", None)
+            or []
+        )
+        self._prompt_input_name: Optional[str] = (
+            backend_inputs[1] if len(backend_inputs) >= 2 else None
+        )
+        meta_pc = meta.get("prompt_channels")
+        meta_ps = meta.get("prompt_sigma")
+        meta_pvp = meta.get("prompt_vis_power")
+        if self._prompt_input_name is not None:
+            if meta_pc is not None:
+                self.prompt_channels = int(meta_pc or 0)
+            else:
+                self.prompt_channels = self._read_prompt_channels_from_config()
+            self.prompt_sigma = float(
+                meta_ps
+                if meta_ps is not None
+                else self._read_prompt_config_float("prompt_sigma", 16.0)
+            )
+            self.prompt_vis_power = float(
+                meta_pvp
+                if meta_pvp is not None
+                else self._read_prompt_vis_power_from_config()
+            )
+        else:
+            self.prompt_channels = 0
+            self.prompt_sigma = 16.0
+            self.prompt_vis_power = 1.0
         if self.runtime == "tensorrt":
             # The engine's own device ("cuda" / "auto": the current one).
             self.out_device = self.backend._cuda_device
@@ -156,13 +186,82 @@ class ExportedNetwork(nn.Module):
                 "cpu" if str(device) == "auto" else str(device)
             )
 
+    def _load_export_training_config(self):
+        cfg_path = self.export_dir / "training_config.yaml"
+        if not cfg_path.exists():
+            return None
+        from omegaconf import OmegaConf
+
+        return OmegaConf.load(cfg_path)
+
+    def _read_prompt_channels_from_config(self) -> int:
+        cfg = self._load_export_training_config()
+        if cfg is not None:
+            from omegaconf import OmegaConf
+
+            pc = OmegaConf.select(
+                cfg,
+                "model_config.backbone_config.pretrained.prompt_channels",
+                default=0,
+            )
+            if pc:
+                return int(pc)
+        specs = getattr(self.backend, "_input_specs", None)
+        if specs and len(specs) >= 2 and specs[1][2]:
+            return int(specs[1][2])
+        return 0
+
+    def _read_prompt_config_float(self, key: str, default: float) -> float:
+        cfg = self._load_export_training_config()
+        if cfg is not None:
+            from omegaconf import OmegaConf
+
+            val = OmegaConf.select(
+                cfg, f"model_config.backbone_config.pretrained.{key}", default=None
+            )
+            if val is not None:
+                return float(val)
+        return float(default)
+
+    def _read_prompt_vis_power_from_config(self) -> float:
+        cfg = self._load_export_training_config()
+        if cfg is not None:
+            from omegaconf import OmegaConf
+
+            bb_vp = OmegaConf.select(
+                cfg,
+                "model_config.backbone_config.pretrained.prompt_vis_power",
+                default=None,
+            )
+            pre_vp = OmegaConf.select(
+                cfg, "data_config.preprocessing.prompt_vis_power", default=None
+            )
+            if bb_vp is not None and float(bb_vp) != 1.0:
+                return float(bb_vp)
+            if pre_vp is not None:
+                return float(pre_vp)
+        return 1.0
+
     def forward(
-        self, img: torch.Tensor
+        self, img: torch.Tensor, prompt: Optional[torch.Tensor] = None
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         """Run the graph on a preprocessed batch (see the class docstring)."""
         if img.ndim == 5:
             img = img.squeeze(1)
+        if prompt is not None and prompt.ndim == 5:
+            prompt = prompt.squeeze(1)
         c = self.input_channels
+        pc = self.prompt_channels
+        if (
+            prompt is None
+            and pc > 0
+            and (
+                (c and img.shape[-3] == c + pc)
+                or (img.shape[-3] != c and img.shape[-3] in (1 + pc, 3 + pc))
+            )
+        ):
+            prompt = img[:, -pc:].float()
+            img = img[:, :-pc]
         if c and img.shape[-3] != c:
             if img.shape[-3] == 1:
                 img = img.repeat(1, c, 1, 1)
@@ -182,7 +281,36 @@ class ExportedNetwork(nn.Module):
         chunks = [img[i : i + step] for i in range(0, n, step)] or [
             torch.zeros((1,) + tuple(img.shape[1:]), dtype=img.dtype)
         ]
-        parts = [self.backend(c) for c in chunks]
+        if pc > 0 and self._prompt_input_name is not None:
+            if prompt is None:
+                prompt_t = torch.zeros(
+                    (n, pc, img.shape[-2], img.shape[-1]), dtype=torch.float32
+                )
+            else:
+                prompt_t = prompt.to(dtype=torch.float32)
+                if prompt_t.shape[-2:] != img.shape[-2:]:
+                    th, tw = img.shape[-2], img.shape[-1]
+                    ph, pw = prompt_t.shape[-2], prompt_t.shape[-1]
+                    if ph <= th and pw <= tw:
+                        prompt_t = torch.nn.functional.pad(
+                            prompt_t, (0, tw - pw, 0, th - ph)
+                        )
+                    else:
+                        prompt_t = torch.nn.functional.interpolate(
+                            prompt_t,
+                            size=(th, tw),
+                            mode="bilinear",
+                            align_corners=False,
+                        )
+            p_chunks = [prompt_t[i : i + step] for i in range(0, n, step)] or [
+                torch.zeros((1, pc, img.shape[-2], img.shape[-1]), dtype=torch.float32)
+            ]
+            parts = [
+                self.backend(chunk, extra_inputs={self._prompt_input_name: p_chunk})
+                for chunk, p_chunk in zip(chunks, p_chunks)
+            ]
+        else:
+            parts = [self.backend(chunk) for chunk in chunks]
         for c, q in zip(chunks, parts):
             for k, v in q.items():
                 if v.ndim == 0 or v.shape[0] != c.shape[0]:
