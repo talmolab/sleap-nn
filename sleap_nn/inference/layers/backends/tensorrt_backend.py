@@ -176,11 +176,20 @@ class TensorRTBackend:
         return self._input_channels
 
     @property
+    def input_names(self) -> list[str]:
+        """Ordered input tensor names of the TRT engine."""
+        return list(self._input_names)
+
+    @property
     def does_baked_postproc(self) -> bool:
         """TRT engines exported from our wrappers bake peak finding."""
         return True
 
-    def __call__(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def __call__(
+        self,
+        x: torch.Tensor,
+        extra_inputs: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> Dict[str, torch.Tensor]:
         """Execute the TRT engine on ``x`` (must be on CUDA already).
 
         A batch larger than the engine's optimization profile admits
@@ -192,18 +201,53 @@ class TensorRTBackend:
             x: ``(B, C, H, W)`` input tensor on CUDA. Auto-cast to the
                 engine's expected dtype (``uint8`` for most exported
                 wrappers).
+            extra_inputs: Optional mapping of secondary input names (e.g.
+                ``"prompt_maps"``) to tensors for multi-input engines. Any
+                omitted secondary input defaults to zeros matching ``x``'s
+                batch and spatial shape.
 
         Returns:
             Dict mapping engine output names to torch tensors on CUDA.
         """
-        return run_in_batch_chunks(self._run, x, self._max_batch)
+        if not extra_inputs:
+            return run_in_batch_chunks(self._run, x, self._max_batch)
+        max_batch = self._max_batch
+        if max_batch is None or x.shape[0] <= max_batch:
+            return self._run(x, extra_inputs=extra_inputs)
+        starts = range(0, x.shape[0], max_batch)
+        parts = [
+            self._run(
+                x[i : i + max_batch],
+                extra_inputs={k: v[i : i + max_batch] for k, v in extra_inputs.items()},
+            )
+            for i in starts
+        ]
+        for i, part in zip(starts, parts):
+            n = min(max_batch, x.shape[0] - i)
+            for k, v in part.items():
+                if v.ndim == 0 or v.shape[0] != n:
+                    raise RuntimeError(
+                        f"Output '{k}' (shape {tuple(v.shape)}) is not batch-first for a "
+                        f"chunk of {n}, so chunks of this engine cannot be joined. Run "
+                        f"batches of at most {max_batch}, or re-export with "
+                        f"--max-batch-size >= {x.shape[0]}."
+                    )
+        return {k: torch.cat([p[k] for p in parts], dim=0) for k in parts[0]}
 
-    def _run(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def _run(
+        self,
+        x: torch.Tensor,
+        extra_inputs: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> Dict[str, torch.Tensor]:
         """One engine execution on a batch the profile admits."""
         with torch.cuda.device(self._cuda_device):
-            return self._run_on_device(x)
+            return self._run_on_device(x, extra_inputs=extra_inputs)
 
-    def _run_on_device(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def _run_on_device(
+        self,
+        x: torch.Tensor,
+        extra_inputs: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> Dict[str, torch.Tensor]:
         """:meth:`_run` with the engine's device current."""
         trt = self._trt
         input_name = self._input_names[0]
@@ -230,7 +274,42 @@ class TensorRTBackend:
                 "have here, with a --max-batch-size that covers the batch."
             )
 
+        # Keep device tensors alive for the duration of execute_async_v3.
+        kept_inputs: list[torch.Tensor] = [x]
         bindings: Dict[str, int] = {input_name: x.data_ptr()}
+        for extra_name in self._input_names[1:]:
+            extra_dtype = self._trt_dtype_to_torch(
+                self._engine.get_tensor_dtype(extra_name)
+            )
+            if extra_inputs is not None and extra_name in extra_inputs:
+                t = extra_inputs[extra_name].to(
+                    device=self._cuda_device, dtype=extra_dtype, non_blocking=True
+                )
+            else:
+                e_shape = tuple(self._engine.get_tensor_shape(extra_name))
+                e_ch = (
+                    int(e_shape[1]) if len(e_shape) >= 4 and int(e_shape[1]) > 0 else 1
+                )
+                t = torch.zeros(
+                    (x.shape[0], e_ch, *x.shape[2:]),
+                    dtype=extra_dtype,
+                    device=self._cuda_device,
+                )
+            t = t.contiguous()
+            if not self._context.set_input_shape(extra_name, tuple(t.shape)):
+                try:
+                    lo, _, hi = self._engine.get_tensor_profile_shape(extra_name, 0)
+                    bounds = f" (profile min {tuple(lo)}, max {tuple(hi)})"
+                except Exception:  # noqa: BLE001
+                    bounds = ""
+                raise ValueError(
+                    f"Input shape {tuple(t.shape)} is outside the TensorRT engine's "
+                    f"optimization profile{bounds} for '{extra_name}' "
+                    f"({self.engine_path})."
+                )
+            kept_inputs.append(t)
+            bindings[extra_name] = t.data_ptr()
+
         outputs: Dict[str, torch.Tensor] = {}
         for name in self._output_names:
             shape = tuple(self._context.get_tensor_shape(name))
@@ -244,6 +323,7 @@ class TensorRTBackend:
         if not self._context.execute_async_v3(stream):
             raise RuntimeError("TensorRT inference failed")
         torch.cuda.current_stream().synchronize()
+        del kept_inputs
         return outputs
 
     def warmup(self, input_shape: Tuple[int, ...]) -> None:
@@ -267,6 +347,7 @@ class TensorRTBackend:
             trt.DataType.HALF: torch.float16,
             trt.DataType.INT32: torch.int32,
             trt.DataType.INT8: torch.int8,
+            trt.DataType.UINT8: torch.uint8,
             trt.DataType.BOOL: torch.bool,
         }
         return mapping.get(trt_dtype, torch.float32)

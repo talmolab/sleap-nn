@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import torch
 from loguru import logger
@@ -95,6 +95,7 @@ def export_to_onnx(
     numerical_atol: float = 1e-3,
     numerical_rtol: float = 1e-3,
     static_hw: Optional[bool] = None,
+    extra_inputs: Optional[Dict[str, Tuple[Iterable[int], torch.dtype]]] = None,
 ) -> Path:
     """Export a PyTorch model to ONNX.
 
@@ -127,14 +128,27 @@ def export_to_onnx(
             (`has_rope`), whose grid tracing freezes. Pass ``False`` when the RoPE
             module only ever sees a fixed size anyway -- e.g. the instance model
             inside a top-down wrapper, which receives fixed-size crops.
+        extra_inputs: Optional mapping of secondary input tensor names to
+            ``(shape, dtype)`` specs for multi-input graphs (e.g.
+            ``{"prompt_maps": ((1, 5, 256, 256), torch.float32)}``).
     """
     save_path = Path(save_path)
     model.eval()
 
     if input_names is None:
         input_names = ["image"]
+    else:
+        input_names = list(input_names)
     if dynamic_axes is None:
-        dynamic_axes = {"image": {0: "batch", 2: "height", 3: "width"}}
+        dynamic_axes = {input_names[0]: {0: "batch", 2: "height", 3: "width"}}
+    else:
+        dynamic_axes = {k: dict(v) for k, v in dynamic_axes.items()}
+    if extra_inputs:
+        for extra_name in extra_inputs:
+            if extra_name not in input_names:
+                input_names.append(extra_name)
+            if extra_name not in dynamic_axes:
+                dynamic_axes[extra_name] = {0: "batch", 2: "height", 3: "width"}
     rope = has_rope(model)
     if static_hw is None:
         static_hw = rope
@@ -142,7 +156,8 @@ def export_to_onnx(
         # A RoPE grid is only correct at the traced size. Export H/W static so
         # onnxruntime / TensorRT reject other sizes instead of returning silently
         # wrong outputs.
-        dynamic_axes = _without_spatial_axes(dynamic_axes, input_names[0])
+        for name in input_names:
+            dynamic_axes = _without_spatial_axes(dynamic_axes, name)
         reason = (
             "The backbone uses rotary position embeddings, which trace to a fixed "
             "token grid"
@@ -167,6 +182,21 @@ def export_to_onnx(
             0, 256, input_shape, device=device, dtype=input_dtype
         )
 
+    dummy_extra: List[torch.Tensor] = []
+    if extra_inputs:
+        for _extra_name, (extra_shape, extra_dtype) in extra_inputs.items():
+            if extra_dtype.is_floating_point:
+                dummy_extra.append(
+                    torch.rand(*extra_shape, device=device, dtype=extra_dtype)
+                )
+            else:
+                dummy_extra.append(
+                    torch.randint(
+                        0, 256, tuple(extra_shape), device=device, dtype=extra_dtype
+                    )
+                )
+    export_args = (dummy_input, *dummy_extra) if dummy_extra else dummy_input
+
     # A reference forward is needed to infer output names and/or for parity.
     test_out = None
     if output_names is None or numerical_check:
@@ -175,7 +205,7 @@ def export_to_onnx(
         # The graph pads the network input to the backbone's max stride; so does
         # the reference.
         with torch.no_grad(), padded_like_export():
-            test_out = model(dummy_input)
+            test_out = model(*export_args) if dummy_extra else model(dummy_input)
     if output_names is None:
         output_names = _infer_output_names(test_out)
 
@@ -191,7 +221,7 @@ def export_to_onnx(
         # the torch.export-based exporter cannot trace).
         torch.onnx.export(
             model,
-            dummy_input,
+            export_args,
             save_path.as_posix(),
             opset_version=opset,
             do_constant_folding=do_constant_folding,
@@ -228,7 +258,7 @@ def export_to_onnx(
             # opset >= 18 for the antialias Resize attribute).
             torch.onnx.export(
                 model,
-                dummy_input,
+                export_args,
                 save_path.as_posix(),
                 opset_version=max(opset_version, _ANTIALIAS_OPSET),
                 dynamo=True,
@@ -239,9 +269,14 @@ def export_to_onnx(
         _verify_onnx(save_path)
 
     if numerical_check:
+        feed = (
+            dict(zip(input_names, (dummy_input, *dummy_extra)))
+            if dummy_extra
+            else dummy_input
+        )
         _verify_onnx_numerical(
             save_path,
-            dummy_input,
+            feed,
             test_out,
             input_names[0],
             output_names,
@@ -294,7 +329,13 @@ def _verify_onnx_numerical(
         return
 
     session = ort.InferenceSession(path.as_posix(), providers=["CPUExecutionProvider"])
-    ort_outputs = session.run(None, {input_name: dummy_input.detach().cpu().numpy()})
+    if isinstance(dummy_input, dict):
+        feed_dict = {
+            name: tensor.detach().cpu().numpy() for name, tensor in dummy_input.items()
+        }
+    else:
+        feed_dict = {input_name: dummy_input.detach().cpu().numpy()}
+    ort_outputs = session.run(None, feed_dict)
 
     if isinstance(reference_output, dict):
         ref_list = [reference_output[name] for name in output_names]

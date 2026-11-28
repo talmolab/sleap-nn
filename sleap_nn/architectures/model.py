@@ -423,20 +423,33 @@ class Model(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, return_backbone_outputs: bool = False
+        self,
+        x: torch.Tensor,
+        return_backbone_outputs: bool = False,
+        prompt: Optional[torch.Tensor] = None,
     ) -> Union[Dict[str, torch.Tensor], Tuple[Dict[str, torch.Tensor], dict]]:
         """Forward pass through the model.
 
         Args:
-            x: Input images ``(B, C, H, W)``.
+            x: Input images ``(B, C, H, W)``, or packed ``(B, C + C_prompt, H, W)``
+                when the backbone has ``prompt_channels > 0`` and ``prompt`` is not
+                passed separately.
             return_backbone_outputs: Also return the backbone's output dict (used by
                 distillation to read intermediate features without hooks).
+            prompt: Optional ``(B, C_prompt, H, W)`` spatial prompt tensor for
+                prompt-conditioned top-down backbones.
 
         Returns:
             ``{head name: output}``, or ``(that, backbone outputs)`` when
             ``return_backbone_outputs`` is set.
         """
-        if x.shape[-3] != self.backbone_config.in_channels:
+        in_ch = int(self.backbone_config.in_channels)
+        prompt_ch = int(getattr(self.backbone, "prompt_channels", 0) or 0)
+        if prompt is None and prompt_ch > 0 and x.shape[-3] == in_ch + prompt_ch:
+            prompt = x[:, in_ch:]
+            x = x[:, :in_ch]
+
+        if x.shape[-3] != in_ch:
             if x.shape[-3] == 1:
                 # convert grayscale to rgb
                 x = x.repeat(1, 3, 1, 1)
@@ -459,10 +472,16 @@ class Model(nn.Module):
             )
         ):
             x = _pad_to_stride_traced(x, int(self.backbone_config.max_stride))
+            if prompt is not None:
+                prompt = _pad_to_stride_traced(
+                    prompt, int(self.backbone_config.max_stride)
+                )
 
         if self.model_type == "bbox_detr":
             # The whole DETR backbone is the encoder (`encoder_autocast`).
             backbone_outputs = run_encoder(self.backbone, x)
+        elif prompt is not None:
+            backbone_outputs = self.backbone(x, prompt=prompt)
         else:
             backbone_outputs = self.backbone(x)
         if self.model_type == "bbox_detr":

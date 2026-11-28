@@ -637,6 +637,26 @@ def _attach_bbox_stage(
         )
     layer.bbox_crop = spec
     layer.crop_max_hw = max_hw
+    cfg = getattr(assets, "confmap_config", None)
+    if cfg is not None:
+        from omegaconf import OmegaConf
+
+        bb_vp = OmegaConf.select(
+            cfg,
+            "model_config.backbone_config.pretrained.prompt_vis_power",
+            default=None,
+        )
+        pre_vp = OmegaConf.select(
+            cfg, "data_config.preprocessing.prompt_vis_power", default=None
+        )
+        if bb_vp is not None and float(bb_vp) != 1.0:
+            layer.prompt_vis_power = float(bb_vp)
+        elif pre_vp is not None:
+            layer.prompt_vis_power = float(pre_vp)
+        else:
+            layer.prompt_vis_power = float(
+                getattr(layer.centered_instance_layer, "prompt_vis_power", 1.0) or 1.0
+            )
     return layer
 
 
