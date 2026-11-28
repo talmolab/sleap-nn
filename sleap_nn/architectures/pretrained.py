@@ -73,6 +73,7 @@ from torch import nn
 
 from sleap_nn.architectures.common import FreezableEncoderMixin, run_encoder
 from sleap_nn.architectures.encoder_decoder import Decoder
+from sleap_nn.architectures.prompt_adapter import SpatialPromptAdapter
 from sleap_nn.architectures.vit_neck import (
     PYRAMID_SCALES,
     VIT_DIRECT_DECODERS,
@@ -611,6 +612,9 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         vit_final_norm: Optional[bool] = None,
         spatial_heads: bool = False,
         drop_path_rate: Optional[float] = None,
+        prompt_channels: int = 0,
+        prompt_sigma: float = 16.0,
+        prompt_vis_power: float = 1.0,
     ) -> None:
         """Build the wrapped backbone and (Case A/C) decoder."""
         super().__init__()
@@ -649,6 +653,10 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             raise ValueError(message)
         self.vit_decoder = vit_decoder
         self.vit_decoder_channels = int(vit_decoder_channels)
+        self.prompt_channels = int(prompt_channels or 0)
+        self.prompt_sigma = float(prompt_sigma)
+        self.prompt_vis_power = float(prompt_vis_power or 1.0)
+        self.prompt_adapter: Optional[SpatialPromptAdapter] = None
 
         _import_transformers()  # actionable error if the extra is missing
         from transformers import AutoBackbone, AutoConfig
@@ -792,6 +800,12 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                     strides = sorted(by_stride)
                     channels = [by_stride[st] for st in strides]
                 self._build_decoder(strides, channels, max_stride)
+            if self.prompt_channels > 0:
+                self.prompt_adapter = SpatialPromptAdapter(
+                    in_channels=self.prompt_channels,
+                    embed_dim=self.hidden_size,
+                    patch_size=self.patch_size,
+                )
             self.enc.train()
             return
 
@@ -1527,8 +1541,12 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
 
         The LightningModule applies xavier init to the whole model (clobbering the
         encoder), then calls this to restore the pretrained weights — mirroring the
-        convnext/swint ImageNet-load ordering.
+        convnext/swint ImageNet-load ordering. Also re-zeroes any zero-initialized
+        spatial prompt adapter so ``init_weights='xavier'`` never breaks identity
+        parity at initialization.
         """
+        if getattr(self, "prompt_adapter", None) is not None:
+            self.prompt_adapter.reset_zero_init()
         if self._pretrained_sd is None:
             return
         self.enc.load_state_dict(self._pretrained_sd)
@@ -1651,6 +1669,9 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             vit_final_norm=get("vit_final_norm", None),
             spatial_heads=spatial_heads,
             drop_path_rate=get("drop_path_rate", None),
+            prompt_channels=get("prompt_channels", 0),
+            prompt_sigma=get("prompt_sigma", 16.0),
+            prompt_vis_power=get("prompt_vis_power", 1.0),
         )
 
     # ------------------------------------------------------------------ forward
@@ -1705,6 +1726,97 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             **self._timm_kwargs,
         )
 
+    def _timm_intermediates_with_prompt(
+        self,
+        x: torch.Tensor,
+        indices: List[int],
+        prompt_delta: torch.Tensor,
+    ) -> List[torch.Tensor]:
+        """Run timm plain-ViT blocks with ``prompt_delta`` added to patch embeddings.
+
+        Pure tensor path (no forward hooks on ``patch_embed``) so ``torch.compile``,
+        ONNX, and TensorRT trace cleanly without graph breaks. Mirrors
+        ``timm.models.eva.Eva.forward_intermediates`` and
+        ``timm.models.vision_transformer.VisionTransformer.forward_intermediates``.
+        """
+        timm_model = self.enc.timm_model
+        if getattr(self, "_timm_grad_ckpt", False):
+            on = self.enc.training and torch.is_grad_enabled()
+            if getattr(self, "_timm_grad_ckpt_on", None) != on:
+                timm_model.set_grad_checkpointing(on)
+                self._timm_grad_ckpt_on = on
+
+        if hasattr(timm_model, "patch_embed") and hasattr(timm_model, "blocks"):
+            from timm.models._features import feature_take_indices
+            from torch.utils.checkpoint import checkpoint as _grad_ckpt
+
+            b, _, height, width = x.shape
+            take_indices, max_index = feature_take_indices(
+                len(timm_model.blocks), indices
+            )
+            take_set = set(take_indices)
+
+            pe = timm_model.patch_embed(x)
+            pe = SpatialPromptAdapter.add_to_patch_embeddings(pe, prompt_delta)
+            pos_out = timm_model._pos_embed(pe)
+            if isinstance(pos_out, tuple):
+                tokens, rot_pos_embed = pos_out
+            else:
+                tokens, rot_pos_embed = pos_out, None
+            if getattr(timm_model, "patch_drop", None) is not None:
+                tokens = timm_model.patch_drop(tokens)
+            if getattr(timm_model, "norm_pre", None) is not None:
+                tokens = timm_model.norm_pre(tokens)
+
+            stop_early = bool(self._timm_kwargs.get("stop_early", False))
+            blocks = (
+                timm_model.blocks
+                if (torch.jit.is_scripting() or not stop_early)
+                else timm_model.blocks[: max_index + 1]
+            )
+            rope_mixed = bool(getattr(timm_model, "rope_mixed", False))
+            grad_ckpt = (
+                bool(getattr(timm_model, "grad_checkpointing", False))
+                and not torch.jit.is_scripting()
+            )
+
+            intermediates: List[torch.Tensor] = []
+            for i, blk in enumerate(blocks):
+                if rot_pos_embed is not None:
+                    rope_i = rot_pos_embed[i] if rope_mixed else rot_pos_embed
+                    if grad_ckpt:
+                        tokens = _grad_ckpt(
+                            blk, tokens, rope=rope_i, use_reentrant=False
+                        )
+                    else:
+                        tokens = blk(tokens, rope=rope_i)
+                else:
+                    if grad_ckpt:
+                        tokens = _grad_ckpt(blk, tokens, use_reentrant=False)
+                    else:
+                        tokens = blk(tokens)
+                if i in take_set:
+                    intermediates.append(tokens)
+
+            n_prefix = int(getattr(timm_model, "num_prefix_tokens", 0) or 0)
+            if n_prefix:
+                intermediates = [y[:, n_prefix:] for y in intermediates]
+            gh, gw = timm_model.patch_embed.dynamic_feat_size((height, width))
+            return [
+                y.reshape(-1, gh, gw, y.shape[-1]).permute(0, 3, 1, 2).contiguous()
+                for y in intermediates
+            ]
+
+        handle = timm_model.patch_embed.register_forward_hook(
+            lambda _m, _inp, out: SpatialPromptAdapter.add_to_patch_embeddings(
+                out, prompt_delta
+            )
+        )
+        try:
+            return self._timm_intermediates(x, indices)
+        finally:
+            handle.remove()
+
     def _stage_maps(self, x: torch.Tensor) -> List[torch.Tensor]:
         """Stage outputs of a hierarchical encoder (Case A/B), finest first."""
         if self.is_timm:
@@ -1721,7 +1833,9 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             for norm, final in zip(self.tap_norms, final_taps)
         ]
 
-    def _tap_tokens(self, x: torch.Tensor) -> List[torch.Tensor]:
+    def _tap_tokens(
+        self, x: torch.Tensor, prompt: Optional[torch.Tensor] = None
+    ) -> List[torch.Tensor]:
         """Run a plain ViT and return the tapped layers as NCHW token maps.
 
         The input is resampled so its token grid is ``H / token_stride`` by
@@ -1733,11 +1847,33 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         size = (gh * self.patch_size, gw * self.patch_size)
         if (h, w) != size:
             x = F.interpolate(x, size=size, mode="bilinear", align_corners=False)
+        prompt_delta = None
+        if self.prompt_adapter is not None:
+            if prompt is not None:
+                p = prompt
+                if p.shape[-2:] != size:
+                    p = F.interpolate(
+                        p, size=size, mode="bilinear", align_corners=False
+                    )
+                prompt_delta = self.prompt_adapter(p)
+            elif self.prompt_adapter.proj.bias is not None:
+                # Match Conv2d(zeros) == proj.bias so eager prompt=None equals
+                # prompt=zeros (and 2-input ONNX/TRT exports fed zero prompts)
+                # even after training moves proj.bias away from zero.
+                prompt_delta = (
+                    self.prompt_adapter.proj.bias.to(device=x.device, dtype=x.dtype)
+                    .view(1, -1, 1, 1)
+                    .expand(x.shape[0], -1, gh, gw)
+                )
         if self.is_timm:
             # timm strips prefix tokens and returns NCHW grids itself, one per
             # distinct block (a repeated tap is looked up again below).
             unique = sorted(set(self.layers))
-            maps = self._timm_intermediates(x, [layer - 1 for layer in unique])
+            indices = [layer - 1 for layer in unique]
+            if prompt_delta is not None:
+                maps = self._timm_intermediates_with_prompt(x, indices, prompt_delta)
+            else:
+                maps = self._timm_intermediates(x, indices)
             by_layer = dict(zip(unique, maps))
             return [
                 norm(by_layer[layer].permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
@@ -1748,7 +1884,24 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             # MAE shuffles tokens by argsort(noise); monotone noise keeps the order.
             noise = torch.arange(gh * gw, device=x.device, dtype=x.dtype)
             kwargs["noise"] = noise.unsqueeze(0).expand(b, -1)
-        hidden_states = self.enc(pixel_values=x, **kwargs).hidden_states
+        if prompt_delta is not None:
+            patch_mod = getattr(
+                getattr(self.enc, "embeddings", None), "patch_embeddings", None
+            )
+            if patch_mod is not None:
+                handle = patch_mod.register_forward_hook(
+                    lambda _m, _inp, out: SpatialPromptAdapter.add_to_patch_embeddings(
+                        out, prompt_delta
+                    )
+                )
+                try:
+                    hidden_states = self.enc(pixel_values=x, **kwargs).hidden_states
+                finally:
+                    handle.remove()
+            else:
+                hidden_states = self.enc(pixel_values=x, **kwargs).hidden_states
+        else:
+            hidden_states = self.enc(pixel_values=x, **kwargs).hidden_states
 
         maps = []
         for norm, layer in zip(self._tap_norm_fns(), self.layers):
@@ -1773,12 +1926,16 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         """
         return run_encoder(self._tap_tokens, self._normalize(x))
 
-    def forward(self, x: torch.Tensor) -> Dict[str, Any]:
+    def forward(
+        self, x: torch.Tensor, prompt: Optional[torch.Tensor] = None
+    ) -> Dict[str, Any]:
         """Forward pass emitting the sleap-nn backbone dict contract.
 
         Args:
             x: Input tensor ``(B, in_channels, H, W)`` in ``[0, 1]`` (grayscale is
                 already replicated to 3 channels upstream in `Model.forward`).
+            prompt: Optional ``(B, prompt_channels, H, W)`` spatial prompt map
+                injected into ViT patch embeddings via :attr:`prompt_adapter`.
 
         Returns:
             Case A/C: ``{"outputs": [...], "strides": [...], "middle_output":
@@ -1795,7 +1952,10 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             return self.token_maps(x)
         x = self._normalize(x)
         if self.token_path:
-            feats = run_encoder(self._tap_tokens, x)
+            if prompt is not None and self.prompt_adapter is not None:
+                feats = run_encoder(self._tap_tokens, x, prompt)
+            else:
+                feats = run_encoder(self._tap_tokens, x)
         else:
             feats = run_encoder(self._stage_maps, x)
 

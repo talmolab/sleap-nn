@@ -90,6 +90,9 @@ class ONNXBackend:
     _input_name: str = attrs.field(default="", init=False, repr=False)
     _input_dtype: Optional[np.dtype] = attrs.field(default=None, init=False, repr=False)
     _input_channels: Optional[int] = attrs.field(default=None, init=False, repr=False)
+    _input_specs: list[Tuple[str, Optional[np.dtype], Optional[int]]] = attrs.field(
+        factory=list, init=False, repr=False
+    )
     _output_names: list[str] = attrs.field(factory=list, init=False, repr=False)
 
     def __attrs_post_init__(self) -> None:
@@ -113,20 +116,23 @@ class ONNXBackend:
         )
         self._session = ort.InferenceSession(self.model_path, providers=providers)
 
-        in_info = self._session.get_inputs()[0]
-        self._input_name = in_info.name
-        self._input_dtype = _onnx_dtype_to_numpy(in_info.type)
-        in_shape = getattr(in_info, "shape", None)
-        ch = (
-            in_shape[1]
-            if isinstance(in_shape, (list, tuple)) and len(in_shape) >= 4
-            else None
-        )
-        self._input_channels = (
-            int(ch)
-            if isinstance(ch, int) and not isinstance(ch, bool) and ch > 0
-            else None
-        )
+        self._input_specs = []
+        for in_info in self._session.get_inputs():
+            in_dtype = _onnx_dtype_to_numpy(in_info.type)
+            in_shape = getattr(in_info, "shape", None)
+            ch = (
+                in_shape[1]
+                if isinstance(in_shape, (list, tuple)) and len(in_shape) >= 4
+                else None
+            )
+            in_ch = (
+                int(ch)
+                if isinstance(ch, int) and not isinstance(ch, bool) and ch > 0
+                else None
+            )
+            self._input_specs.append((in_info.name, in_dtype, in_ch))
+
+        self._input_name, self._input_dtype, self._input_channels = self._input_specs[0]
         self._output_names = [out.name for out in self._session.get_outputs()]
 
     # ──────────────────────────────────────────────────────────────────
@@ -139,16 +145,29 @@ class ONNXBackend:
         return self._input_channels
 
     @property
+    def input_names(self) -> list[str]:
+        """Ordered input tensor names of the ONNX graph."""
+        return [spec[0] for spec in self._input_specs]
+
+    @property
     def does_baked_postproc(self) -> bool:
         """ONNX wrappers bake peak finding into the graph."""
         return True
 
-    def __call__(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def __call__(
+        self,
+        x: torch.Tensor,
+        extra_inputs: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> Dict[str, torch.Tensor]:
         """Run the ONNX session.
 
         Args:
-            x: Input tensor. Cast to the session's expected dtype before
+            x: Primary input tensor. Cast to the session's expected dtype before
                 handoff (most exported wrappers expect ``uint8``).
+            extra_inputs: Optional mapping of secondary input names (e.g.
+                ``"prompt_maps"``) to tensors for multi-input graphs. Any
+                omitted secondary input defaults to zeros matching the primary
+                input's batch and spatial shape.
 
         Returns:
             Dict mapping the session's output names to torch tensors.
@@ -159,7 +178,18 @@ class ONNXBackend:
         if self._input_dtype is not None and np_x.dtype != self._input_dtype:
             np_x = np_x.astype(self._input_dtype)
 
-        outputs = self._session.run(None, {self._input_name: np_x})
+        feed = {self._input_name: np_x}
+        for name, dtype, ch in self._input_specs[1:]:
+            if extra_inputs is not None and name in extra_inputs:
+                arr = extra_inputs[name].detach().cpu().numpy()
+                if dtype is not None and arr.dtype != dtype:
+                    arr = arr.astype(dtype)
+            else:
+                shape = (np_x.shape[0], ch or 1, *np_x.shape[2:])
+                arr = np.zeros(shape, dtype=dtype or np.float32)
+            feed[name] = arr
+
+        outputs = self._session.run(None, feed)
         return {
             name: torch.from_numpy(np.asarray(out))
             for name, out in zip(self._output_names, outputs)
@@ -168,7 +198,11 @@ class ONNXBackend:
     def warmup(self, input_shape: Tuple[int, ...]) -> None:
         """Run a single dummy forward to prime the runtime / GPU caches."""
         dummy = np.zeros(input_shape, dtype=self._input_dtype or np.float32)
-        self._session.run(None, {self._input_name: dummy})
+        feed = {self._input_name: dummy}
+        for name, dtype, ch in self._input_specs[1:]:
+            shape = (input_shape[0], ch or 1, *input_shape[2:])
+            feed[name] = np.zeros(shape, dtype=dtype or np.float32)
+        self._session.run(None, feed)
 
     # ──────────────────────────────────────────────────────────────────
     # Convenience constructor

@@ -36,3 +36,20 @@ class NetworkONNXWrapper(BaseExportWrapper):
         """Run the network and return the raw head outputs."""
         out = self.model(self._normalize_uint8(image))
         return {name: out[name] for name in self.head_names}
+
+
+class PromptedNetworkONNXWrapper(NetworkONNXWrapper):
+    """Two-input network-only export wrapper for spatially prompted pose models.
+
+    Takes ``(image, prompt_maps)`` where ``image`` is ``[0, 255]`` (uint8 or
+    float32) and ``prompt_maps`` is ``(B, C_p, H, W)`` float32 in ``[0, 1]``
+    (zeros for box-only fallback), normalizes ``image`` in-graph, and passes
+    ``prompt=prompt_maps`` directly into the backbone's spatial prompt adapter.
+    """
+
+    def forward(
+        self, image: torch.Tensor, prompt_maps: torch.Tensor
+    ) -> Dict[str, torch.Tensor]:
+        """Run the prompted network and return the raw head outputs."""
+        out = self.model(self._normalize_uint8(image), prompt=prompt_maps)
+        return {name: out[name] for name in self.head_names}
