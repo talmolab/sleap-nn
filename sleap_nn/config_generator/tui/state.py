@@ -460,6 +460,17 @@ class ConfigState:
         )
         return max(crop, self._ci_min_crop_size)
 
+    @property
+    def effective_in_channels(self) -> int:
+        """Effective input channels sent to the model backbone (1 or 3)."""
+        if self._ensure_rgb:
+            return 3
+        if self._ensure_grayscale:
+            return 1
+        if self.stats is not None:
+            return self.stats.num_channels
+        return 1
+
     def _estimate_params(
         self, backbone: str, filters: int, filters_rate: float, max_stride: int
     ) -> int:
@@ -470,7 +481,7 @@ class ConfigState:
                 return 28_000_000
             return 50_000_000
 
-        in_channels = 3 if self._ensure_rgb else 1
+        in_channels = self.effective_in_channels
         num_keypoints = self.stats.num_nodes if self.stats else 1
         return estimate_unet_params(
             filters=filters,

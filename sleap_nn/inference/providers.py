@@ -669,9 +669,12 @@ class LabelsProvider:
         if isinstance(self.labels, sio.Labels):
             self._sio_labels = self.labels
         else:
+            from sleap_nn.data.providers import clear_legacy_hidden_points
+
             self._sio_labels = sio.load_slp(
                 str(self.labels), **(self.remote_kwargs or {})
             )
+            clear_legacy_hidden_points(self._sio_labels)
 
         if self.only_labeled_frames and self.exclude_user_labeled:
             raise ValueError(

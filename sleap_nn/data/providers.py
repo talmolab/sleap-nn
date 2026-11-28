@@ -613,6 +613,7 @@ class LabelsReader(Thread):
     ):
         """Create LabelsReader from a .slp filename."""
         labels = sio.load_slp(filename)
+        clear_legacy_hidden_points(labels)
         frame_buffer = Queue(maxsize=queue_maxsize)
         return cls(
             labels,

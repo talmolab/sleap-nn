@@ -598,9 +598,11 @@ def iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return inter / np.maximum(area_a[:, None] + area_b[None, :] - inter, 1e-9)
 
 
-def keypoint_extent(inst: sio.Instance) -> Optional[np.ndarray]:
+def keypoint_extent(
+    inst: sio.Instance, *, invisible_as_nan: bool = False
+) -> Optional[np.ndarray]:
     """The xyxy extent of an instance's labeled points with coordinates (occluded too)."""
-    pts = inst.numpy(invisible_as_nan=False)
+    pts = inst.numpy(invisible_as_nan=invisible_as_nan)
     pts = pts[np.isfinite(pts).all(1)]
     if len(pts) == 0:
         return None
@@ -612,7 +614,10 @@ def _is_category(box: sio.BoundingBox, category: str) -> bool:
 
 
 def gt_people(
-    lf: sio.LabeledFrame, category: str = DEFAULT_CATEGORY
+    lf: sio.LabeledFrame,
+    category: str = DEFAULT_CATEGORY,
+    *,
+    invisible_as_nan: bool = False,
 ) -> Tuple[np.ndarray, List[Optional[sio.Instance]], List[str]]:
     """Ground-truth people of a frame, the targets detections are matched to.
 
@@ -640,7 +645,7 @@ def gt_people(
     for inst in lf.user_instances:
         if id(inst) in linked:
             continue
-        ext = keypoint_extent(inst)
+        ext = keypoint_extent(inst, invisible_as_nan=invisible_as_nan)
         if ext is None:
             continue
         boxes.append(ext.tolist())
@@ -727,6 +732,9 @@ def match_detections(
         raise ValueError(
             f"{len(detections)} detection frames for {len(frames)} labeled frames."
         )
+    from sleap_nn.data.providers import has_legacy_hidden_points
+
+    legacy_hidden = has_legacy_hidden_points(labels)
     person = shared_category(labels, category)
     rows: List[Tuple[bool, float, str]] = []
     n_added = n_linked = n_nokpt_matched = oob = n_removed = 0
@@ -736,7 +744,7 @@ def match_detections(
         det_boxes = np.asarray(detections.boxes[i], np.float64)[keep]
         det_scores = scores[keep]
 
-        gt, insts, kinds = gt_people(lf, category)
+        gt, insts, kinds = gt_people(lf, category, invisible_as_nan=legacy_hidden)
         gi, di, ious = match_frame(gt, det_boxes, min_iou)
         det_to_inst, matched, det_iou = {}, {}, {}
         for g, d, v in zip(gi, di, ious):
@@ -751,7 +759,7 @@ def match_detections(
             if inst is None:
                 continue
             rows.append((g in matched, matched.get(g, 0.0), kind))
-            ext = keypoint_extent(inst)
+            ext = keypoint_extent(inst, invisible_as_nan=legacy_hidden)
             if hw is not None and ext is not None:
                 H, W = hw
                 if ext[2] > W + 2 or ext[3] > H + 2:

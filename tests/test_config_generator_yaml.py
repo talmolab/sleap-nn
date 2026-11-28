@@ -740,3 +740,222 @@ def test_tui_topdown_bbox_selection(tmp_path):
             await pilot.pause()
 
     asyncio.run(run())
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Analyzer & RGB channel regressions (user-only stats, legacy hidden points, RGB)
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def _make_video(tmp_path, name: str, n_frames: int, h: int, w: int, c: int):
+    """Create a real image-backed Video of shape (n_frames, h, w, c)."""
+    import imageio.v3 as iio
+    import numpy as np
+    import sleap_io as sio
+
+    paths = []
+    for i in range(n_frames):
+        p = tmp_path / f"{name}_{i}.png"
+        if c == 1:
+            arr = np.zeros((h, w), dtype=np.uint8)
+        else:
+            arr = np.zeros((h, w, c), dtype=np.uint8)
+            # Non-uniform channels so PNG/SLP embedding preserves RGB instead of
+            # collapsing identical R=G=B planes to grayscale.
+            arr[:, :, 0] = 255
+        iio.imwrite(p, arr)
+        paths.append(str(p))
+    return sio.Video.from_filename(paths)
+
+
+def test_analyze_slp_ignores_predicted_instances(tmp_path):
+    """`analyze_slp` ignores predicted instances (in both mixed and pred-only frames)."""
+    import numpy as np
+    import sleap_io as sio
+
+    from sleap_nn.config_generator.analyzer import analyze_slp
+
+    skel = sio.Skeleton(["a", "b"])
+    video = _make_video(tmp_path, "mixed", 4, 256, 256, 1)
+    t_a, t_b = sio.Track("A"), sio.Track("B")
+    t_p1, t_p2 = sio.Track("Pred1"), sio.Track("Pred2")
+
+    # Frame 0: 1 small user instance + 1 huge predicted instance.
+    lf0 = sio.LabeledFrame(
+        video=video,
+        frame_idx=0,
+        instances=[
+            sio.Instance.from_numpy(
+                np.array([[10.0, 10.0], [30.0, 20.0]]), skeleton=skel, track=t_a
+            ),
+            sio.PredictedInstance.from_numpy(
+                np.array([[0.0, 0.0], [200.0, 200.0]]),
+                skeleton=skel,
+                track=t_p1,
+                score=0.9,
+            ),
+        ],
+    )
+    # Frame 1: predicted-only frame with 3 overlapping huge instances.
+    lf1 = sio.LabeledFrame(
+        video=video,
+        frame_idx=1,
+        instances=[
+            sio.PredictedInstance.from_numpy(
+                np.array([[10.0, 10.0], [180.0, 180.0]]),
+                skeleton=skel,
+                track=t_p1,
+                score=0.8,
+            ),
+            sio.PredictedInstance.from_numpy(
+                np.array([[15.0, 15.0], [185.0, 185.0]]),
+                skeleton=skel,
+                track=t_p2,
+                score=0.7,
+            ),
+            sio.PredictedInstance.from_numpy(
+                np.array([[20.0, 20.0], [190.0, 190.0]]),
+                skeleton=skel,
+                score=0.6,
+            ),
+        ],
+    )
+    # Frame 2: 2 non-overlapping user instances (30x20 boxes).
+    lf2 = sio.LabeledFrame(
+        video=video,
+        frame_idx=2,
+        instances=[
+            sio.Instance.from_numpy(
+                np.array([[10.0, 10.0], [40.0, 30.0]]), skeleton=skel, track=t_a
+            ),
+            sio.Instance.from_numpy(
+                np.array([[100.0, 100.0], [130.0, 120.0]]), skeleton=skel, track=t_b
+            ),
+        ],
+    )
+    path = tmp_path / "mixed.pkg.slp"
+    sio.save_slp(sio.Labels([lf0, lf1, lf2]), str(path), embed="all")
+
+    stats = analyze_slp(str(path))
+    assert stats.num_labeled_frames == 2
+    assert stats.max_instances_per_frame == 2
+    assert stats.total_instances == 3
+    assert stats.avg_instances_per_frame == pytest.approx(1.5)
+    assert stats.max_bbox_size == pytest.approx(30.0)
+    assert stats.overlap_frequency == 0.0
+    assert stats.touch_frequency == 0.0
+    assert stats.has_tracks is True
+    assert stats.num_tracks == 2
+
+    # Explicitly opting into predicted instances still sees all frames/instances.
+    all_stats = analyze_slp(str(path), user_instances_only=False)
+    assert all_stats.num_labeled_frames == 3
+    assert all_stats.max_instances_per_frame == 3
+    assert all_stats.max_bbox_size == pytest.approx(200.0)
+
+
+def test_analyze_slp_clears_legacy_hidden_points(tmp_path):
+    """Stale hidden-point coordinates in pre-3.0 files must not inflate bbox / crop size."""
+    import numpy as np
+    import sleap_io as sio
+
+    from sleap_nn.config_generator.analyzer import analyze_slp
+
+    skel = sio.Skeleton(["head", "mid", "tail"])
+    video = _make_video(tmp_path, "legacy", 1, 800, 800, 1)
+    inst0 = sio.Instance.from_numpy(
+        np.array([[100.0, 100.0], [140.0, 120.0], [650.0, 650.0]]), skeleton=skel
+    )
+    inst0.points["visible"][2] = False  # stale coordinate far away
+    inst1 = sio.Instance.from_numpy(
+        np.array([[300.0, 300.0], [330.0, 315.0], [340.0, 320.0]]), skeleton=skel
+    )
+    path = tmp_path / "legacy_stale.pkg.slp"
+    sio.save_slp(
+        sio.Labels(
+            [sio.LabeledFrame(video=video, frame_idx=0, instances=[inst0, inst1])]
+        ),
+        str(path),
+        legacy_format=True,
+        embed="all",
+    )
+
+    stats = analyze_slp(str(path))
+    assert stats.max_bbox_size == pytest.approx(40.0)
+    gen = ConfigGenerator.from_slp(str(path)).auto()
+    ci = gen.build_centered_instance()
+    assert ci.data_config.preprocessing.crop_size < 200
+
+
+def test_rgb_dataset_emits_three_in_channels(tmp_path):
+    """RGB datasets emit `in_channels: 3` without forcing `ensure_rgb` conversion."""
+    import numpy as np
+    import sleap_io as sio
+
+    from sleap_nn.config_generator.tui.state import ConfigState
+
+    skel = sio.Skeleton(["a", "b"])
+    video = _make_video(tmp_path, "rgb", 2, 256, 256, 3)
+    lf = sio.LabeledFrame(
+        video=video,
+        frame_idx=0,
+        instances=[
+            sio.Instance.from_numpy(
+                np.array([[40.0, 40.0], [80.0, 60.0]]), skeleton=skel
+            ),
+            sio.Instance.from_numpy(
+                np.array([[140.0, 140.0], [180.0, 160.0]]), skeleton=skel
+            ),
+        ],
+    )
+    path = tmp_path / "rgb.pkg.slp"
+    sio.save_slp(sio.Labels([lf]), str(path), embed="all")
+
+    for pipeline in (
+        "single_instance",
+        "centroid",
+        "centered_instance",
+        "bottomup",
+        "bbox_ssd",
+        "bbox_centernet",
+    ):
+        cfg = ConfigGenerator.from_slp(str(path)).auto().pipeline(pipeline).build()
+        assert cfg.data_config.preprocessing.ensure_rgb is False
+        assert cfg.data_config.preprocessing.ensure_grayscale is False
+        assert cfg.model_config.backbone_config.unet.in_channels == 3
+
+    # Paired top-down detector + CI both preserve 3 channels.
+    pair = ConfigGenerator.from_slp(str(path)).auto().pipeline("topdown_bbox_ssd")
+    assert pair.build_detector().model_config.backbone_config.unet.in_channels == 3
+    assert (
+        pair.build_centered_instance().model_config.backbone_config.unet.in_channels
+        == 3
+    )
+
+    # Switching to a pretrained backbone on grayscale enables ensure_rgb; on RGB it does not.
+    gray_conv = (
+        ConfigGenerator.from_slp(FIXTURE_SLP)
+        .auto()
+        .pipeline("single_instance")
+        .backbone("convnext_tiny")
+        .build()
+    )
+    assert gray_conv.data_config.preprocessing.ensure_rgb is True
+    assert gray_conv.model_config.backbone_config.convnext.in_channels == 3
+
+    rgb_conv = (
+        ConfigGenerator.from_slp(str(path))
+        .auto()
+        .pipeline("single_instance")
+        .backbone("convnext_tiny")
+        .build()
+    )
+    assert rgb_conv.data_config.preprocessing.ensure_rgb is False
+    assert rgb_conv.model_config.backbone_config.convnext.in_channels == 3
+
+    # TUI state tracks effective channels accurately for RGB datasets.
+    state = ConfigState(str(path))
+    state.auto_configure()
+    assert state.effective_in_channels == 3
+    state._ensure_grayscale = True
+    assert state.effective_in_channels == 1
