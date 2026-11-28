@@ -2223,6 +2223,176 @@ class CenteredInstanceDataset(BaseDataset):
         """Return number of instances in the labels object."""
         return len(self.instance_idx_list)
 
+    def _is_size_matched(self, height: int, width: int) -> bool:
+        """Whether the size matcher (``max_hw``) leaves a ``height x width`` frame as is."""
+        max_h, max_w = self.max_hw
+        return (max_h is None or int(max_h) == int(height)) and (
+            max_w is None or int(max_w) == int(width)
+        )
+
+    def _crop_window_from_frame(
+        self,
+        frame: np.ndarray,
+        boxes: torch.Tensor,
+        size: Tuple[int, int],
+    ) -> torch.Tensor:
+        """Crop ``boxes`` from an ``(H, W, C)`` frame, reading only the sampled window.
+
+        Returns the same bytes as full-frame channel conversion followed by
+        :func:`crop_and_resize`, without a full-frame tensor copy, colour
+        conversion, or Skia RGBA copy.
+
+        The exception is an RGB frame converted to grey: torchvision's conversion
+        accumulates with ``add_(..., alpha=...)``, whose vectorized loop can
+        differ by one grey level from its scalar tail depending on element
+        alignment, so the conversion still runs on the whole frame before taking
+        the window (matching :meth:`EmbeddingDataset._crop_window`).
+        """
+        frame_hw = (int(frame.shape[0]), int(frame.shape[1]))
+        y0, y1, x0, x1 = crop_window_bounds(boxes, frame_hw)
+        if frame.shape[2] == 3 and self.ensure_grayscale and not self.ensure_rgb:
+            full = np.expand_dims(np.transpose(frame, (2, 0, 1)), axis=0)
+            window = convert_to_grayscale(torch.from_numpy(full.copy()))[
+                ..., y0:y1, x0:x1
+            ]
+        else:
+            # Always copy: `frame` may be a shared cache entry, and decoded RGB
+            # frames can have a negative channel stride (BGR -> RGB) that
+            # `ascontiguousarray` preserves on an empty window (crop off frame).
+            window = np.transpose(frame[y0:y1, x0:x1], (2, 0, 1)).copy(order="C")
+            window = torch.from_numpy(window).unsqueeze(0)
+            if self.ensure_rgb:
+                window = convert_to_rgb(window)
+            elif self.ensure_grayscale:
+                window = convert_to_grayscale(window)
+        return crop_and_resize_skia_window(window, (x0, y0), frame_hw, boxes, size)
+
+    @staticmethod
+    def _crop_window_from_tensor(
+        image: torch.Tensor,
+        boxes: torch.Tensor,
+        size: Tuple[int, int],
+    ) -> torch.Tensor:
+        """Crop ``boxes`` from a ``(1, C, H, W)`` tensor via :func:`crop_and_resize_skia_window`."""
+        if not bool(torch.isfinite(boxes).all()):
+            return crop_and_resize(image, boxes=boxes, size=size)
+        frame_hw = (int(image.shape[-2]), int(image.shape[-1]))
+        y0, y1, x0, x1 = crop_window_bounds(boxes, frame_hw)
+        return crop_and_resize_skia_window(
+            image[..., y0:y1, x0:x1], (x0, y0), frame_hw, boxes, size
+        )
+
+    def _crop_for_augmentation_from_frame(
+        self,
+        frame: np.ndarray,
+        instance: torch.Tensor,
+        centroid: torch.Tensor,
+        box: Optional[np.ndarray],
+        eff_scale: float,
+    ) -> Optional[Dict]:
+        """Windowed equivalent of :meth:`_crop_for_augmentation` on an ``(H, W, C)`` frame.
+
+        Returns ``None`` if the crop corners are non-finite so the caller falls
+        back to the full-frame path.
+        """
+        if self.bbox_crop is None:
+            crop_size = (
+                (np.array([self.crop_size, self.crop_size]) * np.sqrt(2))
+                .astype(np.int32)
+                .tolist()
+            )
+            instance_bbox = torch.unsqueeze(
+                make_centered_bboxes(centroid, crop_size[0], crop_size[1]), 0
+            )
+            if not bool(torch.isfinite(instance_bbox).all()):
+                return None
+            instance_image = self._crop_window_from_frame(
+                frame, instance_bbox, (crop_size[0], crop_size[1])
+            )
+            point = instance_bbox[0][0]
+            return {
+                "instance_image": instance_image,
+                "instance_bbox": instance_bbox,
+                "instance": (instance - point).unsqueeze(0),
+                "centroid": (centroid - point).unsqueeze(0),
+            }
+
+        box_t = torch.as_tensor(box, dtype=torch.float32).reshape(1, 4) * float(
+            eff_scale
+        )
+        windows, scales, keep_half = self.bbox_crop.windows(box_t, self.crop_size)
+        m = pre_crop_size(self.crop_size)
+        pre_window = scale_windows(windows, m / self.crop_size)
+        corners = window_corners(pre_window)  # (1, 4, 2)
+        if not bool(torch.isfinite(corners).all()):
+            return None
+        crop = self._crop_window_from_frame(frame, corners, (m, m))
+        if self.bbox_crop.aspect == "letterbox":
+            crop = letterbox_crops(crop, keep_half)
+        return {
+            "instance_image": crop,
+            "instance_bbox": corners,
+            "instance": points_to_crop(instance[None], pre_window, scales),
+            "centroid": torch.full((1, 2), m / 2 - 0.5),
+            # Frame -> final-crop geometry (size-matched pixels), for mapping
+            # predictions on un-augmented samples back to the frame.
+            "crop_window": windows,
+            "crop_scale": scales,
+            "input_scale": torch.tensor(float(self.scale)),
+        }
+
+    def _extract_pre_crop(
+        self,
+        img: np.ndarray,
+        instances: torch.Tensor,
+        located: torch.Tensor,
+        crop_box: Optional[np.ndarray],
+    ) -> Tuple[Dict, float]:
+        """Size-match (when needed) and cut the pre-augmentation crop.
+
+        When the size matcher leaves ``img`` unchanged, crops directly from the
+        sampled window of ``img`` (read-only) without copying or converting the
+        full frame.
+        """
+        orig_h, orig_w = int(img.shape[0]), int(img.shape[1])
+        if self._is_size_matched(orig_h, orig_w):
+            eff_scale = 1.0
+            centroids = generate_centroids(
+                located,
+                anchor_ind=self.anchor_ind,
+                method=self.centroid_method,
+                fallback=self.centroid_fallback,
+            )
+            sample = self._crop_for_augmentation_from_frame(
+                img, instances[0], centroids[0], crop_box, eff_scale
+            )
+            if sample is not None:
+                return sample, eff_scale
+
+        image = np.expand_dims(np.transpose(img, (2, 0, 1)), axis=0)  # (1, C, H, W)
+        image = torch.from_numpy(image.copy())
+        if self.ensure_rgb:
+            image = convert_to_rgb(image)
+        elif self.ensure_grayscale:
+            image = convert_to_grayscale(image)
+
+        image, eff_scale = apply_sizematcher(
+            image,
+            max_height=self.max_hw[0],
+            max_width=self.max_hw[1],
+        )
+        scaled_instances = instances * eff_scale
+        centroids = generate_centroids(
+            located * eff_scale,
+            anchor_ind=self.anchor_ind,
+            method=self.centroid_method,
+            fallback=self.centroid_fallback,
+        )
+        sample = self._crop_for_augmentation(
+            image, scaled_instances[0], centroids[0], crop_box, eff_scale
+        )
+        return sample, eff_scale
+
     def _crop_for_augmentation(
         self,
         image: torch.Tensor,
@@ -2259,7 +2429,7 @@ class CenteredInstanceDataset(BaseDataset):
         m = pre_crop_size(self.crop_size)
         pre_window = scale_windows(windows, m / self.crop_size)
         corners = window_corners(pre_window)  # (1, 4, 2)
-        crop = crop_and_resize(image, boxes=corners, size=(m, m))
+        crop = self._crop_window_from_tensor(image, corners, (m, m))
         if self.bbox_crop.aspect == "letterbox":
             crop = letterbox_crops(crop, keep_half)
         return {
@@ -2284,10 +2454,10 @@ class CenteredInstanceDataset(BaseDataset):
                 0,
             )  # (n_samples=1, 4, 2)
 
-            sample["instance_image"] = crop_and_resize(
+            sample["instance_image"] = self._crop_window_from_tensor(
                 sample["instance_image"],
-                boxes=sample["instance_bbox"],
-                size=(self.crop_size, self.crop_size),
+                sample["instance_bbox"],
+                (self.crop_size, self.crop_size),
             )
             point = sample["instance_bbox"][0][0]
             center_instance = sample["instance"] - point
@@ -2302,10 +2472,10 @@ class CenteredInstanceDataset(BaseDataset):
         origin = sample["centroid"][0] + 0.5 - self.crop_size / 2
         window = torch.cat([origin, origin + self.crop_size])[None]
         sample["instance_bbox"] = window_corners(window)  # (n_samples=1, 4, 2)
-        sample["instance_image"] = crop_and_resize(
+        sample["instance_image"] = self._crop_window_from_tensor(
             sample["instance_image"],
-            boxes=sample["instance_bbox"],
-            size=(self.crop_size, self.crop_size),
+            sample["instance_bbox"],
+            (self.crop_size, self.crop_size),
         )
         sample["instance"] = sample["instance"] - origin
         sample["centroid"] = sample["centroid"] - origin
@@ -2321,6 +2491,8 @@ class CenteredInstanceDataset(BaseDataset):
         lf_frame_idx = sample["frame_idx"]
         crop_box = sample.get("bbox")
 
+        # The frame may be shared with the in-memory cache; nothing below writes
+        # to it in place.
         if self.cache_img is not None:
             instances_list = sample["instances"]
             if self.cache_img == "disk":
@@ -2330,7 +2502,7 @@ class CenteredInstanceDataset(BaseDataset):
                     )
                 )
             elif self.cache_img == "memory":
-                img = self.cache[(labels_idx, lf_idx)].copy()
+                img = self.cache[(labels_idx, lf_idx)]
         else:
             lf = self.labels_list[labels_idx][lf_idx]
             instances_list = lf.instances
@@ -2338,63 +2510,19 @@ class CenteredInstanceDataset(BaseDataset):
         if img.ndim == 2:
             img = np.expand_dims(img, axis=2)
 
-        image = np.transpose(img, (2, 0, 1))  # HWC -> CHW
+        num_instances = len(instances_list)
+        orig_img_height, orig_img_width = img.shape[:2]
 
-        instances = []
-        node_weights = None
-        for i, inst in enumerate(instances_list):
-            # no need to filter empty instances; handled while creating instance_idx_list
-            pts = instance_points(inst, self.supervise_occluded)
-            if i == inst_idx:
-                node_weights, pts = self._instance_node_weights(labels_idx, inst, pts)
-            instances.append(pts)
-        instances = np.stack(instances, axis=0)
-
-        # Add singleton time dimension for single frames.
-        image = np.expand_dims(image, axis=0)  # (n_samples=1, C, H, W)
-        instances = np.expand_dims(
-            instances, axis=0
-        )  # (n_samples=1, num_instances, num_nodes, 2)
-
-        instances = torch.from_numpy(instances.astype("float32"))
-        image = torch.from_numpy(image.copy())
-
-        num_instances, _ = instances.shape[1:3]
-        orig_img_height, orig_img_width = image.shape[-2:]
-
-        instances = instances[:, inst_idx]
-
-        if self.ensure_rgb:
-            image = convert_to_rgb(image)
-        elif self.ensure_grayscale:
-            image = convert_to_grayscale(image)
-
-        # size matcher
-        image, eff_scale = apply_sizematcher(
-            image,
-            max_height=self.max_hw[0],
-            max_width=self.max_hw[1],
-        )
-        instances = instances * eff_scale
+        inst = instances_list[inst_idx]
+        pts = instance_points(inst, self.supervise_occluded)
+        node_weights, pts = self._instance_node_weights(labels_idx, inst, pts)
+        instances = torch.from_numpy(pts.astype("float32"))[None]
 
         # The crop is centered on the instance's labeled points that have
         # coordinates, whether or not occluded estimates are supervised.
-        located = torch.from_numpy(
-            located_points(instances_list[inst_idx]).astype("float32")
-        )[None]
-        # get the centroids based on the anchor idx
-        centroids = generate_centroids(
-            located * eff_scale,
-            anchor_ind=self.anchor_ind,
-            method=self.centroid_method,
-            fallback=self.centroid_fallback,
-        )
+        located = torch.from_numpy(located_points(inst).astype("float32"))[None]
 
-        instance, centroid = instances[0], centroids[0]  # (n_samples=1)
-
-        sample = self._crop_for_augmentation(
-            image, instance, centroid, crop_box, eff_scale
-        )
+        sample, eff_scale = self._extract_pre_crop(img, instances, located, crop_box)
 
         sample["frame_idx"] = torch.tensor(lf_frame_idx, dtype=torch.int32)
         sample["video_idx"] = torch.tensor(video_idx, dtype=torch.int32)
@@ -4112,6 +4240,8 @@ class TopDownCenteredInstanceMultiClassDataset(CenteredInstanceDataset):
         lf_frame_idx = sample["frame_idx"]
         crop_box = sample.get("bbox")
 
+        # The frame may be shared with the in-memory cache; nothing below writes
+        # to it in place.
         if self.cache_img is not None:
             instances_list = sample["instances"]
             if self.cache_img == "disk":
@@ -4121,7 +4251,7 @@ class TopDownCenteredInstanceMultiClassDataset(CenteredInstanceDataset):
                     )
                 )
             elif self.cache_img == "memory":
-                img = self.cache[(labels_idx, lf_idx)].copy()
+                img = self.cache[(labels_idx, lf_idx)]
         else:
             lf = self.labels_list[labels_idx][lf_idx]
             instances_list = lf.instances
@@ -4130,40 +4260,13 @@ class TopDownCenteredInstanceMultiClassDataset(CenteredInstanceDataset):
         if img.ndim == 2:
             img = np.expand_dims(img, axis=2)
 
-        image = np.transpose(img, (2, 0, 1))  # HWC -> CHW
+        num_instances = len(instances_list)
+        orig_img_height, orig_img_width = img.shape[:2]
 
-        # No need to filter empty instances (handled while creating instance_idx).
-        instances = np.stack(
-            [instance_points(inst, self.supervise_occluded) for inst in instances_list],
-            axis=0,
-        )
-
-        # Add singleton time dimension for single frames.
-        image = np.expand_dims(image, axis=0)  # (n_samples=1, C, H, W)
-        instances = np.expand_dims(
-            instances, axis=0
-        )  # (n_samples=1, num_instances, num_nodes, 2)
-
-        instances = torch.from_numpy(instances.astype("float32"))
-        image = torch.from_numpy(image.copy())
-
-        num_instances, _ = instances.shape[1:3]
-        orig_img_height, orig_img_width = image.shape[-2:]
-
-        instances = instances[:, inst_idx]
-
-        if self.ensure_rgb:
-            image = convert_to_rgb(image)
-        elif self.ensure_grayscale:
-            image = convert_to_grayscale(image)
-
-        # size matcher
-        image, eff_scale = apply_sizematcher(
-            image,
-            max_height=self.max_hw[0],
-            max_width=self.max_hw[1],
-        )
-        instances = instances * eff_scale
+        inst = instances_list[inst_idx]
+        instances = torch.from_numpy(
+            instance_points(inst, self.supervise_occluded).astype("float32")
+        )[None]
 
         # get class vectors
         track_ids = torch.Tensor(
@@ -4183,22 +4286,9 @@ class TopDownCenteredInstanceMultiClassDataset(CenteredInstanceDataset):
 
         # The crop is centered on the instance's labeled points that have
         # coordinates, whether or not occluded estimates are supervised.
-        located = torch.from_numpy(
-            located_points(instances_list[inst_idx]).astype("float32")
-        )[None]
-        # get the centroids based on the anchor idx
-        centroids = generate_centroids(
-            located * eff_scale,
-            anchor_ind=self.anchor_ind,
-            method=self.centroid_method,
-            fallback=self.centroid_fallback,
-        )
+        located = torch.from_numpy(located_points(inst).astype("float32"))[None]
 
-        instance, centroid = instances[0], centroids[0]  # (n_samples=1)
-
-        sample = self._crop_for_augmentation(
-            image, instance, centroid, crop_box, eff_scale
-        )
+        sample, eff_scale = self._extract_pre_crop(img, instances, located, crop_box)
 
         sample["frame_idx"] = torch.tensor(lf_frame_idx, dtype=torch.int32)
         sample["video_idx"] = torch.tensor(video_idx, dtype=torch.int32)
