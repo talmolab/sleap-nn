@@ -6467,7 +6467,10 @@ class BBoxDataset(BaseDataset):
             sample_dict["_classes"] = classes
         if kpt:
             sample_dict["_kpt_w"] = pts[..., 2]
+        if isinstance(self, DetrBBoxDataset):
+            sample_dict["_labels_idx"] = int(sample["labels_idx"])
         sample_dict = self._apply_common_preprocessing(sample_dict)
+        sample_dict.pop("_labels_idx", None)
         if "_classes" in sample_dict:  # zoom-out onto a frame may add canvas boxes
             classes = sample_dict.pop("_classes")
             n_boxes = int(classes.shape[0])
@@ -6889,8 +6892,38 @@ class DetrBBoxDataset(BBoxDataset):
             scale = max(scale, side / min(height, width))
         return scale
 
+    @staticmethod
+    def _effective_translucent_occl_p(p_occl: float, n_boxes: int) -> float:
+        """Balance translucent shelter/band exposure on empty/negative frames (min(1.0, 2.0 * p_occl))."""
+        if p_occl <= 0:
+            return 0.0
+        return float(p_occl) if n_boxes > 0 else float(min(1.0, 2.0 * p_occl))
+
+    def _allow_dihedral_for_file(self, labels_idx: Optional[int]) -> bool:
+        """Gate vertical flip and 90-deg rotation by per-dataset camera view.
+
+        When ``detr_aug.dihedral_views`` is configured (a list of view strings aligned
+        with ``train_labels_path``, e.g. ``"top"``, ``"bottom"``, ``"side"``, ``"angled"``),
+        dihedral ops (``vflip_p``, ``rot90_p``) are enabled ONLY when the sample's view is
+        in ``detr_aug.dihedral_allowed_views`` (default ``("top", "bottom")``) and
+        automatically disabled for ``side``/``angled`` cameras. When ``dihedral_views`` is
+        unset, returns ``True`` (backwards-compatible).
+        """
+        aug = self.detr_aug
+        if aug is None:
+            return False
+        views = aug.get("dihedral_views", None)
+        if views is None or labels_idx is None:
+            return True
+        if labels_idx < 0 or labels_idx >= len(views):
+            return False
+        allowed = aug.get("dihedral_allowed_views", ("top", "bottom"))
+        allowed_set = {str(v).lower() for v in allowed}
+        return str(views[labels_idx]).lower() in allowed_set
+
     def _apply_common_preprocessing(self, sample: Dict) -> Dict:
         """Channels, RF-DETR geometry + fit to ``train_hw``, pad, then stock aug."""
+        labels_idx = sample.pop("_labels_idx", None)
         if self.ensure_rgb:
             sample["image"] = convert_to_rgb(sample["image"])
         elif self.ensure_grayscale:
@@ -6919,8 +6952,9 @@ class DetrBBoxDataset(BBoxDataset):
         in_hw = tuple(sample["image"].shape[-2:])
         if self.apply_aug and self.detr_aug is not None:
             aug = self.detr_aug
-            # Fix A (exp/detector-v5): keep negative/empty primary frames wholly negative
-            # by zooming them onto a black canvas rather than pasting onto a positive frame.
+            allow_dihedral = self._allow_dihedral_for_file(labels_idx)
+            # Keep negative/empty primary frames wholly negative by zooming onto
+            # a black canvas rather than pasting onto a positive background frame.
             use_frame_canvas = (
                 str(aug.get("zoom_out_canvas", "zero") or "zero") == "frame"
                 and boxes.shape[0] > 0
@@ -6934,8 +6968,12 @@ class DetrBBoxDataset(BBoxDataset):
                 shortest_sides=[int(v) for v in aug["shortest_sides"]],
                 crop_range=tuple(int(v) for v in aug["crop_range"]),
                 flip_p=float(aug["flip_p"]),
-                vflip_p=float(aug.get("vflip_p", 0.0) or 0.0),
-                rot90_p=float(aug.get("rot90_p", 0.0) or 0.0),
+                vflip_p=(
+                    float(aug.get("vflip_p", 0.0) or 0.0) if allow_dihedral else 0.0
+                ),
+                rot90_p=(
+                    float(aug.get("rot90_p", 0.0) or 0.0) if allow_dihedral else 0.0
+                ),
                 zoom_out_p=(
                     0.0
                     if use_frame_canvas
@@ -6967,6 +7005,33 @@ class DetrBBoxDataset(BBoxDataset):
                 sample["image"], boxes, sample["_classes"], *pts = self._paste_animals(
                     sample["image"], boxes, sample["_classes"], *pts
                 )
+            p_occl = float(aug.get("translucent_occl_p", 0.0) or 0.0)
+            if p_occl > 0:
+                # Balance pos-vs-neg exposure: apply BOTH domes (55%) and fabric bands (45%)
+                # at min(1.0, 2.0 * p_occl) on negative frames so blurred patches/bands never
+                # become positive-only shortcuts on empty arenas or cluttered bedding.
+                eff_p_occl = self._effective_translucent_occl_p(
+                    p_occl, int(boxes.shape[0])
+                )
+                if float(torch.rand(())) < eff_p_occl:
+                    from sleap_nn.data.detr_augmentation import (
+                        apply_translucent_shelter_or_jacket,
+                    )
+
+                    if getattr(self, "_occl_pid", None) != os.getpid():
+                        self._occl_rng = np.random.default_rng(
+                            (31, torch.initial_seed())
+                        )
+                        self._occl_pid = os.getpid()
+                    sample["image"] = apply_translucent_shelter_or_jacket(
+                        sample["image"],
+                        boxes,
+                        alpha_range=(
+                            float(aug.get("translucent_occl_alpha_min", 0.25) or 0.25),
+                            float(aug.get("translucent_occl_alpha_max", 0.58) or 0.58),
+                        ),
+                        rng=self._occl_rng,
+                    )
             scale_xy = (self.train_hw[1] / in_hw[1], self.train_hw[0] / in_hw[0])
         else:
             sample["image"], boxes, scale_xy, *pts = resize_frame(

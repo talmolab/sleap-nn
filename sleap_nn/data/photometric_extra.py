@@ -40,6 +40,7 @@ class ExtraPhotometric:
     """The appearance ops (experimental; see the module docstring)."""
 
     gray_p: float = 0.0
+    red_light_p: float = 0.0
     channel_shuffle_p: float = 0.0
     channel_gain_max: float = 0.0
     channel_gain_p: float = 0.0
@@ -64,6 +65,7 @@ class ExtraPhotometric:
             return default if v is None else v
 
         e.gray_p = float(f("gray_p", 0.0))
+        e.red_light_p = float(f("red_light_p", 0.0))
         e.channel_shuffle_p = float(f("channel_shuffle_p", 0.0))
         e.channel_gain_max = float(f("channel_gain_max", 0.0))
         e.channel_gain_p = float(f("channel_gain_p", 0.0))
@@ -90,6 +92,7 @@ class ExtraPhotometric:
             p > 0
             for p in (
                 self.gray_p,
+                self.red_light_p,
                 self.channel_shuffle_p,
                 self.channel_gain_p,
                 self.gamma_p,
@@ -100,7 +103,7 @@ class ExtraPhotometric:
         )
 
     def color(self, imgs, rng: np.random.Generator):
-        """Gray / channel shuffle / channel gain on 3-channel images (same draw)."""
+        """Gray / red-light / channel shuffle / channel gain on 3-channel images (same draw)."""
         if imgs[0].shape[-1] != 3:
             return imgs
         if self.gray_p > 0 and rng.random() < self.gray_p:
@@ -108,6 +111,28 @@ class ExtraPhotometric:
                 np.repeat(cv2.cvtColor(im, cv2.COLOR_RGB2GRAY)[:, :, None], 3, axis=-1)
                 for im in imgs
             ]
+        if self.red_light_p > 0 and rng.random() < self.red_light_p:
+            # Simulate red-light dark-phase recordings (70%) or single-channel/tinted IR cameras (30%)
+            x = np.arange(256, dtype=np.float32)
+            if rng.random() < 0.70:
+                gains = np.array(
+                    [
+                        rng.uniform(0.75, 1.15),
+                        rng.uniform(0.02, 0.25),
+                        rng.uniform(0.00, 0.12),
+                    ],
+                    dtype=np.float32,
+                )
+            else:
+                dom = int(rng.integers(0, 3))
+                gains = rng.uniform(0.02, 0.35, size=3).astype(np.float32)
+                gains[dom] = float(rng.uniform(0.80, 1.15))
+            luts = [np.clip(np.rint(x * gi), 0, 255).astype(np.uint8) for gi in gains]
+            out = []
+            for im in imgs:
+                lum = cv2.cvtColor(im, cv2.COLOR_RGB2GRAY)
+                out.append(np.stack([cv2.LUT(lum, luts[c]) for c in range(3)], axis=-1))
+            imgs = out
         if self.channel_shuffle_p > 0 and rng.random() < self.channel_shuffle_p:
             perm = rng.permutation(3)
             imgs = [np.ascontiguousarray(im[:, :, perm]) for im in imgs]
