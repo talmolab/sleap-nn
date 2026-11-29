@@ -20,6 +20,56 @@ from omegaconf import DictConfig, OmegaConf
 MAX_AUTO_NUM_WORKERS = 16
 
 
+#: Filename written next to ``training_config.yaml`` for ``pretrained`` backbones
+#: so trained checkpoints load 100% offline (and without gated-repo credentials).
+BACKBONE_CONFIG_FILENAME = "backbone_config.json"
+
+
+def backbone_config_for_checkpoint_load(
+    backbone_config: DictConfig,
+    backbone_type: str,
+    ckpt_dir: Optional[Union[str, Path]] = None,
+    *,
+    is_leaf: bool = False,
+) -> DictConfig:
+    """Return a copy of ``backbone_config`` configured for loading a trained checkpoint.
+
+    Disables redundant upstream weight downloads (HF/timm/torchvision) that
+    would immediately be overwritten by the checkpoint ``state_dict``, skips
+    ``AutoImageProcessor.from_pretrained`` (normalization buffers are restored
+    from the checkpoint), and points ``pretrained`` backbones at a local
+    :data:`BACKBONE_CONFIG_FILENAME` in ``ckpt_dir`` when present.
+
+    Never mutates ``backbone_config`` in place (callers such as export still
+    read the original config for metadata).
+    """
+    raw = (
+        OmegaConf.to_container(backbone_config, resolve=False)
+        if OmegaConf.is_config(backbone_config)
+        else backbone_config
+    )
+    out = OmegaConf.create(raw)
+    leaf = out if is_leaf else OmegaConf.select(out, backbone_type, default=None)
+    if leaf is None:
+        return out
+
+    if backbone_type == "pretrained":
+        leaf["weights"] = False
+        leaf["_skip_image_processor"] = True
+        if ckpt_dir is not None:
+            local_cfg = Path(ckpt_dir) / BACKBONE_CONFIG_FILENAME
+            if local_cfg.is_file():
+                leaf["_hf_config_path"] = local_cfg.as_posix()
+    elif backbone_type == "dinov2_windowed":
+        if "weights" in leaf:
+            leaf["weights"] = None
+    elif backbone_type in ("convnext", "swint"):
+        if "pre_trained_weights" in leaf:
+            leaf["pre_trained_weights"] = None
+
+    return out
+
+
 def resolve_model_dir(model_path: Union[str, Path]) -> str:
     """Resolve a user-supplied model path to its model *directory*.
 

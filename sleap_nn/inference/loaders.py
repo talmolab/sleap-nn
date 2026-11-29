@@ -23,7 +23,11 @@ from sleap_nn.data.instance_centroids import primary_anchor_part
 from sleap_nn.data.instance_cropping import crop_hw
 from sleap_nn.config.model_config import BBOX_MODEL_TYPES
 from sleap_nn.config.training_job_config import TrainingJobConfig
-from sleap_nn.config.utils import get_model_type_from_cfg, resolve_model_dir
+from sleap_nn.config.utils import (
+    backbone_config_for_checkpoint_load,
+    get_model_type_from_cfg,
+    resolve_model_dir,
+)
 from sleap_nn.inference.bottomup import (
     BottomUpInferenceModel,
     BottomUpMultiClassInferenceModel,
@@ -126,17 +130,27 @@ def _detect_backbone_type(config: Any) -> str:
     raise ValueError("No backbone found in model_config.backbone_config")
 
 
-def _common_lightning_kwargs(config: Any, backbone_type: str, model_type: str) -> dict:
+def _common_lightning_kwargs(
+    config: Any,
+    backbone_type: str,
+    model_type: str,
+    ckpt_dir: Optional[Union[str, Path]] = None,
+) -> dict:
     """The kwargs every ``LightningModule.load_from_checkpoint`` call needs.
 
-    Identical across all six predictor types in the legacy code.
+    Identical across all six predictor types in the legacy code. Strips
+    upstream pretrained weight downloads on a copy of ``backbone_config`` and
+    points ``pretrained`` backbones at any local ``backbone_config.json`` in
+    ``ckpt_dir`` so trained checkpoints load offline.
     """
     tc = config.trainer_config
     hkm = tc.online_hard_keypoint_mining
     return dict(
         model_type=model_type,
         backbone_type=backbone_type,
-        backbone_config=config.model_config.backbone_config,
+        backbone_config=backbone_config_for_checkpoint_load(
+            config.model_config.backbone_config, backbone_type, ckpt_dir=ckpt_dir
+        ),
         head_configs=config.model_config.head_configs,
         pretrained_backbone_weights=None,
         pretrained_head_weights=None,
@@ -276,7 +290,9 @@ def _load_lightning_module(
             )
         module = ExportedNetwork(ckpt_dir, runtime=EXPORT_RUNTIME.get(), device=device)
         return module, config, backbone_type
-    kwargs = _common_lightning_kwargs(config, backbone_type, model_type)
+    kwargs = _common_lightning_kwargs(
+        config, backbone_type, model_type, ckpt_dir=ckpt_dir
+    )
 
     if not is_legacy:
         ckpt_path = (Path(ckpt_dir) / "best.ckpt").as_posix()

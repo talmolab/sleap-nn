@@ -152,6 +152,7 @@ def load_teacher_model(path: str) -> Tuple[nn.Module, DictConfig]:
     """
     from sleap_nn.architectures.model import Model
     from sleap_nn.config.utils import (
+        backbone_config_for_checkpoint_load,
         get_backbone_type_from_cfg,
         get_model_type_from_cfg,
     )
@@ -160,11 +161,12 @@ def load_teacher_model(path: str) -> Tuple[nn.Module, DictConfig]:
     cfg = OmegaConf.load(cfg_path.as_posix())
     model_type = get_model_type_from_cfg(cfg)
     backbone_type = get_backbone_type_from_cfg(cfg)
-    backbone_cfg = copy.deepcopy(cfg.model_config.backbone_config[backbone_type])
-    if backbone_type == "pretrained":
-        backbone_cfg.weights = False  # the checkpoint has every weight
-    elif backbone_type == "dinov2_windowed" and "weights" in backbone_cfg:
-        backbone_cfg.weights = None  # (a DETR backbone) likewise
+    backbone_cfg = backbone_config_for_checkpoint_load(
+        cfg.model_config.backbone_config[backbone_type],
+        backbone_type,
+        ckpt_dir=ckpt_path.parent,
+        is_leaf=True,
+    )
     model = Model(
         backbone_type=backbone_type,
         backbone_config=backbone_cfg,

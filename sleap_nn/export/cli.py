@@ -1668,11 +1668,17 @@ def _load_lightning_model(
     if lightning_cls is None:
         raise click.ClickException(f"Unsupported model type: {model_type}")
 
+    from sleap_nn.config.utils import backbone_config_for_checkpoint_load
+
     return lightning_cls.load_from_checkpoint(
         checkpoint_path=str(ckpt_path),
         model_type=model_type,
         backbone_type=backbone_type,
-        backbone_config=cfg.model_config.backbone_config,
+        backbone_config=backbone_config_for_checkpoint_load(
+            cfg.model_config.backbone_config,
+            backbone_type,
+            ckpt_dir=ckpt_path.parent,
+        ),
         head_configs=cfg.model_config.head_configs,
         # The checkpoint holds the trained weights: no initial weights to load
         # (as the inference loaders do).

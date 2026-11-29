@@ -4186,6 +4186,13 @@ class ModelTrainer:
                 ),
                 (dry_run_dir / "training_config.yaml").as_posix(),
             )
+            _backbone = getattr(
+                getattr(self.lightning_model, "model", None), "backbone", None
+            )
+            if hasattr(_backbone, "save_backbone_config"):
+                from sleap_nn.config.utils import BACKBONE_CONFIG_FILENAME
+
+                _backbone.save_backbone_config(dry_run_dir / BACKBONE_CONFIG_FILENAME)
 
         # save config only in rank 0 process
         if self.trainer.global_rank == 0 and not dry_run:
@@ -4246,18 +4253,25 @@ class ModelTrainer:
                     self.config, resolve=True
                 )
 
+            run_ckpt_dir = (
+                Path(self.config.trainer_config.ckpt_dir)
+                / self.config.trainer_config.run_name
+            )
             OmegaConf.save(
                 config_to_save(
                     skeleton_pool.config_for_saving(
                         config_without_unused_keys(self.config)
                     )
                 ),
-                (
-                    Path(self.config.trainer_config.ckpt_dir)
-                    / self.config.trainer_config.run_name
-                    / "training_config.yaml"
-                ).as_posix(),
+                (run_ckpt_dir / "training_config.yaml").as_posix(),
             )
+            _backbone = getattr(
+                getattr(self.lightning_model, "model", None), "backbone", None
+            )
+            if hasattr(_backbone, "save_backbone_config"):
+                from sleap_nn.config.utils import BACKBONE_CONFIG_FILENAME
+
+                _backbone.save_backbone_config(run_ckpt_dir / BACKBONE_CONFIG_FILENAME)
 
         self.trainer.strategy.barrier()
 
