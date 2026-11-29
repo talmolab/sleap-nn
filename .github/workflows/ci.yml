@@ -65,8 +65,9 @@ jobs:
         # nvidia-cudnn-cu13 dependency, so a Windows clause can never exist here.
         # Do not "fix" this guard by adding one.
         run: |
-          grep -F "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-8-sleap-nn-gpu')" uv.lock \
-            | grep -qF 'nvidia-cudnn-cu13' \
+          uv export --locked --no-default-groups --extra gpu --no-hashes \
+            | grep -E "^nvidia-cudnn-cu13==" \
+            | grep -qF "platform_machine == 'x86_64' and sys_platform == 'linux'" \
             || { echo "::error::uv.lock: '--extra gpu' no longer attaches nvidia-cudnn-cu13 on linux/x86_64 (regression of #632)"; exit 1; }
 
       - name: Install dev dependencies and torch
@@ -336,6 +337,8 @@ jobs:
               tests/architectures/detr/test_dinov2_windowed.py \
               tests/architectures/detr/test_pretrained_detr.py \
               tests/convert/test_rfdetr.py \
+              tests/inference/test_offline_backbone_loading.py \
+              tests/test_checkpoints_safetensors.py \
               tests/test_bbox_detr_training.py \
               tests/test_bbox_detr_data.py -v --durations=10 \
               --cov=sleap_nn --cov-report=xml
@@ -415,6 +418,7 @@ jobs:
               tests/test_bbox_topdown.py::test_lone_exported_ssd_detector_suppression \
               tests/test_bbox_topdown.py::test_lone_network_only_export_runs_as_its_checkpoint \
               tests/test_bbox_detr_training.py::test_bbox_detr_train_predict_eval \
+              tests/test_checkpoints_safetensors.py \
               -v --durations=10 --cov=sleap_nn --cov-report=xml
 
       - name: Assert the tests left no stray files in the checkout

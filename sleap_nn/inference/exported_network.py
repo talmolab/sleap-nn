@@ -41,11 +41,13 @@ def is_network_export(path: Union[str, Path]) -> bool:
     That is a directory with ``export_metadata.json`` and ``model.onnx`` or
     ``model.trt`` whose metadata says ``network_only`` (``--network-only``) or whose
     model type is a box detector (detectors always export their network only). A
-    directory that also holds ``best.ckpt`` (an export written next to its
-    checkpoint) is a checkpoint directory: the checkpoint wins, as it did before
-    exports could stand in for checkpoints.
+    directory that also holds ``best.ckpt`` or ``model.safetensors`` (an export
+    written next to its checkpoint) is a checkpoint directory: the checkpoint
+    wins, as it did before exports could stand in for checkpoints.
     """
-    if (Path(path) / "best.ckpt").exists():
+    from sleap_nn.checkpoints import has_weights_file
+
+    if has_weights_file(path):
         return False
     return _holds_network_export(path)
 

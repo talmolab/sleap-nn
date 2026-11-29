@@ -42,6 +42,7 @@ from sleap_nn.data.resizing import (
 from sleap_nn.config.utils import (
     backbone_config_for_checkpoint_load,
     get_model_type_from_cfg,
+    load_saved_config,
 )
 from sleap_nn.inference.paf_grouping import PAFScorer
 from sleap_nn.training.lightning_modules import (
@@ -312,9 +313,7 @@ class Predictor(ABC):
         for model_path in model_paths:
             path = Path(model_path)
             if path / "training_config.yaml" in path.iterdir():
-                model_configs.append(
-                    OmegaConf.load((path / "training_config.yaml").as_posix())
-                )
+                model_configs.append(load_saved_config(path / "training_config.yaml"))
             elif path / "training_config.json" in path.iterdir():
                 model_configs.append(
                     TrainingJobConfig.load_sleap_config(
@@ -1049,8 +1048,8 @@ class TopDownPredictor(Predictor):
                 Path(centroid_ckpt_path) / "training_config.yaml"
                 in Path(centroid_ckpt_path).iterdir()
             ):
-                centroid_config = OmegaConf.load(
-                    (Path(centroid_ckpt_path) / "training_config.yaml").as_posix()
+                centroid_config = load_saved_config(
+                    Path(centroid_ckpt_path) / "training_config.yaml"
                 )
             elif (
                 Path(centroid_ckpt_path) / "training_config.json"
@@ -1170,8 +1169,8 @@ class TopDownPredictor(Predictor):
                 Path(confmap_ckpt_path) / "training_config.yaml"
                 in Path(confmap_ckpt_path).iterdir()
             ):
-                confmap_config = OmegaConf.load(
-                    (Path(confmap_ckpt_path) / "training_config.yaml").as_posix()
+                confmap_config = load_saved_config(
+                    Path(confmap_ckpt_path) / "training_config.yaml"
                 )
             elif (
                 Path(confmap_ckpt_path) / "training_config.json"
@@ -1775,8 +1774,8 @@ class SingleInstancePredictor(Predictor):
             Path(confmap_ckpt_path) / "training_config.yaml"
             in Path(confmap_ckpt_path).iterdir()
         ):
-            confmap_config = OmegaConf.load(
-                (Path(confmap_ckpt_path) / "training_config.yaml").as_posix()
+            confmap_config = load_saved_config(
+                Path(confmap_ckpt_path) / "training_config.yaml"
             )
         elif (
             Path(confmap_ckpt_path) / "training_config.json"
@@ -2259,8 +2258,8 @@ class BottomUpPredictor(Predictor):
             Path(bottomup_ckpt_path) / "training_config.yaml"
             in Path(bottomup_ckpt_path).iterdir()
         ):
-            bottomup_config = OmegaConf.load(
-                (Path(bottomup_ckpt_path) / "training_config.yaml").as_posix()
+            bottomup_config = load_saved_config(
+                Path(bottomup_ckpt_path) / "training_config.yaml"
             )
         elif (
             Path(bottomup_ckpt_path) / "training_config.json"
@@ -2818,8 +2817,8 @@ class BottomUpMultiClassPredictor(Predictor):
             Path(bottomup_ckpt_path) / "training_config.yaml"
             in Path(bottomup_ckpt_path).iterdir()
         ):
-            bottomup_config = OmegaConf.load(
-                (Path(bottomup_ckpt_path) / "training_config.yaml").as_posix()
+            bottomup_config = load_saved_config(
+                Path(bottomup_ckpt_path) / "training_config.yaml"
             )
         elif (
             Path(bottomup_ckpt_path) / "training_config.json"
@@ -3492,8 +3491,8 @@ class TopDownMultiClassPredictor(Predictor):
                 Path(centroid_ckpt_path) / "training_config.yaml"
                 in Path(centroid_ckpt_path).iterdir()
             ):
-                centroid_config = OmegaConf.load(
-                    (Path(centroid_ckpt_path) / "training_config.yaml").as_posix()
+                centroid_config = load_saved_config(
+                    Path(centroid_ckpt_path) / "training_config.yaml"
                 )
             elif (
                 Path(centroid_ckpt_path) / "training_config.json"
@@ -3624,8 +3623,8 @@ class TopDownMultiClassPredictor(Predictor):
                 Path(confmap_ckpt_path) / "training_config.yaml"
                 in Path(confmap_ckpt_path).iterdir()
             ):
-                confmap_config = OmegaConf.load(
-                    (Path(confmap_ckpt_path) / "training_config.yaml").as_posix()
+                confmap_config = load_saved_config(
+                    Path(confmap_ckpt_path) / "training_config.yaml"
                 )
             elif (
                 Path(confmap_ckpt_path) / "training_config.json"

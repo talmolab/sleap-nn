@@ -21,11 +21,18 @@ if TYPE_CHECKING:
 
 from sleap_nn.data.instance_centroids import primary_anchor_part
 from sleap_nn.data.instance_cropping import crop_hw
+from sleap_nn.checkpoints import (
+    has_weights_file,
+    load_lightning_module_from_weights,
+    load_state_dict_and_metadata,
+    resolve_weights_file,
+)
 from sleap_nn.config.model_config import BBOX_MODEL_TYPES
 from sleap_nn.config.training_job_config import TrainingJobConfig
 from sleap_nn.config.utils import (
     backbone_config_for_checkpoint_load,
     get_model_type_from_cfg,
+    load_saved_config,
     resolve_model_dir,
 )
 from sleap_nn.inference.bottomup import (
@@ -109,7 +116,7 @@ def _load_training_config(ckpt_dir: str) -> tuple["DictConfig", bool]:
     """
     p = Path(ckpt_dir)
     if (p / "training_config.yaml").exists():
-        return OmegaConf.load((p / "training_config.yaml").as_posix()), False
+        return load_saved_config(p / "training_config.yaml"), False
     if (p / "training_config.json").exists():
         return (
             TrainingJobConfig.load_sleap_config(
@@ -183,23 +190,19 @@ def _apply_ckpt_overrides(
     """
     if backbone_ckpt_path is not None and head_ckpt_path is not None:
         logger.info(f"Loading backbone weights from `{backbone_ckpt_path}` ...")
-        ckpt = torch.load(backbone_ckpt_path, map_location=device, weights_only=False)
-        ckpt["state_dict"] = {
-            k: v for k, v in ckpt["state_dict"].items() if ".backbone" in k
-        }
-        module.load_state_dict(ckpt["state_dict"], strict=False)
+        sd, _ = load_state_dict_and_metadata(backbone_ckpt_path, map_location=device)
+        sd = {k: v for k, v in sd.items() if ".backbone" in k}
+        module.load_state_dict(sd, strict=False)
     elif backbone_ckpt_path is not None:
         logger.info(f"Loading weights from `{backbone_ckpt_path}` ...")
-        ckpt = torch.load(backbone_ckpt_path, map_location=device, weights_only=False)
-        module.load_state_dict(ckpt["state_dict"], strict=False)
+        sd, _ = load_state_dict_and_metadata(backbone_ckpt_path, map_location=device)
+        module.load_state_dict(sd, strict=False)
 
     if head_ckpt_path is not None:
         logger.info(f"Loading head weights from `{head_ckpt_path}` ...")
-        ckpt = torch.load(head_ckpt_path, map_location=device, weights_only=False)
-        ckpt["state_dict"] = {
-            k: v for k, v in ckpt["state_dict"].items() if ".head_layers" in k
-        }
-        module.load_state_dict(ckpt["state_dict"], strict=False)
+        sd, _ = load_state_dict_and_metadata(head_ckpt_path, map_location=device)
+        sd = {k: v for k, v in sd.items() if ".head_layers" in k}
+        module.load_state_dict(sd, strict=False)
 
 
 def _refuse_unloadable_export(model_dir: str, n_paths: Optional[int] = None) -> None:
@@ -219,7 +222,7 @@ def _refuse_unloadable_export(model_dir: str, n_paths: Optional[int] = None) -> 
     from sleap_nn.inference.exported_network import _holds_network_export
 
     d = Path(model_dir)
-    if not d.is_dir() or (d / "best.ckpt").exists() or (d / "best_model.h5").exists():
+    if not d.is_dir() or has_weights_file(d) or (d / "best_model.h5").exists():
         return
     graph = next((g for g in ("model.onnx", "model.trt") if (d / g).exists()), None)
     if not (d / "export_metadata.json").exists():
@@ -295,11 +298,11 @@ def _load_lightning_module(
     )
 
     if not is_legacy:
-        ckpt_path = (Path(ckpt_dir) / "best.ckpt").as_posix()
-        module = cls.load_from_checkpoint(
-            checkpoint_path=ckpt_path,
+        weights_path = resolve_weights_file(ckpt_dir)
+        module = load_lightning_module_from_weights(
+            cls,
+            weights_path,
             map_location=device,
-            weights_only=False,
             **kwargs,
         )
     else:

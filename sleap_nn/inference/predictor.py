@@ -1094,11 +1094,10 @@ def _skeleton_from_export(export_dir: Path, metadata: "ExportMetadata") -> Any:
     training_cfg_path = export_dir / "training_config.yaml"
     if training_cfg_path.exists():
         try:
-            from omegaconf import OmegaConf
-
+            from sleap_nn.config.utils import load_saved_config
             from sleap_nn.inference.utils import get_skeleton_from_config
 
-            cfg = OmegaConf.load(str(training_cfg_path))
+            cfg = load_saved_config(training_cfg_path)
             skels = get_skeleton_from_config(cfg.data_config.skeletons)
             if skels:
                 return skels[0]
@@ -1318,7 +1317,9 @@ def _select_export_layer(
                 "export_metadata.json to rebuild the box decoder. Re-export the "
                 "model with `sleap-nn export`."
             )
-        cfg = OmegaConf.load(cfg_path.as_posix())
+        from sleap_nn.config.utils import load_saved_config
+
+        cfg = load_saved_config(cfg_path)
         backbone_cfg = next(
             v for v in cfg.model_config.backbone_config.values() if v is not None
         )

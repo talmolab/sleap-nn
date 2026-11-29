@@ -2279,15 +2279,16 @@ class ModelTrainer:
             self.backbone_type == "unet"
             and self.config.model_config.pretrained_backbone_weights is not None
         ):
-            if self.config.model_config.pretrained_backbone_weights.endswith(".ckpt"):
-                pretrained_backbone_ckpt = torch.load(
+            if self.config.model_config.pretrained_backbone_weights.endswith(
+                (".ckpt", ".safetensors")
+            ):
+                from sleap_nn.checkpoints import load_state_dict_and_metadata
+
+                pretrained_sd, _ = load_state_dict_and_metadata(
                     self.config.model_config.pretrained_backbone_weights,
                     map_location="cpu",  # this will be loaded on cpu as it's just used to get the input channels
-                    weights_only=False,
                 )
-                input_channels = list(pretrained_backbone_ckpt["state_dict"].values())[
-                    0
-                ].shape[
+                input_channels = list(pretrained_sd.values())[0].shape[
                     -3
                 ]  # get input channels from first layer
                 if (

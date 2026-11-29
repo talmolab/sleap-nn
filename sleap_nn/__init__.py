@@ -213,15 +213,21 @@ def load_models(model_paths, **kwargs):
 # are resolved on first access via PEP 562 so that ``import sleap_nn`` (e.g. CLI
 # startup or a ``__version__`` check) does not eagerly import the heavy
 # inference stack (torch, the predictor/layer modules).
-_LAZY_ATTRS = {"predict": "predict", "Predictor": "Predictor"}
+_LAZY_ATTRS = {
+    "predict": ("sleap_nn.inference", "predict"),
+    "Predictor": ("sleap_nn.inference", "Predictor"),
+    "export_safetensors": ("sleap_nn.checkpoints", "export_safetensors"),
+}
 
 
 def __getattr__(name):
-    """Resolve lazily-exposed inference entry points (``predict``, ``Predictor``)."""
+    """Resolve lazily-exposed top-level entry points."""
     if name in _LAZY_ATTRS:
-        from sleap_nn import inference
+        import importlib
 
-        return getattr(inference, _LAZY_ATTRS[name])
+        mod_name, attr_name = _LAZY_ATTRS[name]
+        mod = importlib.import_module(mod_name)
+        return getattr(mod, attr_name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -230,4 +236,11 @@ def __dir__():
     return sorted(set(globals()) | set(_LAZY_ATTRS))
 
 
-__all__ = ["load_metrics", "load_models", "predict", "Predictor", "__version__"]
+__all__ = [
+    "export_safetensors",
+    "load_metrics",
+    "load_models",
+    "predict",
+    "Predictor",
+    "__version__",
+]

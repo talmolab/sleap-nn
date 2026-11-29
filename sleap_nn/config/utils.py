@@ -1,13 +1,16 @@
 """Utilities for config building and validation."""
 
+import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Optional, Tuple, Union
+from typing import Any, Optional, Tuple, Union
 
 from loguru import logger
 from omegaconf import DictConfig, OmegaConf
+import yaml
 
 #: Upper bound on the per-process worker count picked by ``num_workers: "auto"``.
 #:
@@ -70,6 +73,65 @@ def backbone_config_for_checkpoint_load(
     return out
 
 
+#: Pattern matching OmegaConf interpolation expressions (e.g. ``${oc.env:VAR}``).
+_INTERPOLATION_RE = re.compile(r"\$\{[^}]+\}")
+
+
+def _assert_no_interpolations(obj: Any, source: str, key_path: str = "") -> None:
+    """Recursively reject OmegaConf ``${...}`` interpolations in plain YAML data."""
+    if isinstance(obj, str):
+        match = _INTERPOLATION_RE.search(obj)
+        if match is not None:
+            loc = f" at '{key_path}'" if key_path else ""
+            raise ValueError(
+                f"Saved config '{source}' contains disallowed OmegaConf "
+                f"interpolation {match.group(0)!r}{loc}. Saved training configs "
+                "must contain plain values (no ${...} resolvers such as "
+                "${oc.env:...})."
+            )
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            child_path = f"{key_path}.{k}" if key_path else str(k)
+            _assert_no_interpolations(k, source, child_path)
+            _assert_no_interpolations(v, source, child_path)
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            child_path = f"{key_path}[{idx}]"
+            _assert_no_interpolations(item, source, child_path)
+
+
+def load_saved_config(path: Union[str, Path]) -> DictConfig:
+    """Safely load a saved ``training_config.yaml`` without evaluating interpolations.
+
+    Parses the file with ``yaml.safe_load`` and rejects any ``${...}`` OmegaConf
+    interpolation syntax (such as ``${oc.env:...}``) before wrapping the result
+    in a :class:`~omegaconf.DictConfig`. This prevents untrusted model configs
+    from reading or exfiltrating environment variables during inspection,
+    inference, export, or transfer learning.
+
+    Args:
+        path: Path to a saved YAML config file.
+
+    Returns:
+        A :class:`~omegaconf.DictConfig` containing plain config values.
+
+    Raises:
+        ValueError: If the YAML is not a mapping or contains ``${...}``
+            interpolations.
+    """
+    p = Path(path)
+    text = p.read_text(encoding="utf-8")
+    raw = json.loads(text) if p.suffix.lower() == ".json" else yaml.safe_load(text)
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"Saved config '{p}' must be a YAML mapping, got {type(raw).__name__}."
+        )
+    _assert_no_interpolations(raw, p.as_posix())
+    return OmegaConf.create(raw)
+
+
 def resolve_model_dir(model_path: Union[str, Path]) -> str:
     """Resolve a user-supplied model path to its model *directory*.
 
@@ -121,15 +183,25 @@ def resolve_model_dir(model_path: Union[str, Path]) -> str:
                     f"checkpoint, use 'backbone_ckpt_path' / 'head_ckpt_path'."
                 )
             return p.parent.as_posix()
+        if suffix == ".safetensors":
+            if p.name.lower() != "model.safetensors":
+                logger.warning(
+                    f"Model path '{model_path}' points at a specific weights file, "
+                    f"but inference loads 'model.safetensors' (or 'best.ckpt') from "
+                    f"the model directory; '{p.name}' will be ignored. To load a "
+                    f"different weights file, use 'backbone_ckpt_path' / "
+                    f"'head_ckpt_path'."
+                )
+            return p.parent.as_posix()
         raise FileNotFoundError(
             f"Model path '{model_path}' is not a recognized model file. Pass a "
-            f"model directory, or a path to its 'best.ckpt' or "
-            f"'training_config.yaml'/'training_config.json' file."
+            f"model directory, or a path to its 'model.safetensors', 'best.ckpt', "
+            f"or 'training_config.yaml'/'training_config.json' file."
         )
     raise FileNotFoundError(
         f"Model path does not exist: {model_path}. Pass a model directory, or a "
-        f"path to its 'best.ckpt' or 'training_config.yaml'/'training_config.json' "
-        f"file."
+        f"path to its 'model.safetensors', 'best.ckpt', or "
+        f"'training_config.yaml'/'training_config.json' file."
     )
 
 

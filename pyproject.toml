@@ -61,6 +61,7 @@ dependencies = [
     "torch",
     "torchvision>=0.20.0",
     "lightning",
+    "safetensors>=0.4.0",
     "skia-python>=87.0,<=138.0",  # pinned for Python 3.13 compatibility (see sleap-io#355)
     "jsonpickle",
     "scipy",
@@ -228,6 +229,12 @@ conflicts = [
         { extra = "torch-cpu" },
         { extra = "torch-cuda118" },
         { extra = "torch-cuda128" },
+    ],
+    # TensorRT >= 10.13 requires torch-tensorrt >= 2.9 (torch >= 2.9), while
+    # PyTorch dropped CUDA 11.8 after torch 2.7.1.
+    [
+        { extra = "tensorrt" },
+        { extra = "torch-cuda118" },
     ],
 ]
 

@@ -279,6 +279,7 @@ def print_model_info(path: str, *, allow_pickle: bool = False) -> None:
     from sleap_nn.config.utils import (
         get_backbone_type_from_cfg,
         get_model_type_from_cfg,
+        load_saved_config,
     )
     from sleap_nn.export.utils import load_training_config
 
@@ -301,7 +302,7 @@ def print_model_info(path: str, *, allow_pickle: bool = False) -> None:
         is_model_dir = True
         model_dir = p
     elif p.is_file() and p.suffix in (".yaml", ".yml"):
-        cfg = OmegaConf.load(str(p))
+        cfg = load_saved_config(p)
         is_model_dir = False
         model_dir = None
     else:
