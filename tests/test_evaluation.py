@@ -832,23 +832,35 @@ def test_evaluator_logging_empty_frame_pairs(caplog, minimal_instance):
 
 
 def test_load_metrics(single_instance_with_metrics_ckpt, tmp_path):
-    """Test load_metrics function."""
+    """Test load_metrics function (safe by default, explicit allow_pickle opt-in)."""
+    import json
+
     # Test top-level import
     from sleap_nn import load_metrics as load_metrics_top
+    from sleap_nn.evaluation import PickledMetricsError
 
     assert load_metrics_top is load_metrics
 
+    # Legacy pickled .npz without a .json sibling is rejected by default.
+    with pytest.raises(PickledMetricsError):
+        load_metrics(single_instance_with_metrics_ckpt, split="train")
+    with pytest.raises(PickledMetricsError):
+        load_metrics(single_instance_with_metrics_ckpt / "train_0_pred_metrics.npz")
+
     # Test with model folder (old naming format: {split}_{idx}_pred_metrics.npz)
-    metrics = load_metrics(single_instance_with_metrics_ckpt, split="train")
+    metrics = load_metrics(
+        single_instance_with_metrics_ckpt, split="train", allow_pickle=True
+    )
     assert "voc_metrics" in metrics
     assert "mOKS" in metrics
     assert "distance_metrics" in metrics
     assert "pck_metrics" in metrics
     assert "visibility_metrics" in metrics
 
-    # Test with direct .npz file path
+    # Test with direct .npz file path (explicit opt-in)
     metrics = load_metrics(
-        single_instance_with_metrics_ckpt / "train_0_pred_metrics.npz"
+        single_instance_with_metrics_ckpt / "train_0_pred_metrics.npz",
+        allow_pickle=True,
     )
     assert "voc_metrics" in metrics
     assert "mOKS" in metrics
@@ -870,12 +882,14 @@ def test_load_metrics(single_instance_with_metrics_ckpt, tmp_path):
     np.savez_compressed(
         new_format_dir / "metrics.val.0.npz", **{"metrics": test_metrics}
     )
-    loaded = load_metrics(new_format_dir, split="val")
+    with pytest.raises(PickledMetricsError):
+        load_metrics(new_format_dir, split="val")
+    loaded = load_metrics(new_format_dir, split="val", allow_pickle=True)
     assert loaded["mOKS"]["mOKS"] == 0.8
     assert loaded["voc_metrics"]["oks_voc.mAP"] == 0.5
 
     # Test test->val fallback (no test metrics, should fall back to val)
-    loaded_fallback = load_metrics(new_format_dir, split="test")
+    loaded_fallback = load_metrics(new_format_dir, split="test", allow_pickle=True)
     assert loaded_fallback["mOKS"]["mOKS"] == 0.8
 
     # Test dataset_idx parameter
@@ -888,7 +902,9 @@ def test_load_metrics(single_instance_with_metrics_ckpt, tmp_path):
             }
         },
     )
-    loaded_idx1 = load_metrics(new_format_dir, split="val", dataset_idx=1)
+    loaded_idx1 = load_metrics(
+        new_format_dir, split="val", dataset_idx=1, allow_pickle=True
+    )
     assert loaded_idx1["mOKS"]["mOKS"] == 0.7
 
     # Test old format (individual keys at top level)
@@ -902,9 +918,108 @@ def test_load_metrics(single_instance_with_metrics_ckpt, tmp_path):
         pck_metrics={"mPCK": 0.85},
         visibility_metrics={"precision": 0.9},
     )
-    loaded_old = load_metrics(old_format_dir, split="val")
+    loaded_old = load_metrics(old_format_dir, split="val", allow_pickle=True)
     assert loaded_old["mOKS"]["mOKS"] == 0.75
     assert loaded_old["voc_metrics"]["oks_voc.mAP"] == 0.6
+
+    # Pure-JSON metrics sibling loads safely without allow_pickle, and is
+    # preferred over a sibling .npz.
+    json_dir = tmp_path / "json_model"
+    json_dir.mkdir()
+    (json_dir / "metrics.val.0.json").write_text(json.dumps(test_metrics))
+    loaded_json = load_metrics(json_dir, split="val")
+    assert loaded_json["mOKS"]["mOKS"] == 0.8
+    assert load_metrics(json_dir / "metrics.val.0.json")["mOKS"]["mOKS"] == 0.8
+
+    # Pure-numeric .npz (e.g. embedding retrieval metrics) loads without pickle.
+    emb_dir = tmp_path / "emb_model"
+    emb_dir.mkdir()
+    np.savez(
+        emb_dir / "metrics.val.0.npz",
+        rank1=0.9,
+        mAP=0.85,
+        auc=0.95,
+        eer=0.05,
+        knn_acc=0.88,
+        n_no_positive_queries=0,
+    )
+    loaded_emb = load_metrics(emb_dir, split="val")
+    assert loaded_emb["rank1"] == pytest.approx(0.9)
+    assert loaded_emb["auc"] == pytest.approx(0.95)
+
+
+def test_load_metrics_never_executes_pickle_by_default(tmp_path):
+    """A hostile pickled .npz must never execute under default load_metrics()."""
+    import json
+
+    from sleap_nn.evaluation import PickledMetricsError
+
+    marker = tmp_path / "pwned.txt"
+
+    class _Exploit:
+        def __reduce__(self):
+            return (Path.write_text, (marker, "executed"))
+
+    # Case 1: hostile .npz alone raises PickledMetricsError without executing.
+    npz_only_dir = tmp_path / "npz_only"
+    npz_only_dir.mkdir()
+    np.savez(
+        npz_only_dir / "metrics.val.0.npz", metrics=np.array(_Exploit(), dtype=object)
+    )
+    with pytest.raises(PickledMetricsError):
+        load_metrics(npz_only_dir, split="val")
+    assert not marker.exists()
+
+    # Case 2: hostile .npz next to a .json sibling loads .json without touching .npz.
+    with_json_dir = tmp_path / "with_json"
+    with_json_dir.mkdir()
+    np.savez(
+        with_json_dir / "metrics.val.0.npz", metrics=np.array(_Exploit(), dtype=object)
+    )
+    (with_json_dir / "metrics.val.0.json").write_text(
+        json.dumps({"mOKS": {"mOKS": 0.77}})
+    )
+    loaded = load_metrics(with_json_dir, split="val")
+    assert loaded["mOKS"]["mOKS"] == 0.77
+    assert not marker.exists()
+
+
+def test_embedding_split_eval_emits_json_sibling(tmp_path, monkeypatch):
+    """``_run_embedding_split_eval`` writes pure-numeric .npz AND .json sibling."""
+    import json
+    from omegaconf import OmegaConf
+    import sleap_io as sio
+
+    from sleap_nn.train import _run_embedding_split_eval
+
+    # 4 embeddings across 2 distinct identities so retrieval metrics are well-defined.
+    emb = np.array([[1.0, 0.0], [0.99, 0.1], [0.0, 1.0], [0.1, 0.99]], dtype=np.float32)
+    groups = np.array(["a", "a", "b", "b"])
+    monkeypatch.setattr(
+        "sleap_nn.inference.embedding.embed_labels_for_eval",
+        lambda run_path, labels, device="cpu": (emb, groups),
+    )
+
+    cfg = OmegaConf.create({"trainer_config": {"use_wandb": False}})
+    metrics_path = tmp_path / "metrics.val.0.npz"
+    res = _run_embedding_split_eval(
+        config=cfg,
+        d_name="val.0",
+        path=sio.Labels(),
+        run_path=tmp_path,
+        metrics_path=metrics_path,
+        device="cpu",
+    )
+    assert res is not None
+    assert metrics_path.exists()
+    json_path = tmp_path / "metrics.val.0.json"
+    assert json_path.exists()
+
+    # Both files load cleanly without allow_pickle.
+    json_loaded = json.loads(json_path.read_text())
+    assert json_loaded["rank1"] == pytest.approx(1.0)
+    assert load_metrics(tmp_path, split="val")["rank1"] == pytest.approx(1.0)
+    assert load_metrics(metrics_path)["rank1"] == pytest.approx(1.0)
 
 
 def _representative_metrics():
