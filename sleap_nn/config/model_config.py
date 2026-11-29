@@ -1842,13 +1842,35 @@ class DetrKeypointsConfig:
 #: config that does not use them saves exactly as before they existed.
 UNSET_KEYS_NOT_SAVED = ("model_config.head_configs.bbox_detr.detr.keypoints",)
 
+#: Config keys holding secrets/credentials that must never be persisted to disk,
+#: logged, or embedded into exported artifacts. Any non-empty value (including
+#: unresolved OmegaConf interpolations) is scrubbed to ``""``.
+SECRET_KEYS_SCRUBBED = ("trainer_config.wandb.api_key",)
+
+
+def _is_non_empty_secret(cfg, parent: str, key: str) -> bool:
+    """Return True if ``parent.key`` holds a non-empty value or interpolation."""
+    from omegaconf import OmegaConf
+
+    node = OmegaConf.select(cfg, parent, default=None)
+    if node is None or key not in node:
+        return False
+    if OmegaConf.is_config(node) and OmegaConf.is_interpolation(node, key):
+        return True
+    val = node[key]
+    return val is not None and val != ""
+
 
 def config_to_save(cfg):
-    """``cfg`` without the unset keys of :data:`UNSET_KEYS_NOT_SAVED`, for saving.
+    """Return ``cfg`` safe for saving, logging, or embedding.
 
-    Returns ``cfg`` itself when none of them is present and unset; otherwise a plain
-    (schema-free) copy without them. Loading the saved file through the schema
-    fills them in again with their defaults.
+    Drops unset keys in :data:`UNSET_KEYS_NOT_SAVED` and unconditionally scrubs
+    non-empty values (including unresolved interpolations) of
+    :data:`SECRET_KEYS_SCRUBBED` to ``""``, without mutating ``cfg``.
+
+    Returns ``cfg`` itself when nothing needs to be dropped or scrubbed;
+    otherwise a plain (schema-free) copy. Loading the saved file through the
+    schema fills unset keys in again with their defaults.
     """
     from omegaconf import OmegaConf
 
@@ -1856,14 +1878,96 @@ def config_to_save(cfg):
     for path in UNSET_KEYS_NOT_SAVED:
         parent, key = path.rsplit(".", 1)
         node = OmegaConf.select(cfg, parent, default=None)
-        if node is not None and key in node and node[key] is None:
+        if (
+            node is not None
+            and key in node
+            and not (
+                OmegaConf.is_config(node) and OmegaConf.is_interpolation(node, key)
+            )
+            and node[key] is None
+        ):
             drop.append((parent, key))
-    if not drop:
+
+    scrub = []
+    for path in SECRET_KEYS_SCRUBBED:
+        parent, key = path.rsplit(".", 1)
+        if _is_non_empty_secret(cfg, parent, key):
+            scrub.append((parent, key))
+
+    if not drop and not scrub:
         return cfg
     plain = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
     for parent, key in drop:
         del OmegaConf.select(plain, parent)[key]
+    for parent, key in scrub:
+        OmegaConf.select(plain, parent)[key] = ""
     return plain
+
+
+def _scrub_secret_keys_in_mapping(data) -> bool:
+    """In-place scrub :data:`SECRET_KEYS_SCRUBBED` in a plain nested dict.
+
+    Returns True if any key was modified.
+    """
+    if not isinstance(data, dict):
+        return False
+    changed = False
+    for path in SECRET_KEYS_SCRUBBED:
+        parts = path.split(".")
+        cur = data
+        for part in parts[:-1]:
+            if not isinstance(cur, dict) or part not in cur:
+                cur = None
+                break
+            cur = cur[part]
+        leaf = parts[-1]
+        if isinstance(cur, dict) and leaf in cur:
+            val = cur[leaf]
+            if val is not None and val != "":
+                cur[leaf] = ""
+                changed = True
+    return changed
+
+
+def scrub_config_secrets_text(text: str) -> str:
+    """Scrub :data:`SECRET_KEYS_SCRUBBED` from serialized YAML/JSON config text.
+
+    Handles single training configs (YAML or JSON) as well as multi-stage JSON
+    bundles mapping stage names to serialized YAML strings (as embedded in
+    combined top-down ONNX models). Returns ``text`` unchanged when no secret
+    key holds a non-empty value, preserving exact formatting and file hashes.
+    """
+    import json
+    import yaml
+
+    if not text:
+        return text
+
+    # Check JSON first (multi-stage bundles like {"centroid": "<yaml>", ...}
+    # or legacy training_config.json).
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            changed = _scrub_secret_keys_in_mapping(obj)
+            for k, v in list(obj.items()):
+                if isinstance(v, str) and v:
+                    scrubbed_v = scrub_config_secrets_text(v)
+                    if scrubbed_v != v:
+                        obj[k] = scrubbed_v
+                        changed = True
+            return json.dumps(obj) if changed else text
+
+    try:
+        parsed = yaml.safe_load(text)
+    except Exception:
+        return text
+    if not _scrub_secret_keys_in_mapping(parsed):
+        return text
+    return yaml.safe_dump(parsed, sort_keys=False)
 
 
 @define

@@ -789,7 +789,9 @@ def run_training(
 
     rank = trainer.trainer.global_rank if trainer.trainer is not None else -1
 
-    logger.info(f"Training Config: {OmegaConf.to_yaml(trainer.config)}")
+    from sleap_nn.config.model_config import config_to_save
+
+    logger.info(f"Training Config: {OmegaConf.to_yaml(config_to_save(trainer.config))}")
 
     if rank in [0, -1]:
         # run inference on val dataset
