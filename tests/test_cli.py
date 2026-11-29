@@ -706,16 +706,42 @@ class TestInfoCommand:
         assert "model directory" in result.output.lower()
 
     def test_info_model_dir(self):
-        """Test info command on a model directory with metrics."""
+        """Test info command on a legacy model dir with pickled .npz metrics."""
         runner = CliRunner()
+        # Safe by default: skips legacy pickled .npz and tells the user how to opt in.
         result = runner.invoke(cli, ["info", str(self.MODEL_WITH_METRICS)])
         assert result.exit_code == 0
         assert "Single Instance" in result.output
         assert "UNet" in result.output
         assert "1.3M" in result.output
         assert "Training Results" in result.output
-        assert "Evaluation Metrics" in result.output
+        assert "Evaluation Metrics" not in result.output
+        assert "--allow-pickle" in result.output
         assert "Files" in result.output
+
+        # Explicit opt-in loads the legacy pickled .npz metrics.
+        result_opt_in = runner.invoke(
+            cli, ["info", "--allow-pickle", str(self.MODEL_WITH_METRICS)]
+        )
+        assert result_opt_in.exit_code == 0
+        assert "Evaluation Metrics" in result_opt_in.output
+
+    def test_info_model_dir_json_metrics(self, tmp_path):
+        """Test info command loads JSON metrics cleanly without --allow-pickle."""
+        import json
+        import shutil
+
+        model_dir = tmp_path / "model_with_json"
+        shutil.copytree(self.MODEL_NO_METRICS, model_dir)
+        (model_dir / "metrics.val.0.json").write_text(
+            json.dumps({"mOKS": {"mOKS": 0.91}, "mPCK": {"mPCK": 0.95}}),
+            encoding="utf-8",
+        )
+        runner = CliRunner()
+        result = runner.invoke(cli, ["info", str(model_dir)])
+        assert result.exit_code == 0
+        assert "Evaluation Metrics" in result.output
+        assert "--allow-pickle" not in result.output
 
     def test_info_config_yaml(self):
         """Test info command on a config YAML file."""
