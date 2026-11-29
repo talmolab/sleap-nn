@@ -360,7 +360,7 @@ class LightningModel(L.LightningModule):
             logger.info(
                 f"Loading backbone weights from `{self.pretrained_backbone_weights}` ..."
             )
-            if self.pretrained_backbone_weights.endswith(".ckpt"):
+            if self.pretrained_backbone_weights.endswith((".ckpt", ".safetensors")):
                 # Strict by default on this route, as before `init_from` existed:
                 # a tensor that does not fit raises unless `init_from.strict` is
                 # false (then matching tensors load and the rest are reported).
@@ -386,7 +386,10 @@ class LightningModel(L.LightningModule):
                 )
 
             else:
-                message = f"Unsupported file extension for pretrained backbone weights. Please provide a .ckpt or .h5 file."
+                message = (
+                    "Unsupported file extension for pretrained backbone weights. "
+                    "Please provide a .ckpt, .safetensors, or .h5 file."
+                )
                 logger.error(message)
                 raise ValueError(message)
 
@@ -395,7 +398,7 @@ class LightningModel(L.LightningModule):
             logger.info(
                 f"Loading head weights from `{self.pretrained_head_weights}` ..."
             )
-            if self.pretrained_head_weights.endswith(".ckpt"):
+            if self.pretrained_head_weights.endswith((".ckpt", ".safetensors")):
                 # As before `init_from` existed: per-node channels are copied by
                 # position and a tensor that does not fit raises. With
                 # `init_from.remap_nodes: true` they are copied by node name
@@ -422,7 +425,10 @@ class LightningModel(L.LightningModule):
                 )
 
             else:
-                message = f"Unsupported file extension for pretrained head weights. Please provide a .ckpt or .h5 file."
+                message = (
+                    "Unsupported file extension for pretrained head weights. "
+                    "Please provide a .ckpt, .safetensors, or .h5 file."
+                )
                 logger.error(message)
                 raise ValueError(message)
 

@@ -361,26 +361,28 @@ def load_source(
     """Load a checkpoint's state dict and (if known) its heads' channel names.
 
     Channel names come from the checkpoint itself (``CHECKPOINT_HEADS_KEY``,
-    written by sleap-nn >= this version) or, for older checkpoints, from the
+    written by sleap-nn >= this version into ``.ckpt`` or ``.safetensors``
+    ``__metadata__``) or, for older checkpoints, from the
     ``training_config.yaml`` saved next to it.
 
     Args:
-        path: A Lightning ``.ckpt``, a raw ``state_dict`` file, or a model
-            directory (its ``best.ckpt`` is used).
+        path: A Lightning ``.ckpt``, a ``.safetensors`` file, a raw
+            ``state_dict`` file, or a model directory (prefers
+            ``model.safetensors`` over ``best.ckpt``).
     """
-    p = Path(path)
-    if p.is_dir():
-        p = p / "best.ckpt"
-    ckpt = torch.load(p.as_posix(), map_location="cpu", weights_only=False)
-    if isinstance(ckpt, Mapping) and "state_dict" in ckpt:
-        sd = dict(ckpt["state_dict"])
-    else:
-        sd = dict(ckpt)
-    heads = ckpt.get(CHECKPOINT_HEADS_KEY) if isinstance(ckpt, Mapping) else None
+    from sleap_nn.checkpoints import (
+        load_state_dict_and_metadata,
+        resolve_weights_file,
+    )
+    from sleap_nn.config.utils import load_saved_config
+
+    p = resolve_weights_file(path)
+    sd, meta = load_state_dict_and_metadata(p, map_location="cpu")
+    heads = meta.get(CHECKPOINT_HEADS_KEY)
     if heads is None:
         cfg_path = p.parent / "training_config.yaml"
         if cfg_path.exists():
-            heads = _heads_from_config(OmegaConf.load(cfg_path.as_posix()))
+            heads = _heads_from_config(load_saved_config(cfg_path))
     return sd, heads
 
 

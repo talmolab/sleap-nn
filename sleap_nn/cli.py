@@ -495,6 +495,12 @@ def _resolve_resume_target(path: str) -> tuple:
     """
     target = Path(path).expanduser().resolve()
     if target.is_file():
+        if target.suffix == ".safetensors":
+            raise click.UsageError(
+                f"{path} is a weights-only safetensors file (no optimizer/scheduler "
+                "state to resume). Use model_config.init_from.path to fine-tune "
+                "from it instead."
+            )
         if target.suffix != ".ckpt":
             raise click.UsageError(
                 f"--resume expects a run folder or a .ckpt file, got: {path}"
@@ -511,6 +517,13 @@ def _resolve_resume_target(path: str) -> tuple:
             None,
         )
         if ckpt is None:
+            if (run_dir / "model.safetensors").is_file():
+                raise click.UsageError(
+                    f"{run_dir} contains a weights-only model.safetensors (no "
+                    "last.ckpt or best.ckpt with optimizer/scheduler state to "
+                    "resume). Use model_config.init_from.path to fine-tune from it "
+                    "instead."
+                )
             raise click.UsageError(
                 f"No last.ckpt or best.ckpt in {run_dir}, so there is nothing to "
                 "resume from."
@@ -1822,14 +1835,15 @@ def _check_precision_flag(kwargs: dict) -> None:
 
     def exported(m, alone: bool = False) -> bool:
         # Among several -m (and for --part_model) the checkpoint loader loads
-        # best.ckpt when the directory holds one. A single -m directory with
-        # best.ckpt takes the exported route, except when its export is a
-        # network-only crop model: then the checkpoint runs.
+        # model.safetensors / best.ckpt when the directory holds one. A single
+        # -m directory with weights takes the exported route, except when its
+        # export is a network-only crop model: then the checkpoint runs.
+        from sleap_nn.checkpoints import has_weights_file
         from sleap_nn.inference.exported_network import _holds_network_export
 
         if not _is_export_dir(m):
             return False
-        if not (Path(m) / "best.ckpt").exists():
+        if not has_weights_file(m):
             return True
         return alone and not (_holds_network_export(m) and not _is_box_detector_dir(m))
 

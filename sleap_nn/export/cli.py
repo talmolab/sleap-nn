@@ -31,9 +31,14 @@ CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
     "--format",
     "-f",
     "fmt",
-    type=click.Choice(["onnx", "tensorrt", "both"], case_sensitive=False),
+    type=click.Choice(
+        ["onnx", "tensorrt", "both", "safetensors"], case_sensitive=False
+    ),
     default="onnx",
     show_default=True,
+    help="Export format. 'safetensors' writes a stripped, pickle-free weights-only "
+    "model directory (model.safetensors + scrubbed training_config.yaml + "
+    "backbone_config.json + training_log.csv + metrics.*.json).",
 )
 @click.option("--opset-version", type=int, default=17, show_default=True)
 @click.option(
@@ -165,6 +170,20 @@ CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
     show_default=True,
     help="Write the --node-prefix nodes under their names without the prefix.",
 )
+@click.option(
+    "--scrub-paths/--no-scrub-paths",
+    default=True,
+    show_default=True,
+    help="With --format safetensors: clear local filesystem paths and private W&B "
+    "run metadata from the exported training_config.yaml.",
+)
+@click.option(
+    "--overwrite",
+    is_flag=True,
+    default=False,
+    help="With --format safetensors: overwrite an existing model.safetensors in "
+    "the output directory.",
+)
 def export(
     model_paths: tuple[Path, ...],
     output: Optional[Path],
@@ -194,9 +213,42 @@ def export(
     nodes: tuple = (),
     node_prefix: Optional[str] = None,
     strip_prefix: bool = False,
+    scrub_paths: bool = True,
+    overwrite: bool = False,
 ) -> None:
-    """Export trained models to ONNX/TensorRT formats."""
+    """Export trained models to ONNX, TensorRT, or weights-only safetensors."""
+    fmt = fmt.lower()
+    if not model_paths:
+        raise click.ClickException("Provide at least one model path to export.")
+
+    if fmt == "safetensors":
+        from sleap_nn.checkpoints import export_safetensors
+
+        if nodes or node_prefix is not None:
+            raise click.ClickException(
+                "--nodes / --node-prefix are only supported for ONNX/TensorRT exports."
+            )
+        paths = list(model_paths)
+        for model_path in paths:
+            if output is not None:
+                dest_dir = output if len(paths) == 1 else (output / model_path.name)
+            else:
+                dest_dir = model_path / "exported_safetensors"
+            try:
+                out_path = export_safetensors(
+                    model_path,
+                    dest_dir,
+                    scrub_paths=scrub_paths,
+                    overwrite=overwrite,
+                )
+            except (FileNotFoundError, FileExistsError, ValueError) as e:
+                raise click.ClickException(str(e)) from e
+            click.echo(f"Exported safetensors model to: {out_path}")
+        return
+
     import torch
+
+    from sleap_nn.checkpoints import resolve_weights_file
 
     from sleap_nn.export.exporters import export_to_onnx, export_to_tensorrt
     from sleap_nn.export.exporters.tensorrt_exporter import BACKBONE_SCOPE
@@ -246,7 +298,6 @@ def export(
         TopDownONNXWrapper,
     )
 
-    fmt = fmt.lower()
     if opt_batch_size is not None and fmt == "onnx":
         click.echo(
             "Note: --opt-batch-size only shapes TensorRT engines; it is ignored for "
@@ -390,9 +441,10 @@ def export(
                 f"Model type '{model_type}' is not supported for export yet."
             )
 
-        ckpt_path = model_path / "best.ckpt"
-        if not ckpt_path.exists():
-            raise click.ClickException(f"Checkpoint not found: {ckpt_path}")
+        try:
+            ckpt_path = resolve_weights_file(model_path)
+        except FileNotFoundError as e:
+            raise click.ClickException(str(e)) from e
 
         lightning_model = _load_lightning_model(
             model_type=model_type,
@@ -975,12 +1027,11 @@ def export(
         centroid_backbone = backbone_types[centroid_idx]
         instance_backbone = backbone_types[instance_idx]
 
-        centroid_ckpt = centroid_path / "best.ckpt"
-        instance_ckpt = instance_path / "best.ckpt"
-        if not centroid_ckpt.exists():
-            raise click.ClickException(f"Checkpoint not found: {centroid_ckpt}")
-        if not instance_ckpt.exists():
-            raise click.ClickException(f"Checkpoint not found: {instance_ckpt}")
+        try:
+            centroid_ckpt = resolve_weights_file(centroid_path)
+            instance_ckpt = resolve_weights_file(instance_path)
+        except FileNotFoundError as e:
+            raise click.ClickException(str(e)) from e
 
         centroid_model = _load_lightning_model(
             model_type="centroid",
@@ -1212,12 +1263,11 @@ def export(
         centroid_backbone = backbone_types[centroid_idx]
         instance_backbone = backbone_types[instance_idx]
 
-        centroid_ckpt = centroid_path / "best.ckpt"
-        instance_ckpt = instance_path / "best.ckpt"
-        if not centroid_ckpt.exists():
-            raise click.ClickException(f"Checkpoint not found: {centroid_ckpt}")
-        if not instance_ckpt.exists():
-            raise click.ClickException(f"Checkpoint not found: {instance_ckpt}")
+        try:
+            centroid_ckpt = resolve_weights_file(centroid_path)
+            instance_ckpt = resolve_weights_file(instance_path)
+        except FileNotFoundError as e:
+            raise click.ClickException(str(e)) from e
 
         centroid_model = _load_lightning_model(
             model_type="centroid",
@@ -1668,10 +1718,12 @@ def _load_lightning_model(
     if lightning_cls is None:
         raise click.ClickException(f"Unsupported model type: {model_type}")
 
+    from sleap_nn.checkpoints import load_lightning_module_from_weights
     from sleap_nn.config.utils import backbone_config_for_checkpoint_load
 
-    return lightning_cls.load_from_checkpoint(
-        checkpoint_path=str(ckpt_path),
+    return load_lightning_module_from_weights(
+        lightning_cls,
+        ckpt_path,
         model_type=model_type,
         backbone_type=backbone_type,
         backbone_config=backbone_config_for_checkpoint_load(
@@ -1695,5 +1747,4 @@ def _load_lightning_model(
         learning_rate=cfg.trainer_config.optimizer.lr,
         amsgrad=cfg.trainer_config.optimizer.amsgrad,
         map_location=device,
-        weights_only=False,
     )

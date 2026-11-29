@@ -9,7 +9,11 @@ from loguru import logger
 from omegaconf import DictConfig, OmegaConf
 
 from sleap_nn.config.training_job_config import TrainingJobConfig
-from sleap_nn.config.utils import get_backbone_type_from_cfg, get_model_type_from_cfg
+from sleap_nn.config.utils import (
+    get_backbone_type_from_cfg,
+    get_model_type_from_cfg,
+    load_saved_config,
+)
 
 
 def load_training_config(model_dir: str | Path) -> DictConfig:
@@ -19,7 +23,7 @@ def load_training_config(model_dir: str | Path) -> DictConfig:
     json_path = model_dir / "training_config.json"
 
     if yaml_path.exists():
-        return OmegaConf.load(yaml_path.as_posix())
+        return load_saved_config(yaml_path)
     if json_path.exists():
         return TrainingJobConfig.load_sleap_config(json_path.as_posix())
 

@@ -121,12 +121,16 @@ def distillation_csv_log_keys(model_type: str) -> List[str]:
 
 
 def _resolve_model_dir(path: str) -> Tuple[Path, Path]:
-    """``(checkpoint, training_config.yaml)`` for a model dir or a ``.ckpt``."""
-    p = Path(path)
-    ckpt = p / "best.ckpt" if p.is_dir() else p
+    """``(weights_file, training_config.yaml)`` for a model dir or weights file."""
+    from sleap_nn.checkpoints import resolve_weights_file
+
+    try:
+        ckpt = resolve_weights_file(path)
+    except FileNotFoundError as e:
+        raise FileNotFoundError(
+            f"Distillation teacher checkpoint not found: {path}"
+        ) from e
     cfg = ckpt.parent / "training_config.yaml"
-    if not ckpt.exists():
-        raise FileNotFoundError(f"Distillation teacher checkpoint not found: {ckpt}")
     if not cfg.exists():
         raise FileNotFoundError(
             f"Distillation teacher needs its training_config.yaml next to {ckpt}."
@@ -141,8 +145,9 @@ def load_teacher_model(path: str) -> Tuple[nn.Module, DictConfig]:
     teachers trained with data/trainer options this version lacks still load.
 
     Args:
-        path: Model directory (``best.ckpt`` + ``training_config.yaml``) or a
-            ``.ckpt`` file next to its ``training_config.yaml``.
+        path: Model directory (``model.safetensors`` / ``best.ckpt`` +
+            ``training_config.yaml``) or a weights file next to its
+            ``training_config.yaml``.
 
     Returns:
         ``(model, config)``: the teacher `Model` (backbone + heads, its
@@ -151,14 +156,16 @@ def load_teacher_model(path: str) -> Tuple[nn.Module, DictConfig]:
         training config.
     """
     from sleap_nn.architectures.model import Model
+    from sleap_nn.checkpoints import load_state_dict_and_metadata
     from sleap_nn.config.utils import (
         backbone_config_for_checkpoint_load,
         get_backbone_type_from_cfg,
         get_model_type_from_cfg,
+        load_saved_config,
     )
 
     ckpt_path, cfg_path = _resolve_model_dir(path)
-    cfg = OmegaConf.load(cfg_path.as_posix())
+    cfg = load_saved_config(cfg_path)
     model_type = get_model_type_from_cfg(cfg)
     backbone_type = get_backbone_type_from_cfg(cfg)
     backbone_cfg = backbone_config_for_checkpoint_load(
@@ -173,8 +180,7 @@ def load_teacher_model(path: str) -> Tuple[nn.Module, DictConfig]:
         head_configs=cfg.model_config.head_configs[model_type],
         model_type=model_type,
     )
-    ckpt = torch.load(ckpt_path.as_posix(), map_location="cpu", weights_only=False)
-    sd = ckpt["state_dict"] if "state_dict" in ckpt else ckpt
+    sd, _ = load_state_dict_and_metadata(ckpt_path, map_location="cpu")
     sd = {k[len("model.") :]: v for k, v in sd.items() if k.startswith("model.")}
     model.load_state_dict(sd, strict=True)
     model.eval().requires_grad_(False)
