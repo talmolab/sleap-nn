@@ -499,7 +499,7 @@ sleap-nn eval-tracking -g ground_truth.slp -p tracked.slp -s tracking_metrics.js
 
 ## `sleap-nn export`
 
-Export models to ONNX/TensorRT.
+Export models to ONNX, TensorRT, or a stripped, pickle-free `safetensors` weights-only directory.
 
 ```bash
 sleap-nn export MODEL_PATH [MODEL_PATH_2] [-o OUTPUT_DIR] [OPTIONS]
@@ -509,8 +509,8 @@ sleap-nn export MODEL_PATH [MODEL_PATH_2] [-o OUTPUT_DIR] [OPTIONS]
 
 | Option | Short | Description | Values | Default |
 |--------|-------|-------------|--------|---------|
-| `--output` | `-o` | Output directory | `PATH` | `<model dir>/exported` (top-down: `<centroid dir>/exported_topdown`) |
-| `--format` | `-f` | Export format | `onnx`, `tensorrt`, `both` | `onnx` |
+| `--output` | `-o` | Output directory | `PATH` | `<model dir>/exported` (top-down: `<centroid dir>/exported_topdown`; safetensors: `<model dir>_safetensors`) |
+| `--format` | `-f` | Export format | `onnx`, `tensorrt`, `both`, `safetensors` | `onnx` |
 | `--precision` | | TensorRT precision | `fp32`, `fp16`, `tf32`, `bf16` | `fp16` |
 | `--max-instances` | | Max instances per frame | `INT` | `20` |
 | `--max-batch-size` | | Max batch size | `INT` | `8` |
@@ -532,6 +532,8 @@ sleap-nn export MODEL_PATH [MODEL_PATH_2] [-o OUTPUT_DIR] [OPTIONS]
 | `--max-edge-length-ratio` | | Bottom-up: longest expected edge, as a fraction of image size | `FLOAT` | `0.25` |
 | `--dist-penalty-weight` | | Bottom-up: weight of the edge-length penalty | `FLOAT` | `1.0` |
 | `--workspace-size-gb` | | TensorRT builder workspace (GB) | `FLOAT` | exporter default |
+| `--scrub-paths` / `--no-scrub-paths` | | Safetensors export: scrub local filesystem paths and private W&B run identifiers from exported `training_config.yaml` (secrets like `wandb.api_key` are always removed) | Flag | `--scrub-paths` |
+| `--overwrite` | | Safetensors export: replace an existing `model.safetensors` in the output directory | Flag | `false` |
 
 ### Examples
 
@@ -544,6 +546,9 @@ sleap-nn export models/bottomup -o exports/ --format both
 
 # Top-down (two models)
 sleap-nn export models/centroid models/instance -o exports/
+
+# Stripped, pickle-free weights-only directory for sharing
+sleap-nn export models/my_run -o shared_model/ --format safetensors
 ```
 
 !!! note "Running exported models"
@@ -736,13 +741,19 @@ sleap-nn detect-boxes -i jrdb_train.slp -m models/person --tile_width 640
 Inspect a trained model directory or training config file. Shows model architecture, data settings, training configuration, training results, evaluation metrics, and files.
 
 ```bash
-sleap-nn info PATH
+sleap-nn info PATH [--allow-pickle]
 ```
 
 `PATH` can be either:
 
 - A **trained model directory** — shows full summary including training results, evaluation metrics, and files
 - A **training config YAML file** — shows config summary only
+
+### Options
+
+| Option | Description | Values | Default |
+|--------|-------------|--------|---------|
+| `--allow-pickle` | Allow unpickling legacy `metrics.*.npz` files when no pure-JSON `metrics.*.json` sibling exists (only use on trusted checkpoints) | Flag | `false` |
 
 ### Output Sections
 
@@ -752,7 +763,7 @@ sleap-nn info PATH
 | **Data** | Always — training/val data paths, preprocessing, augmentations |
 | **Training** | Always — optimizer, epochs, batch size, LR scheduler, early stopping |
 | **Training Results** | Model directory with `training_log.csv` — epochs trained, losses |
-| **Evaluation Metrics** | Model directory with metrics `.npz` files — mOKS, mAP, distances, PCK |
+| **Evaluation Metrics** | Model directory with `metrics.*.json` (or pure-numeric `.npz`, or pickled `.npz` with `--allow-pickle`) — mOKS, mAP, distances, PCK, retrieval metrics |
 | **Files** | Model directory — file listing with sizes |
 
 ### Examples
