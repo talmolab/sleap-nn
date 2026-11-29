@@ -356,7 +356,7 @@ class ConfigureScreen(Widget):
         out_w = eff_w // self._state._output_stride
 
         # Get channels
-        in_channels = 3 if self._state._ensure_rgb else 1
+        in_channels = self._state.effective_in_channels
 
         # Build display text
         text = (
@@ -545,7 +545,7 @@ class ConfigureScreen(Widget):
         out_h, out_w = self._state.output_height, self._state.output_width
 
         # Get channels
-        in_channels = 3 if self._state._ensure_rgb else 1
+        in_channels = self._state.effective_in_channels
         num_keypoints = len(self._state.skeleton_nodes)
 
         # Determine output channels based on model type
@@ -1581,12 +1581,11 @@ class ConfigureScreen(Widget):
             )
 
         # Input Channels
-        current_channels = "grayscale"
-        if self._state:
-            if self._state._ensure_rgb:
-                current_channels = "rgb"
-            elif self._state._ensure_grayscale:
-                current_channels = "grayscale"
+        current_channels = (
+            "rgb"
+            if (self._state and self._state.effective_in_channels == 3)
+            else "grayscale"
+        )
 
         with Horizontal(classes="param-row"):
             yield Label("Input Channels:", classes="param-label")
@@ -2867,12 +2866,11 @@ class ConfigureScreen(Widget):
                 )
 
             # Input Channels
-            current_channels = "grayscale"
-            if self._state:
-                if self._state._ensure_rgb:
-                    current_channels = "rgb"
-                elif self._state._ensure_grayscale:
-                    current_channels = "grayscale"
+            current_channels = (
+                "rgb"
+                if (self._state and self._state.effective_in_channels == 3)
+                else "grayscale"
+            )
 
             with Horizontal(classes="param-row"):
                 yield Label("Input Channels:", classes="param-label")
@@ -3699,12 +3697,11 @@ class ConfigureScreen(Widget):
             title="Additional Data Parameters", classes="collapsible-section"
         ):
             # Input Channels
-            current_channels = "grayscale"
-            if self._state:
-                if self._state._ensure_rgb:
-                    current_channels = "rgb"
-                elif self._state._ensure_grayscale:
-                    current_channels = "grayscale"
+            current_channels = (
+                "rgb"
+                if (self._state and self._state.effective_in_channels == 3)
+                else "grayscale"
+            )
 
             with Horizontal(classes="param-row"):
                 yield Label("Input Channels:", classes="param-label")
@@ -4333,8 +4330,9 @@ class ConfigureScreen(Widget):
     def handle_channels_change(self, event: Select.Changed) -> None:
         """Handle channels changes."""
         if self._state and event.value:
-            self._state._ensure_rgb = event.value == "rgb"
-            self._state._ensure_grayscale = event.value == "grayscale"
+            orig_ch = self._state.stats.num_channels if self._state.stats else 1
+            self._state._ensure_rgb = event.value == "rgb" and orig_ch != 3
+            self._state._ensure_grayscale = event.value == "grayscale" and orig_ch != 1
             self._update_shape_display()
             self._update_memory_display()
             self._update_model_info_display()
@@ -5361,8 +5359,9 @@ class ConfigureScreen(Widget):
     def handle_instance_channels_change(self, event: Select.Changed) -> None:
         """Handle instance channels changes."""
         if self._state and event.value:
-            self._state._ensure_rgb = event.value == "rgb"
-            self._state._ensure_grayscale = event.value == "grayscale"
+            orig_ch = self._state.stats.num_channels if self._state.stats else 1
+            self._state._ensure_rgb = event.value == "rgb" and orig_ch != 3
+            self._state._ensure_grayscale = event.value == "grayscale" and orig_ch != 1
 
     # Instance Model handlers
     @on(Input.Changed, "#instance-filters-input")
@@ -5666,8 +5665,9 @@ class ConfigureScreen(Widget):
     def handle_centroid_channels_change(self, event: Select.Changed) -> None:
         """Handle centroid channels changes."""
         if self._state and event.value:
-            self._state._ensure_rgb = event.value == "rgb"
-            self._state._ensure_grayscale = event.value == "grayscale"
+            orig_ch = self._state.stats.num_channels if self._state.stats else 1
+            self._state._ensure_rgb = event.value == "rgb" and orig_ch != 3
+            self._state._ensure_grayscale = event.value == "grayscale" and orig_ch != 1
             self._update_centroid_shape_display()
             self._update_centroid_memory_display()
             self._update_centroid_model_info_display()

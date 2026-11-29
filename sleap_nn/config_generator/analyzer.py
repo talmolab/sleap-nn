@@ -13,7 +13,7 @@ import numpy as np
 import sleap_io as sio
 
 from sleap_nn.data.instance_cropping import find_max_instance_bbox_size
-from sleap_nn.data.providers import get_max_height_width, get_max_instances
+from sleap_nn.data.providers import clear_legacy_hidden_points, get_max_height_width
 
 
 class ViewType(Enum):
@@ -164,34 +164,63 @@ class DatasetStats:
         )
 
 
-def _detect_channels(labels: sio.Labels) -> int:
+def _frame_instances(lf: sio.LabeledFrame, user_instances_only: bool) -> list:
+    """Return non-empty instances on ``lf`` filtered by ``user_instances_only``."""
+    instances = lf.user_instances if user_instances_only else lf.instances
+    return [inst for inst in instances if not inst.is_empty]
+
+
+def _detect_channels(labels: sio.Labels, user_instances_only: bool = True) -> int:
     """Detect number of image channels from labels.
 
     Args:
         labels: sleap_io Labels object.
+        user_instances_only: If True, prefer videos and frames from user-labeled
+            frames first when inspecting channels.
 
     Returns:
         Number of channels (1 for grayscale, 3 for RGB).
     """
-    # Check video properties first
+    frames = (
+        labels.user_labeled_frames if user_instances_only else labels.labeled_frames
+    )
+    if not frames:
+        frames = labels.labeled_frames
+
+    # Prefer videos referenced by relevant frames, then fall back to all videos.
+    ordered_videos = []
+    seen_ids = set()
+    for lf in frames:
+        if lf.video is not None and id(lf.video) not in seen_ids:
+            seen_ids.add(id(lf.video))
+            ordered_videos.append(lf.video)
     for video in labels.videos:
-        if video.shape is not None and len(video.shape) >= 4:
-            return video.shape[3]
-        if video.grayscale is not None:
-            return 1 if video.grayscale else 3
+        if id(video) not in seen_ids:
+            seen_ids.add(id(video))
+            ordered_videos.append(video)
+
+    # Check video properties first
+    for video in ordered_videos:
+        try:
+            shape = video.shape
+            if shape is not None and len(shape) >= 4:
+                return int(shape[3])
+            if video.grayscale is not None:
+                return 1 if video.grayscale else 3
+        except Exception:
+            continue
 
     # Try to read a frame to detect channels
-    try:
-        if labels.labeled_frames:
-            frame = labels.labeled_frames[0]
+    for frame in frames:
+        try:
             img = frame.image
             if img is not None:
                 if img.ndim == 2:
                     return 1
                 elif img.ndim == 3:
-                    return img.shape[2]
-    except Exception:
-        pass
+                    return int(img.shape[2])
+        except Exception:
+            continue
 
     # Default to grayscale
     return 1
@@ -216,14 +245,7 @@ def _compute_bbox_stats(
     bbox_diagonals = []
 
     for lf in labels.labeled_frames:
-        instances = lf.user_instances if user_instances_only else lf.instances
-        # If user_instances is empty but there are instances, use all instances
-        if not instances and user_instances_only:
-            instances = lf.instances
-        for instance in instances:
-            if instance.is_empty:
-                continue
-
+        for instance in _frame_instances(lf, user_instances_only):
             pts = instance.numpy()
             valid_pts = pts[~np.isnan(pts).any(axis=1)]
 
@@ -267,10 +289,7 @@ def _compute_box_size_percentiles(
     """
     sizes = []
     for lf in labels.labeled_frames:
-        instances = lf.user_instances if user_instances_only else lf.instances
-        if not instances and user_instances_only:
-            instances = lf.instances
-        for inst in instances:
+        for inst in _frame_instances(lf, user_instances_only):
             bbox = _get_instance_bbox(inst)
             if bbox is not None:
                 w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -298,13 +317,9 @@ def _compute_avg_instances(
 
     counts = []
     for lf in labels.labeled_frames:
-        instances = lf.user_instances if user_instances_only else lf.instances
-        # Filter out empty instances
-        non_empty = [inst for inst in instances if not inst.is_empty]
-        # If user_instances is empty but there are instances, count all instances
-        if not non_empty and user_instances_only:
-            non_empty = [inst for inst in lf.instances if not inst.is_empty]
-        counts.append(len(non_empty))
+        non_empty = _frame_instances(lf, user_instances_only)
+        if non_empty:
+            counts.append(len(non_empty))
 
     return float(np.mean(counts)) if counts else 0.0
 
@@ -391,14 +406,7 @@ def _compute_node_visibility(
     visibility_counts = {name: {"visible": 0, "total": 0} for name in node_names}
 
     for lf in labels.labeled_frames:
-        instances = lf.user_instances if user_instances_only else lf.instances
-        # If user_instances is empty but there are instances, use all instances
-        if not instances and user_instances_only:
-            instances = lf.instances
-
-        for inst in instances:
-            if inst.is_empty:
-                continue
+        for inst in _frame_instances(lf, user_instances_only):
             pts = inst.numpy()  # Shape: (num_nodes, 2)
             for i, name in enumerate(node_names):
                 if i >= len(pts):
@@ -439,12 +447,13 @@ def _compute_overlap_frequency(
         return 0.0
 
     overlap_count = 0
+    frame_count = 0
 
     for lf in labels.labeled_frames:
-        instances = lf.user_instances if user_instances_only else lf.instances
-        # If user_instances is empty but there are instances, use all instances
-        if not instances and user_instances_only:
-            instances = lf.instances
+        instances = _frame_instances(lf, user_instances_only)
+        if not instances:
+            continue
+        frame_count += 1
         # Get bboxes for all non-empty instances
         bboxes = []
         for inst in instances:
@@ -466,7 +475,7 @@ def _compute_overlap_frequency(
         if has_overlap:
             overlap_count += 1
 
-    return overlap_count / len(labels.labeled_frames)
+    return overlap_count / frame_count if frame_count > 0 else 0.0
 
 
 def analyze_slp(
@@ -490,38 +499,41 @@ def analyze_slp(
     """
     path = str(Path(path).resolve())
     labels = sio.load_slp(path)
+    # Old-layout files store stale coordinates on hidden points; clear them
+    # before computing bbox sizes or instance stats, matching training and eval.
+    clear_legacy_hidden_points(labels)
 
     # Basic counts
-    num_labeled_frames = len(labels.labeled_frames)
+    num_labeled_frames = (
+        len(labels.user_labeled_frames)
+        if user_instances_only
+        else len(labels.labeled_frames)
+    )
     num_videos = len(labels.videos)
 
     # Image dimensions
     max_height, max_width = get_max_height_width(labels)
-    num_channels = _detect_channels(labels)
+    num_channels = _detect_channels(labels, user_instances_only=user_instances_only)
 
-    # Instance statistics - use all instances for max count (consistent with get_max_instances)
-    max_instances = get_max_instances(labels)
+    # Instance statistics
+    frame_counts = [
+        len(_frame_instances(lf, user_instances_only)) for lf in labels.labeled_frames
+    ]
+    max_instances = max(frame_counts, default=0)
+    total_instances = sum(frame_counts)
 
     # Get bbox statistics
     try:
-        max_bbox = find_max_instance_bbox_size(labels)
+        max_bbox = find_max_instance_bbox_size(
+            labels, user_instances_only=user_instances_only
+        )
+        if max_bbox <= 0.0:
+            max_bbox = 100.0  # Default fallback
     except Exception:
         max_bbox = 100.0  # Default fallback
 
     avg_bbox, min_bbox, avg_bbox_diag = _compute_bbox_stats(labels, user_instances_only)
     avg_instances = _compute_avg_instances(labels, user_instances_only)
-
-    # Count total instances - count all instances to be consistent with max_instances
-    # (user_instances may be empty if all instances are from predictions/imports)
-    total_instances = 0
-    for lf in labels.labeled_frames:
-        # First try user instances, fall back to all instances if empty
-        instances = lf.user_instances if user_instances_only else lf.instances
-        non_empty = [inst for inst in instances if not inst.is_empty]
-        # If user_instances is empty but there are instances, count all instances
-        if not non_empty and user_instances_only:
-            non_empty = [inst for inst in lf.instances if not inst.is_empty]
-        total_instances += len(non_empty)
 
     # Compute overlap frequency (only for multi-instance datasets)
     if max_instances > 1:
@@ -547,9 +559,18 @@ def analyze_slp(
     # Compute node visibility percentages
     node_visibility = _compute_node_visibility(labels, node_names, user_instances_only)
 
-    # Track info
-    has_tracks = len(labels.tracks) > 0
-    num_tracks = len(labels.tracks)
+    # Track info (restricted to user instances when user_instances_only=True)
+    if user_instances_only:
+        user_tracks = {
+            inst.track
+            for lf in labels.labeled_frames
+            for inst in _frame_instances(lf, True)
+            if inst.track is not None
+        }
+        num_tracks = len(user_tracks)
+    else:
+        num_tracks = len(labels.tracks)
+    has_tracks = num_tracks > 0
 
     # Estimate total bytes for caching
     bytes_per_frame = max_height * max_width * num_channels

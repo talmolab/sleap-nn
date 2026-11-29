@@ -740,7 +740,7 @@ def test_clear_legacy_hidden_points_real_old_file(minimal_instance, tmp_path):
     inst0.points["visible"][0] = False
     path = tmp_path / "old.slp"
     sio.save_slp(labels, path, legacy_format=True, embed=False)
-    old = sio.load_slp(path)
+    old = sio.load_slp(path, clean_legacy_points=False)
     inst0, inst1 = old[0].instances[:2]
     assert not inst1.is_empty  # stale coordinates read as occluded estimates
     assert clear_legacy_hidden_points(old) == 3
@@ -793,3 +793,64 @@ def test_evaluation_clears_legacy_hidden_points(
     except Exception:
         pass  # only the clean-up of the ground truth matters here
     assert seen and seen[0] is gt
+
+
+@pytest.mark.skipif(
+    not hasattr(sio.Labels, "clean_legacy_points"),
+    reason="this sleap-io clears old files' hidden points on load",
+)
+def test_labels_reader_and_provider_clear_legacy_hidden_points(
+    minimal_instance, tmp_path
+):
+    """`LabelsReader.from_filename` and `LabelsProvider` clear legacy hidden points."""
+    from sleap_nn.data.providers import LabelsReader, located_points
+    from sleap_nn.inference.providers import LabelsProvider
+
+    labels = sio.load_slp(minimal_instance)
+    inst0, inst1 = labels[0].instances[:2]
+    inst1.points["visible"][:] = False
+    inst0.points["visible"][0] = False
+    path = tmp_path / "old.slp"
+    sio.save_slp(labels, path, legacy_format=True, embed=False)
+
+    reader = LabelsReader.from_filename(str(path), queue_maxsize=2)
+    r_inst0, r_inst1 = reader.labels[0].instances[:2]
+    assert r_inst1.is_empty
+    assert np.isnan(located_points(r_inst0)[0]).all()
+
+    provider = LabelsProvider(labels=str(path))
+    p_inst0, p_inst1 = provider._sio_labels[0].instances[:2]
+    assert p_inst1.is_empty
+    assert np.isnan(located_points(p_inst0)[0]).all()
+
+
+@pytest.mark.skipif(
+    not hasattr(sio.Labels, "clean_legacy_points"),
+    reason="this sleap-io clears old files' hidden points on load",
+)
+def test_detect_boxes_ignores_legacy_stale_hidden_points(minimal_instance, tmp_path):
+    """`detect_boxes.match_detections` ignores stale legacy hidden coords without mutating."""
+    from sleap_nn.inference.detect_boxes import FrameDetections, match_detections
+
+    labels = sio.load_slp(minimal_instance)
+    inst = labels[0].user_instances[0]
+    vis_pt = inst.points["xy"][1].copy()
+    inst.points["xy"][0] = [5000.0, 5000.0]
+    inst.points["visible"][0] = False
+    labels[0].instances = [inst]
+    path = tmp_path / "legacy_db.slp"
+    sio.save_slp(labels, path, legacy_format=True, embed=False)
+
+    old = sio.load_slp(path, clean_legacy_points=False)
+    dets = FrameDetections(
+        boxes=[
+            np.array([[vis_pt[0] - 5, vis_pt[1] - 5, vis_pt[0] + 5, vis_pt[1] + 5]])
+        ],
+        scores=[np.array([0.9])],
+        image_hw=[(384, 384)],
+        detector="test",
+    )
+    stats = match_detections(old, dets, add_boxes=False)
+    assert stats["people_kpts_outside_image"] == 0
+    # Labels are not mutated in place (preserves lossless legacy re-save).
+    assert np.allclose(old[0].user_instances[0].points["xy"][0], [5000.0, 5000.0])

@@ -583,6 +583,8 @@ class ConfigGenerator:
             self._filters_rate = 2.0
         else:
             self._max_stride = 32  # ConvNeXt/SwinT
+            self._ensure_rgb = self.stats.num_channels != 3
+            self._ensure_grayscale = False
         return self
 
     def batch_size(self, size: int) -> "ConfigGenerator":
@@ -925,9 +927,16 @@ class ConfigGenerator:
         bbox_crop = is_centered_instance and self._crop_mode == "bbox"
 
         # Preprocessing block depends on whether this is a CI model.
+        is_pretrained_backbone = self._backbone.startswith(
+            "convnext"
+        ) or self._backbone.startswith("swint")
+        ensure_rgb = self._ensure_rgb or (
+            is_pretrained_backbone and self.stats.num_channels != 3
+        )
+        ensure_grayscale = False if ensure_rgb else self._ensure_grayscale
         preprocessing: dict = {
-            "ensure_rgb": self._ensure_rgb,
-            "ensure_grayscale": self._ensure_grayscale,
+            "ensure_rgb": ensure_rgb,
+            "ensure_grayscale": ensure_grayscale,
         }
         if bbox_crop:
             # Box-scaled crops: each box is resized to crop_size, so a null
@@ -1137,6 +1146,16 @@ class ConfigGenerator:
             }
         }
 
+    def _resolve_in_channels(self, is_pretrained: bool = False) -> int:
+        """Resolve model backbone input channels from conversion flags and dataset."""
+        if is_pretrained or self._ensure_rgb:
+            return 3
+        if self._ensure_grayscale:
+            return 1
+        if self._input_channels is not None:
+            return self._input_channels
+        return self.stats.num_channels
+
     def _build_model_config(self) -> dict:
         """Build model configuration section.
 
@@ -1148,11 +1167,9 @@ class ConfigGenerator:
         is_pretrained = self._backbone.startswith(
             "convnext"
         ) or self._backbone.startswith("swint")
-        # Pretrained backbones force RGB.
-        if is_pretrained:
-            in_channels = 3
-        else:
-            in_channels = 3 if self._ensure_rgb else 1
+        # Pretrained backbones force RGB; otherwise keep dataset channels unless
+        # explicitly converted via ensure_rgb / ensure_grayscale.
+        in_channels = self._resolve_in_channels(is_pretrained=is_pretrained)
 
         backbone_config: dict = {"unet": None, "convnext": None, "swint": None}
 
