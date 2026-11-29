@@ -61,8 +61,9 @@ stride metadata).
 
 import inspect
 import math
+from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -615,6 +616,8 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         prompt_channels: int = 0,
         prompt_sigma: float = 16.0,
         prompt_vis_power: float = 1.0,
+        hf_config_path: Optional[Union[str, Path]] = None,
+        skip_image_processor: bool = False,
     ) -> None:
         """Build the wrapped backbone and (Case A/C) decoder."""
         super().__init__()
@@ -657,11 +660,30 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         self.prompt_sigma = float(prompt_sigma)
         self.prompt_vis_power = float(prompt_vis_power or 1.0)
         self.prompt_adapter: Optional[SpatialPromptAdapter] = None
+        self._skip_image_processor = bool(skip_image_processor)
 
         _import_transformers()  # actionable error if the extra is missing
         from transformers import AutoBackbone, AutoConfig
 
-        hf_config = AutoConfig.from_pretrained(model_name, revision=revision)
+        if hf_config_path is not None:
+            hf_config = AutoConfig.from_pretrained(
+                str(hf_config_path), local_files_only=True
+            )
+        else:
+            hf_config = AutoConfig.from_pretrained(model_name, revision=revision)
+
+        self._saved_image_mean: Optional[List[float]] = getattr(
+            hf_config, "sleap_nn_image_mean", None
+        )
+        self._saved_image_std: Optional[List[float]] = getattr(
+            hf_config, "sleap_nn_image_std", None
+        )
+        for _attr in ("sleap_nn_image_mean", "sleap_nn_image_std"):
+            if hasattr(hf_config, _attr):
+                delattr(hf_config, _attr)
+        # Snapshot the unmutated HF config before drop_path / out_indices /
+        # model_args edits so `save_backbone_config()` writes a clean config.json.
+        self._raw_hf_config_dict: Dict[str, Any] = hf_config.to_dict()
 
         # `timm/...` Hub checkpoints (DINOv3, PE, EVA02, SigLIP2, ConvNeXt, ...)
         # load through transformers' TimmWrapperModel; whether they are plain ViTs
@@ -1347,18 +1369,29 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
     ) -> Tuple[List[float], List[float]]:
         """Resolve per-channel mean/std for normalization.
 
-        Priority: explicit args -> the model's `AutoImageProcessor` -> ImageNet.
+        Priority: explicit args -> local backbone_config.json stats ->
+        timm ``pretrained_cfg`` -> ``AutoImageProcessor`` (skipped when loading
+        from a trained checkpoint whose ``state_dict`` carries the buffers) ->
+        ImageNet.
         """
         if image_mean is not None and image_std is not None:
             return list(image_mean), list(image_std)
         if not self.normalize:
             # Identity normalization (mean 0, std 1) when disabled.
             return [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]
+        saved_mean = getattr(self, "_saved_image_mean", None)
+        saved_std = getattr(self, "_saved_image_std", None)
+        if saved_mean is not None and saved_std is not None:
+            return list(saved_mean), list(saved_std)
         if getattr(self, "is_timm", False):
             pretrained_cfg = getattr(self.enc.timm_model, "pretrained_cfg", None) or {}
             mean, std = pretrained_cfg.get("mean"), pretrained_cfg.get("std")
             if mean is not None and std is not None:
                 return list(mean), list(std)
+        if getattr(self, "_skip_image_processor", False):
+            # Loading a trained checkpoint: image_mean/image_std buffers are
+            # restored from the checkpoint state_dict immediately after init.
+            return list(_IMAGENET_MEAN), list(_IMAGENET_STD)
         try:
             from transformers import AutoImageProcessor
 
@@ -1375,6 +1408,20 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                 f"'{self.model_name}' ({e}); falling back to ImageNet statistics."
             )
         return list(_IMAGENET_MEAN), list(_IMAGENET_STD)
+
+    def save_backbone_config(self, path: Union[str, Path]) -> Path:
+        """Write the local HF config and resolved norm stats for offline loading."""
+        import json
+
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(self._raw_hf_config_dict)
+        payload["sleap_nn_image_mean"] = (
+            self.image_mean.detach().cpu().flatten().tolist()
+        )
+        payload["sleap_nn_image_std"] = self.image_std.detach().cpu().flatten().tolist()
+        dest.write_text(json.dumps(payload, indent=2) + "\n")
+        return dest
 
     def _probe(self, in_channels: int) -> Tuple[List[int], List[int]]:
         """Dummy-forward to discover per-map strides and channel counts.
@@ -1672,6 +1719,8 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             prompt_channels=get("prompt_channels", 0),
             prompt_sigma=get("prompt_sigma", 16.0),
             prompt_vis_power=get("prompt_vis_power", 1.0),
+            hf_config_path=get("_hf_config_path", None),
+            skip_image_processor=bool(get("_skip_image_processor", False)),
         )
 
     # ------------------------------------------------------------------ forward

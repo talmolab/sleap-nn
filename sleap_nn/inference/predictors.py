@@ -39,7 +39,10 @@ from sleap_nn.data.resizing import (
     apply_sizematcher,
     apply_resizer,
 )
-from sleap_nn.config.utils import get_model_type_from_cfg
+from sleap_nn.config.utils import (
+    backbone_config_for_checkpoint_load,
+    get_model_type_from_cfg,
+)
 from sleap_nn.inference.paf_grouping import PAFScorer
 from sleap_nn.training.lightning_modules import (
     TopDownCenteredInstanceLightningModule,
@@ -1072,7 +1075,11 @@ class TopDownPredictor(Predictor):
                     checkpoint_path=ckpt_path,
                     model_type="centroid",
                     backbone_type=centroid_backbone_type,
-                    backbone_config=centroid_config.model_config.backbone_config,
+                    backbone_config=backbone_config_for_checkpoint_load(
+                        centroid_config.model_config.backbone_config,
+                        centroid_backbone_type,
+                        ckpt_dir=centroid_ckpt_path,
+                    ),
                     head_configs=centroid_config.model_config.head_configs,
                     pretrained_backbone_weights=None,
                     pretrained_head_weights=None,
@@ -1188,7 +1195,11 @@ class TopDownPredictor(Predictor):
                 confmap_model = TopDownCenteredInstanceLightningModule.load_from_checkpoint(
                     checkpoint_path=ckpt_path,
                     model_type="centered_instance",
-                    backbone_config=confmap_config.model_config.backbone_config,
+                    backbone_config=backbone_config_for_checkpoint_load(
+                        confmap_config.model_config.backbone_config,
+                        centered_instance_backbone_type,
+                        ckpt_dir=confmap_ckpt_path,
+                    ),
                     head_configs=confmap_config.model_config.head_configs,
                     pretrained_backbone_weights=None,
                     pretrained_head_weights=None,
@@ -1787,7 +1798,11 @@ class SingleInstancePredictor(Predictor):
             confmap_model = SingleInstanceLightningModule.load_from_checkpoint(
                 checkpoint_path=ckpt_path,
                 model_type="single_instance",
-                backbone_config=confmap_config.model_config.backbone_config,
+                backbone_config=backbone_config_for_checkpoint_load(
+                    confmap_config.model_config.backbone_config,
+                    backbone_type,
+                    ckpt_dir=confmap_ckpt_path,
+                ),
                 head_configs=confmap_config.model_config.head_configs,
                 pretrained_backbone_weights=None,
                 pretrained_head_weights=None,
@@ -2267,7 +2282,11 @@ class BottomUpPredictor(Predictor):
 
             bottomup_model = BottomUpLightningModule.load_from_checkpoint(
                 checkpoint_path=ckpt_path,
-                backbone_config=bottomup_config.model_config.backbone_config,
+                backbone_config=backbone_config_for_checkpoint_load(
+                    bottomup_config.model_config.backbone_config,
+                    backbone_type,
+                    ckpt_dir=bottomup_ckpt_path,
+                ),
                 head_configs=bottomup_config.model_config.head_configs,
                 pretrained_backbone_weights=None,
                 pretrained_head_weights=None,
@@ -2825,7 +2844,11 @@ class BottomUpMultiClassPredictor(Predictor):
                 backbone_type=backbone_type,
                 model_type="multi_class_bottomup",
                 map_location=device,
-                backbone_config=bottomup_config.model_config.backbone_config,
+                backbone_config=backbone_config_for_checkpoint_load(
+                    bottomup_config.model_config.backbone_config,
+                    backbone_type,
+                    ckpt_dir=bottomup_ckpt_path,
+                ),
                 head_configs=bottomup_config.model_config.head_configs,
                 pretrained_backbone_weights=None,
                 pretrained_head_weights=None,
@@ -3497,7 +3520,11 @@ class TopDownMultiClassPredictor(Predictor):
                     checkpoint_path=ckpt_path,
                     model_type="centroid",
                     backbone_type=centroid_backbone_type,
-                    backbone_config=centroid_config.model_config.backbone_config,
+                    backbone_config=backbone_config_for_checkpoint_load(
+                        centroid_config.model_config.backbone_config,
+                        centroid_backbone_type,
+                        ckpt_dir=centroid_ckpt_path,
+                    ),
                     head_configs=centroid_config.model_config.head_configs,
                     pretrained_backbone_weights=None,
                     pretrained_head_weights=None,
@@ -3622,7 +3649,11 @@ class TopDownMultiClassPredictor(Predictor):
                     checkpoint_path=ckpt_path,
                     model_type="multi_class_topdown",
                     backbone_type=centered_instance_backbone_type,
-                    backbone_config=confmap_config.model_config.backbone_config,
+                    backbone_config=backbone_config_for_checkpoint_load(
+                        confmap_config.model_config.backbone_config,
+                        centered_instance_backbone_type,
+                        ckpt_dir=confmap_ckpt_path,
+                    ),
                     head_configs=confmap_config.model_config.head_configs,
                     pretrained_backbone_weights=None,
                     pretrained_head_weights=None,
