@@ -3347,6 +3347,21 @@ class ModelTrainer:
             self.config.trainer_config.wandb.api_key = ""
             if self._initial_config is not None:
                 self._initial_config.trainer_config.wandb.api_key = ""
+        else:
+            # Unconditionally scrub any configured API key even when W&B is
+            # disabled so it never leaks into saved configs or logs.
+            for cfg_obj in (self.config, self._initial_config):
+                if cfg_obj is None:
+                    continue
+                wandb_node = OmegaConf.select(
+                    cfg_obj, "trainer_config.wandb", default=None
+                )
+                if wandb_node is not None and "api_key" in wandb_node:
+                    if OmegaConf.is_interpolation(wandb_node, "api_key") or (
+                        wandb_node["api_key"] is not None
+                        and wandb_node["api_key"] != ""
+                    ):
+                        wandb_node["api_key"] = ""
 
         # zmq callbacks
         if self.config.trainer_config.zmq.controller_port is not None:

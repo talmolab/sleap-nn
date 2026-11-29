@@ -1551,12 +1551,19 @@ def _copy_training_config(
         dest_name = f"training_config{suffix}"
 
     dest_path = export_dir / dest_name
+    from sleap_nn.config.model_config import config_to_save, scrub_config_secrets_text
+
     if cfg is not None:
         from omegaconf import OmegaConf
 
-        OmegaConf.save(cfg, dest_path)
+        OmegaConf.save(config_to_save(cfg), dest_path)
     else:
-        shutil.copy(training_config_path, dest_path)
+        raw_text = training_config_path.read_text()
+        scrubbed_text = scrub_config_secrets_text(raw_text)
+        if scrubbed_text != raw_text:
+            dest_path.write_text(scrubbed_text)
+        else:
+            shutil.copy(training_config_path, dest_path)
     return dest_path
 
 

@@ -274,9 +274,12 @@ def embed_metadata_in_onnx(
         )
     )
     if training_config_text:
+        from sleap_nn.config.model_config import scrub_config_secrets_text
+
         model.metadata_props.append(
             onnx.StringStringEntryProto(
-                key="training_config", value=training_config_text
+                key="training_config",
+                value=scrub_config_secrets_text(training_config_text),
             )
         )
     onnx.save(model, model_path.as_posix())

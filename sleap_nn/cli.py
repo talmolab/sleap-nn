@@ -1009,8 +1009,10 @@ def train(
             cfg, overrides, resume_target, dry_run, labels, val_labels
         )
 
+        from sleap_nn.config.model_config import config_to_save
+
         logger.info("Input config:")
-        logger.info("\n" + OmegaConf.to_yaml(cfg))
+        logger.info("\n" + OmegaConf.to_yaml(config_to_save(cfg)))
 
         # Handle video path replacement options
         train_labels = None
