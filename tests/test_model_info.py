@@ -105,15 +105,101 @@ class TestLoadTrainingLog:
 
 
 class TestPrintModelInfo:
-    def test_model_dir_with_metrics(self, capsys):
+    def test_model_dir_with_legacy_pickled_metrics(self, capsys):
+        """Legacy pickled .npz-only metrics are skipped by default, loaded with opt-in."""
         print_model_info(str(MODEL_WITH_METRICS))
         output = capsys.readouterr().out
         assert "Single Instance" in output
         assert "UNet" in output
         assert "1.3M" in output
         assert "Training Results" in output
-        assert "Evaluation Metrics" in output
+        assert "Evaluation Metrics" not in output
+        assert "--allow-pickle" in output
         assert "Files" in output
+
+        print_model_info(str(MODEL_WITH_METRICS), allow_pickle=True)
+        output_opt_in = capsys.readouterr().out
+        assert "Evaluation Metrics" in output_opt_in
+
+    def test_model_dir_with_json_metrics_ignores_hostile_npz(self, tmp_path, capsys):
+        """``sleap-nn info`` prefers metrics.*.json and never executes pickled .npz."""
+        import json
+        import numpy as np
+
+        shutil.copy(
+            MODEL_NO_METRICS / "training_config.yaml", tmp_path / "training_config.yaml"
+        )
+        marker = tmp_path / "pickle_executed.txt"
+
+        class _Exploit:
+            def __reduce__(self):
+                return (Path.write_text, (marker, "pwned"))
+
+        np.savez(
+            tmp_path / "metrics.val.0.npz",
+            metrics=np.array(_Exploit(), dtype=object),
+        )
+        (tmp_path / "metrics.val.0.json").write_text(
+            json.dumps(
+                {
+                    "mOKS": {"mOKS": 0.8123},
+                    "voc_metrics": {"oks_voc.mAP": 0.75, "oks_voc.mAR": 0.8},
+                    "distance_metrics": {"avg": 1.25, "p50": 1.0, "p95": 2.5},
+                    "pck_metrics": {"mPCK": 0.9, "PCK@5": 0.95, "PCK@10": 0.99},
+                    "visibility_metrics": {"precision": 0.98, "recall": 0.97},
+                }
+            )
+        )
+        print_model_info(str(tmp_path))
+        output = capsys.readouterr().out
+        assert not marker.exists()
+        assert "Evaluation Metrics (val)" in output
+        assert "0.8123" in output
+
+    def test_model_dir_hostile_npz_only_never_executes(self, tmp_path, capsys):
+        """A hostile pickled .npz with no JSON sibling never executes in info."""
+        import numpy as np
+
+        shutil.copy(
+            MODEL_NO_METRICS / "training_config.yaml", tmp_path / "training_config.yaml"
+        )
+        marker = tmp_path / "pickle_executed.txt"
+
+        class _Exploit:
+            def __reduce__(self):
+                return (Path.write_text, (marker, "pwned"))
+
+        np.savez(
+            tmp_path / "metrics.val.0.npz",
+            metrics=np.array(_Exploit(), dtype=object),
+        )
+        print_model_info(str(tmp_path))
+        output = capsys.readouterr().out
+        assert not marker.exists()
+        assert "Evaluation Metrics" not in output
+        assert "--allow-pickle" in output
+
+    def test_model_dir_embedding_pure_numeric_metrics(self, tmp_path, capsys):
+        """Pure-numeric embedding .npz (and .json) loads safely without pickle."""
+        import numpy as np
+
+        shutil.copy(
+            MODEL_NO_METRICS / "training_config.yaml", tmp_path / "training_config.yaml"
+        )
+        np.savez(
+            tmp_path / "metrics.val.0.npz",
+            rank1=0.91,
+            mAP=0.87,
+            auc=0.96,
+            eer=0.04,
+            knn_acc=0.89,
+            n_no_positive_queries=0,
+        )
+        print_model_info(str(tmp_path))
+        output = capsys.readouterr().out
+        assert "Evaluation Metrics (val)" in output
+        assert "Rank-1" in output
+        assert "0.9100" in output
 
     def test_model_dir_slash_named_log(self, tmp_path, capsys):
         """`info` shows loss rows for logs written with `train/loss`/`val/loss`."""
@@ -161,6 +247,14 @@ class TestInfoCLI:
         assert result.exit_code == 0
         assert "Single Instance" in result.output
         assert "UNet" in result.output
+        assert "Evaluation Metrics" not in result.output
+        assert "--allow-pickle" in result.output
+
+        result_opt_in = runner.invoke(
+            cli, ["info", "--allow-pickle", str(MODEL_WITH_METRICS)]
+        )
+        assert result_opt_in.exit_code == 0
+        assert "Evaluation Metrics" in result_opt_in.output
 
     def test_info_config_yaml(self):
         runner = CliRunner()

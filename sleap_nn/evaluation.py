@@ -2444,13 +2444,25 @@ class Evaluator:
         return metrics
 
 
+class PickledMetricsError(ValueError):
+    """Raised when loading a metrics ``.npz`` requires pickle and ``allow_pickle=False``."""
+
+
 def _find_metrics_file(model_dir: Path, split: str, dataset_idx: int) -> Path:
     """Find the metrics file in a model directory.
 
-    Tries new naming format first, then falls back to old format.
-    If split is "test" and not found, falls back to "val".
+    Prefers pure-JSON ``metrics.{split}.{idx}.json`` over ``.npz`` files so
+    loading never unpickles when a JSON sibling is available. Falls back to
+    ``metrics.{split}.{idx}.npz`` and then legacy
+    ``{split}_{idx}_pred_metrics.npz``. If ``split`` is ``"test"`` and none
+    exist, falls back to ``"val"``.
     """
-    # Try new naming format first: metrics.{split}.{idx}.npz
+    # Prefer pure-JSON sibling first: metrics.{split}.{idx}.json
+    metrics_path = model_dir / f"metrics.{split}.{dataset_idx}.json"
+    if metrics_path.exists():
+        return metrics_path
+
+    # Next try new .npz naming format: metrics.{split}.{idx}.npz
     metrics_path = model_dir / f"metrics.{split}.{dataset_idx}.npz"
     if metrics_path.exists():
         return metrics_path
@@ -2464,66 +2476,96 @@ def _find_metrics_file(model_dir: Path, split: str, dataset_idx: int) -> Path:
     if split == "test":
         return _find_metrics_file(model_dir, "val", dataset_idx)
 
-    # Return the new format path (will raise FileNotFoundError later)
-    return model_dir / f"metrics.{split}.{dataset_idx}.npz"
+    # Return the preferred format path (will raise FileNotFoundError later)
+    return model_dir / f"metrics.{split}.{dataset_idx}.json"
 
 
-def _load_npz_metrics(metrics_path: Path) -> dict:
+def _load_json_metrics(metrics_path: Path) -> dict:
+    """Load metrics from a pure-JSON metrics file."""
+    with open(metrics_path, "r") as f:
+        return json.load(f)
+
+
+def _load_npz_metrics(metrics_path: Path, *, allow_pickle: bool = False) -> dict:
     """Load metrics from an npz file, supporting both old and new formats.
 
     New format: single "metrics" key containing a dict with all metrics.
     Old format: individual metric keys at top level (voc_metrics, mOKS, etc.).
+    Pure-numeric formats (e.g. embedding retrieval metrics) load cleanly with
+    ``allow_pickle=False``.
+
+    Raises:
+        PickledMetricsError: If the ``.npz`` stores pickled Python objects and
+            ``allow_pickle`` is ``False``.
     """
-    with np.load(metrics_path, allow_pickle=True) as data:
-        keys = list(data.keys())
+    try:
+        with np.load(metrics_path, allow_pickle=allow_pickle) as data:
+            keys = list(data.keys())
 
-        # New format: single "metrics" key containing dict
-        if "metrics" in keys:
-            return data["metrics"].item()
+            # New format: single "metrics" key containing dict
+            if "metrics" in keys:
+                return data["metrics"].item()
 
-        # Old format: individual metric keys at top level
-        expected_keys = {
-            "voc_metrics",
-            "mOKS",
-            "distance_metrics",
-            "pck_metrics",
-            "visibility_metrics",
-        }
-        if expected_keys.issubset(set(keys)):
-            return {
-                k: data[k].item() if data[k].ndim == 0 else data[k]
-                for k in expected_keys
+            # Old format: individual metric keys at top level
+            expected_keys = {
+                "voc_metrics",
+                "mOKS",
+                "distance_metrics",
+                "pck_metrics",
+                "visibility_metrics",
             }
+            if expected_keys.issubset(set(keys)):
+                return {
+                    k: data[k].item() if data[k].ndim == 0 else data[k]
+                    for k in expected_keys
+                }
 
-        # Unknown format - return all keys as dict
-        return {k: data[k].item() if data[k].ndim == 0 else data[k] for k in keys}
+            # Pure-numeric or unknown format - return all keys as dict
+            return {k: data[k].item() if data[k].ndim == 0 else data[k] for k in keys}
+    except ValueError as e:
+        if not allow_pickle and ("allow_pickle" in str(e) or "Object arrays" in str(e)):
+            raise PickledMetricsError(
+                f"Metrics file '{metrics_path}' contains pickled Python objects "
+                "and cannot be loaded with allow_pickle=False. Pass "
+                "allow_pickle=True (or --allow-pickle in `sleap-nn info`) only "
+                "if you trust the source, or re-evaluate to write a JSON "
+                "metrics file."
+            ) from e
+        raise
 
 
 def load_metrics(
     path: str,
     split: str = "test",
     dataset_idx: int = 0,
+    *,
+    allow_pickle: bool = False,
 ) -> dict:
     """Load metrics from a model folder or metrics file.
 
-    This function supports both the new format (single "metrics" key) and the old
-    format (individual metric keys at top level). It also handles both old and new
-    file naming conventions in model folders.
+    Prefers pure-JSON ``metrics.{split}.{idx}.json`` siblings when loading from
+    a model folder so untrusted directories can be inspected without pickle
+    deserialization. Pure-numeric ``.npz`` files (e.g. embedding retrieval
+    metrics) also load with ``allow_pickle=False``. Legacy pickled ``.npz``
+    files without a ``.json`` sibling require ``allow_pickle=True``.
 
     Args:
-        path: Path to a model folder or metrics file (.npz).
+        path: Path to a model folder or metrics file (``.json`` or ``.npz``).
         split: Name of the split to load. Must be "train", "val", or "test".
             Default: "test". If "test" is not found, falls back to "val".
-            Ignored if path points directly to a .npz file.
+            Ignored if path points directly to a metrics file.
         dataset_idx: Index of the dataset (for multi-dataset training).
-            Default: 0. Ignored if path points directly to a .npz file.
+            Default: 0. Ignored if path points directly to a metrics file.
+        allow_pickle: Allow unpickling object arrays in legacy ``.npz`` files.
+            Default: ``False`` (safe by default).
 
     Returns:
-        Dictionary containing metrics with keys: voc_metrics, mOKS,
-        distance_metrics, pck_metrics, visibility_metrics.
+        Dictionary containing metrics.
 
     Raises:
         FileNotFoundError: If no metrics file is found.
+        PickledMetricsError: If only a pickled ``.npz`` is present and
+            ``allow_pickle`` is ``False``.
 
     Examples:
         >>> # Load from model folder (tries test, falls back to val)
@@ -2533,12 +2575,13 @@ def load_metrics(
         >>> # Load specific split and dataset
         >>> metrics = load_metrics("/path/to/model", split="val", dataset_idx=1)
 
-        >>> # Load directly from npz file
-        >>> metrics = load_metrics("/path/to/metrics.val.0.npz")
+        >>> # Load directly from json or npz file
+        >>> metrics = load_metrics("/path/to/metrics.val.0.json")
+        >>> metrics = load_metrics("/path/to/metrics.val.0.npz", allow_pickle=True)
     """
     path = Path(path)
 
-    if path.suffix == ".npz":
+    if path.suffix in (".json", ".npz"):
         metrics_path = path
     else:
         metrics_path = _find_metrics_file(path, split, dataset_idx)
@@ -2546,7 +2589,9 @@ def load_metrics(
     if not metrics_path.exists():
         raise FileNotFoundError(f"Metrics file not found at {metrics_path}")
 
-    return _load_npz_metrics(metrics_path)
+    if metrics_path.suffix == ".json":
+        return _load_json_metrics(metrics_path)
+    return _load_npz_metrics(metrics_path, allow_pickle=allow_pickle)
 
 
 def _resolve_anchor_ind(

@@ -223,24 +223,54 @@ def _load_training_log(model_dir: Path) -> Optional[dict]:
     }
 
 
-def _load_available_metrics(model_dir: Path) -> tuple[Optional[dict], str]:
-    """Try to load metrics, returning (metrics_dict, split_name) or (None, "")."""
-    from sleap_nn.evaluation import load_metrics
+# (metrics key, label) rows of the eval table for an embedding (re-ID) model.
+_EMBEDDING_METRIC_ROWS = (
+    ("rank1", "Rank-1"),
+    ("mAP", "mAP"),
+    ("auc", "ROC-AUC"),
+    ("eer", "EER"),
+    ("knn_acc", "kNN accuracy"),
+)
 
+
+def _load_available_metrics(
+    model_dir: Path, *, allow_pickle: bool = False
+) -> tuple[Optional[dict], str, Optional[str]]:
+    """Try to load metrics safely.
+
+    Returns:
+        ``(metrics_dict, split_name, skipped_pickle_note)``. When a legacy
+        pickled ``.npz`` is skipped because ``allow_pickle=False`` and no safe
+        metrics file is found, ``skipped_pickle_note`` explains how to opt in.
+    """
+    from sleap_nn.evaluation import PickledMetricsError, load_metrics
+
+    skipped_note: Optional[str] = None
     for split in ("val", "train"):
         try:
-            metrics = load_metrics(str(model_dir), split=split, dataset_idx=0)
-            return metrics, split
+            metrics = load_metrics(
+                str(model_dir),
+                split=split,
+                dataset_idx=0,
+                allow_pickle=allow_pickle,
+            )
+            return metrics, split, None
         except FileNotFoundError:
             continue
-    return None, ""
+        except PickledMetricsError as e:
+            if skipped_note is None:
+                skipped_note = str(e)
+            continue
+    return None, "", skipped_note
 
 
-def print_model_info(path: str) -> None:
+def print_model_info(path: str, *, allow_pickle: bool = False) -> None:
     """Display model configuration and evaluation metrics.
 
     Args:
         path: Path to a trained model directory or a training config YAML file.
+        allow_pickle: Allow unpickling legacy ``metrics.*.npz`` files that have
+            no ``.json`` sibling. Default: ``False``.
     """
     from omegaconf import OmegaConf
     from rich.console import Console
@@ -483,7 +513,9 @@ def print_model_info(path: str) -> None:
         console.print(results_table)
 
     # --- Table 5: Evaluation Metrics ---
-    metrics, split = _load_available_metrics(model_dir)
+    metrics, split, skipped_note = _load_available_metrics(
+        model_dir, allow_pickle=allow_pickle
+    )
     if metrics is not None:
         console.print()
         metrics_table = Table(title=f"Evaluation Metrics ({split})", show_header=False)
@@ -501,6 +533,10 @@ def print_model_info(path: str) -> None:
         if "bbox_mAP" in metrics:
             # Bounding-box detector: COCO-style box metrics, no pose metrics.
             for key, label in _BBOX_METRIC_ROWS:
+                metrics_table.add_row(label, _fmt(metrics.get(key)))
+        elif "rank1" in metrics and "auc" in metrics:
+            # Embedding (re-ID) retrieval metrics.
+            for key, label in _EMBEDDING_METRIC_ROWS:
                 metrics_table.add_row(label, _fmt(metrics.get(key)))
         else:
             # mOKS
@@ -530,6 +566,9 @@ def print_model_info(path: str) -> None:
             metrics_table.add_row("Vis. recall", _fmt(vis.get("recall")))
 
         console.print(metrics_table)
+    elif skipped_note is not None:
+        console.print()
+        console.print(f"[yellow]Note:[/yellow] {skipped_note}")
 
     # --- Table 6: Files ---
     console.print()

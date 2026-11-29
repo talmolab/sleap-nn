@@ -698,9 +698,13 @@ def _run_embedding_split_eval(
     Returns:
         The retrieval metrics dict, or ``None`` if the split was skipped.
     """
+    import json
     import numpy as np
 
-    from sleap_nn.evaluation import embedding_leave_self_out_eval
+    from sleap_nn.evaluation import (
+        _metrics_to_json_safe,
+        embedding_leave_self_out_eval,
+    )
     from sleap_nn.inference.embedding import embed_labels_for_eval
 
     try:
@@ -724,6 +728,9 @@ def _run_embedding_split_eval(
 
     metrics = embedding_leave_self_out_eval(emb, y)
     np.savez(metrics_path.as_posix(), **metrics)
+    json_path = metrics_path.with_suffix(".json")
+    with open(json_path, "w") as f:
+        json.dump(_metrics_to_json_safe(metrics), f)
     logger.info(f"---------Evaluation on `{d_name}` dataset (embedding)---------")
     logger.info(
         f"rank1={metrics['rank1']} mAP={metrics['mAP']} auc={metrics['auc']} "

@@ -5420,7 +5420,16 @@ def system():
 
 @cli.command(context_settings=CONTEXT_SETTINGS)
 @click.argument("path", type=str)
-def info(path):
+@click.option(
+    "--allow-pickle",
+    is_flag=True,
+    default=False,
+    help=(
+        "Allow unpickling legacy metrics.*.npz files when no JSON sibling is "
+        "present. Only enable for trusted model directories."
+    ),
+)
+def info(path, allow_pickle):
     """Display model configuration and evaluation metrics.
 
     PATH can be a trained model directory or a training config YAML file.
@@ -5437,7 +5446,7 @@ def info(path):
     """
     from sleap_nn.model_info import print_model_info
 
-    print_model_info(path)
+    print_model_info(path, allow_pickle=allow_pickle)
 
 
 @cli.command("import-rfdetr", context_settings=CONTEXT_SETTINGS)
