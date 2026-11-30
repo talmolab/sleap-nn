@@ -317,6 +317,50 @@ def apply_node_filter(
     return keep
 
 
+#: ``data_config.preprocessing`` keys whose entries may be indices into the
+#: model's ``part_names`` (nested lists: alternatives, groups, midpoints).
+INDEXED_NODE_LIST_KEYS = (
+    "prompt_nodes",
+    "prompt_edges",
+    "oriented_crop_anterior_indices",
+    "oriented_crop_posterior_indices",
+)
+
+
+def _node_lists_by_name(cfg, part_names: Sequence[str]) -> None:
+    """Replace node indices in :data:`INDEXED_NODE_LIST_KEYS` by their names.
+
+    Raises:
+        ValueError: If an index is out of range for ``part_names``.
+    """
+    pre = cfg.data_config.get("preprocessing", None)
+    if pre is None:
+        return
+
+    def to_names(value, key):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            if not 0 <= value < len(part_names):
+                raise ValueError(
+                    f"data_config.preprocessing.{key}: node index {value} is out of "
+                    f"range for the model's {len(part_names)} part_names."
+                )
+            return str(part_names[value])
+        if isinstance(value, (list, tuple)):
+            return [to_names(v, key) for v in value]
+        return value
+
+    from omegaconf import OmegaConf
+
+    for key in INDEXED_NODE_LIST_KEYS:
+        value = pre.get(key, None)
+        if value is None:
+            continue
+        plain = OmegaConf.to_container(value) if OmegaConf.is_config(value) else value
+        pre[key] = to_names(plain, key)
+
+
 def filter_training_config(
     cfg, model_type: str, node_filter: NodeFilter, strip_prefix=None
 ):
@@ -327,6 +371,13 @@ def filter_training_config(
     head, so the export metadata and the exported ``training_config`` agree with
     the network. Load the checkpoint with the ORIGINAL config (the checkpoint
     holds every channel), then :func:`slice_head_conv` with the returned indices.
+
+    Node lists that may give nodes by index into ``part_names``
+    (``prompt_nodes``, ``prompt_edges``, ``oriented_crop_anterior_indices``,
+    ``oriented_crop_posterior_indices``) are rewritten with the names those
+    indices had in the original ``part_names``, so they keep naming the same
+    nodes. These nodes are model inputs (stage 1's keypoints, matched by name),
+    so they stay valid when the filter drops their output channels.
 
     Returns:
         ``(filtered_cfg, channel_indices)``.
@@ -350,6 +401,7 @@ def filter_training_config(
     skeleton = get_skeleton_from_config(cfg.data_config.skeletons)[0]
     head_cfg = cfg.model_config.head_configs[model_type].confmaps
     channels = list(head_cfg.part_names or skeleton.node_names)
+    _node_lists_by_name(cfg, channels)
     idx = resolve_node_filter(channels, node_filter)
     keep = [channels[i] for i in idx]
     out_names = output_names(keep, node_filter, strip_prefix)
