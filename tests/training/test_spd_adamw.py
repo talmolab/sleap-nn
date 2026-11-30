@@ -97,3 +97,23 @@ def test_config_accepts_spdadamw_and_bounds_lambda():
     # Schema round trip of the new key.
     cfg = OmegaConf.structured(OptimizerConfig(spd_lambda=0.25))
     assert cfg.spd_lambda == 0.25
+
+
+def test_a_model_without_a_pretrained_encoder_trains_as_adamw(config):
+    from loguru import logger
+
+    from sleap_nn.training.lightning_modules import LightningModel
+
+    cfg = config.copy()
+    cfg.trainer_config.optimizer_name = "SPDAdamW"
+    cfg.trainer_config.optimizer.weight_decay = 1e-4
+    module = LightningModel.get_lightning_model_from_config(cfg)
+    messages = []
+    handler = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        opt = module._build_optimizer()
+    finally:
+        logger.remove(handler)
+    assert isinstance(opt, SPDAdamW)
+    assert not any(g["spd"] for g in opt.param_groups)
+    assert "no pretrained encoder weights" in "".join(messages)

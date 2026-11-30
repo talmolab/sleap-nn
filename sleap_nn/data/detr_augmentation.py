@@ -666,6 +666,9 @@ def apply_translucent_shelter_or_jacket(
 #: Loaded patch banks by path (shared by every ``HardFixtureCopyPaste`` of a worker).
 _HARD_FIXTURE_CACHE = {}
 
+#: Arrays a hard-negative patch bank must hold.
+HARD_FIXTURE_BANK_ARRAYS = ("patch_data", "patch_offsets", "patch_shapes", "rel_wh")
+
 
 def _soft_fixture_mask(h: int, w: int, feather: float = 0.18):
     """``(h, w)`` float32 alpha in ``[0, 1]``: a superellipse feathered to 0 at the edge.
@@ -733,7 +736,10 @@ class HardFixtureCopyPaste:
         margin_px: float = 2.0,
         max_tries: int = 25,
     ):
-        """Store the options; the bank is loaded on first use."""
+        """Check the bank and store the options; the bank loads on first use."""
+        from sleap_nn.data.photometric_extra import validate_npz_bank
+
+        validate_npz_bank(bank_path, HARD_FIXTURE_BANK_ARRAYS, "hard_fixture_bank")
         self.bank_path = str(bank_path)
         self.p = float(p)
         self.min_patches = max(1, int(min_patches))

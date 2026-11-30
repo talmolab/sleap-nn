@@ -820,7 +820,7 @@ class GramAnchoringConfig:
         gram_anchor_psc_k: (int) With ``k > 0``, project the top-``k`` principal
             directions of the teacher's final-layer tokens on uniform white noise
             out of the teacher tokens before the Gram matrix (subspace
-            cancellation, arXiv 2611.31238), so the anchor ignores the directions
+            cancellation), so the anchor ignores the directions
             the encoder fires on for structureless input. ``0`` disables it.
             *Default*: `0`.
     """

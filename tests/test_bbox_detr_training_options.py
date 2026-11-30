@@ -198,7 +198,7 @@ def test_dn_outputs_only_in_training_and_losses_train():
     head.zero_grad()
     empty = _targets(n=(0, 0))
     out = head(feats, targets=empty)
-    assert out["dn_outputs"] is None
+    assert out["dn_outputs"]["dn_meta"] is None
     losses_empty = criterion(out, empty)
     assert {k for k in losses_empty if k.startswith("loss_dn_")} == dn_keys
     assert all(float(losses_empty[k]) == 0.0 for k in dn_keys)
@@ -919,3 +919,59 @@ def test_saved_config_with_unsupported_keys_on_is_refused(tmp_path, path, value)
 
     with pytest.raises(ValueError, match="vit_num_heads"):
         check_unsupported_saved_keys(pruned)
+
+
+# --------------------------------------------------------------------------- #
+# DDP: every trainable parameter gets a gradient on every batch
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("n", [(0, 0), (2, 1)], ids=["no-targets", "targets"])
+def test_every_parameter_gets_a_gradient(tiny_backbone, n):
+    """DDP without find_unused_parameters needs a gradient for every parameter.
+
+    With denoising on, a target-less batch has no denoising queries; its zero
+    ``loss_dn_*`` terms are tied to the denoising parameters.
+    """
+    torch.manual_seed(0)
+    model = _model(
+        dn_enabled=True,
+        dca_gate=True,
+        iter_box_refine=True,
+        keypoints={
+            "part_names": ["a", "b"],
+            "pose_lqe": True,
+            "unmatched_vis_weight": 0.5,
+        },
+    ).train()
+    criterion = build_set_criterion(model.head_configs.detr).train()
+    targets = _targets(n=n, k=2)
+    out = model(torch.rand(2, 1, 64, 64), detr_targets=targets)
+    loss = criterion.total_loss(criterion(out, targets))
+    loss.backward()
+    missing = [
+        name
+        for name, p in model.named_parameters()
+        if p.requires_grad and p.grad is None
+    ]
+    assert not missing, missing
+
+
+def test_unknown_saved_detector_keys_warn_at_inference(tmp_path):
+    from loguru import logger
+
+    from sleap_nn.config.model_config import unknown_saved_keys
+    from sleap_nn.inference.loaders import _load_training_config
+
+    saved = _shipped_like_config()
+    assert unknown_saved_keys(saved) == []
+    saved.model_config.head_configs.bbox_detr.detr.some_future_option = True
+    saved.model_config.head_configs.bbox_detr.detr.keypoints.other_option = 1
+    OmegaConf.save(saved, tmp_path / "training_config.yaml")
+    messages = []
+    handler = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        _load_training_config(str(tmp_path))
+    finally:
+        logger.remove(handler)
+    text = "".join(messages)
+    assert "some_future_option" in text and "keypoints.other_option" in text
+    assert "IGNORED" in text

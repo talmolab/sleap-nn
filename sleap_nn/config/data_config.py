@@ -535,6 +535,19 @@ class IntensityConfig:
     dhf_strength_max: float = field(default=0.25, validator=validate_proportion)
     frame_photometric: bool = False
 
+    def __attrs_post_init__(self):
+        """Check the experimental ranges (min <= max)."""
+        _check_range(self, "dhf_strength_min", "dhf_strength_max")
+
+
+def _check_range(instance, lo: str, hi: str) -> None:
+    """Raise ``ValueError`` unless ``instance.<lo> <= instance.<hi>``."""
+    a, b = getattr(instance, lo), getattr(instance, hi)
+    if a is not None and b is not None and a > b:
+        message = f"{lo} ({a}) must be <= {hi} ({b})."
+        logger.error(message)
+        raise ValueError(message)
+
 
 def _warn_mixup(instance, attribute, value):
     """Warn that `mixup_p` is not implemented (it used to be silently ignored)."""
@@ -801,6 +814,11 @@ class DetrAugmentationConfig:
     hard_fixture_feather: float = field(default=0.18, validator=validate_proportion)
     multi_scale: bool = True
     multi_scale_steps: int = field(default=5, validator=validators.ge(0))
+
+    def __attrs_post_init__(self):
+        """Check the experimental ranges (min <= max)."""
+        _check_range(self, "hard_fixture_min", "hard_fixture_max")
+        _check_range(self, "hard_fixture_scale_min", "hard_fixture_scale_max")
 
 
 @define

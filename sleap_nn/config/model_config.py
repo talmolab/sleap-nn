@@ -1408,6 +1408,41 @@ def check_unsupported_saved_keys(cfg, drop: bool = False):
     return found
 
 
+def unknown_saved_keys(cfg) -> List[str]:
+    """Keys of a saved config's detector / pretrained-backbone sections unknown here.
+
+    Checks ``head_configs.bbox_detr.detr`` (and its ``keypoints``) and
+    ``backbone_config.pretrained`` against this version's schema. Inference reads
+    saved configs without the schema, so an option this version does not know
+    would otherwise be dropped without a word while the saved model relied on it.
+    The :data:`UNSUPPORTED_SAVED_KEYS` are not listed (they are checked by
+    :func:`check_unsupported_saved_keys`).
+
+    Args:
+        cfg: A full saved config (``DictConfig``).
+
+    Returns:
+        The full paths of the unknown keys.
+    """
+    import attrs
+    from omegaconf import OmegaConf
+
+    sections = (
+        ("model_config.head_configs.bbox_detr.detr", DetrHeadConfig),
+        ("model_config.head_configs.bbox_detr.detr.keypoints", DetrKeypointsConfig),
+        ("model_config.backbone_config.pretrained", PretrainedConfig),
+    )
+    unknown = []
+    for where, schema in sections:
+        node = OmegaConf.select(cfg, where, default=None)
+        if node is None or not hasattr(node, "keys"):
+            continue
+        known = {f.name for f in attrs.fields(schema)}
+        known |= set(UNSUPPORTED_SAVED_KEYS.get(where, {}))
+        unknown += [f"{where}.{k}" for k in node.keys() if k not in known]
+    return unknown
+
+
 def _objective_option(section: str, options: tuple, many: bool = False):
     """Attrs validator: the value (each entry, if ``many``) must be one of ``options``.
 
@@ -1927,7 +1962,8 @@ class DetrKeypointsConfig:
         kpt_warmup_epochs: (int) Experimental. For this many epochs, the
             keypoint matching cost (``set_cost_kpt``) and the keypoint-aware
             class targets (``ksvf_weight``, ``kpt_centerness_weight``) are off.
-            *Default*: ``0``.
+            The switch applies to validation too, so ``val/loss`` steps when
+            the warmup ends. *Default*: ``0``.
         ksvf_weight: (float) Experimental. Keypoint-similarity varifocal target
             (KSVF, DETRPose): the class loss's soft target of a matched query with
             labelled points becomes ``(1 - w) * IoU + w * OKS`` (OKS of its points

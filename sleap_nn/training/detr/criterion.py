@@ -808,13 +808,17 @@ class SetCriterion(nn.Module):
         ``loss_dn_bbox`` / ``loss_dn_giou`` (and ``loss_dn_nwd``) on the positive
         queries and, with keypoints, ``loss_dn_keypoints`` /
         ``loss_dn_keypoint_vis``; all normalized by the number of positive
-        queries. A batch without targets (``dn_outputs`` is ``None``) gets the
-        same keys at zero, so every step logs the same keys.
+        queries. A batch without targets (no ``dn_meta``) gets the same keys at
+        zero, tied to the denoising parameters through ``dn_outputs["zero"]``, so
+        every step logs the same keys and every parameter gets a gradient.
         """
         dn_out = outputs["dn_outputs"]
         n_aux = len(outputs.get("aux_outputs") or [])
-        if dn_out is None:
+        if dn_out is None or dn_out.get("dn_meta") is None:
             zero = outputs["pred_logits"].sum() * 0.0
+            if dn_out is not None and dn_out.get("zero") is not None:
+                # Tied to the denoising parameters (no unused parameters in DDP).
+                zero = zero + dn_out["zero"]
             keys = ["loss_dn_ce", "loss_dn_bbox", "loss_dn_giou"]
             if float(self.nwd_loss_coef or 0.0) > 0.0:
                 keys.append("loss_dn_nwd")

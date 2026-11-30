@@ -39,6 +39,42 @@ import numpy as np
 #: Loaded noise banks by path (shared by every injector of a worker).
 _DHF_BANK_CACHE = {}
 
+#: Arrays a sensor-noise bank must hold.
+DHF_BANK_ARRAYS = ("noise_tiles", "rms")
+
+
+def validate_npz_bank(path, arrays, what: str) -> None:
+    """Check that ``path`` is a readable ``.npz`` holding ``arrays`` (no pickle).
+
+    Banks are loaded lazily, in each data-loader worker, at their first use;
+    this check runs when the augmentation is built so a wrong path or layout
+    fails at once, in the main process, with a clear message.
+
+    Args:
+        path: The bank's path.
+        arrays: Names of the arrays it must hold.
+        what: The option that names it, for messages.
+
+    Raises:
+        FileNotFoundError: If ``path`` does not exist.
+        ValueError: If it is not a pickle-free ``.npz`` with ``arrays``.
+    """
+    from pathlib import Path
+
+    if not Path(str(path)).is_file():
+        raise FileNotFoundError(f"{what}: no such file {path!r}.")
+    try:
+        with np.load(str(path), allow_pickle=False) as data:
+            files = set(getattr(data, "files", ()))
+    except Exception as e:
+        raise ValueError(f"{what}: {path!r} is not a readable .npz file ({e}).") from e
+    missing = [a for a in arrays if a not in files]
+    if missing:
+        raise ValueError(
+            f"{what}: {path!r} lacks the array(s) {missing}; it must hold "
+            f"{list(arrays)}."
+        )
+
 
 class DHFNoiseInjection:
     """Add a tile of real high-pass sensor noise to an image.
@@ -73,7 +109,8 @@ class DHFNoiseInjection:
         noise_scale_px: float = 48.0,
         min_luma: float = 18.0,
     ):
-        """Store the options; the bank is loaded on first use."""
+        """Check the bank and store the options; the bank loads on first use."""
+        validate_npz_bank(bank_path, DHF_BANK_ARRAYS, "dhf_bank")
         self.bank_path = str(bank_path)
         self.p = float(p)
         lo = max(0.0, float(strength_range[0]))

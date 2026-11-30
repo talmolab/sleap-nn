@@ -340,7 +340,8 @@ jobs:
               tests/inference/test_offline_backbone_loading.py \
               tests/test_checkpoints_safetensors.py \
               tests/test_bbox_detr_training.py \
-              tests/test_bbox_detr_data.py -v --durations=10 \
+              tests/test_bbox_detr_data.py \
+              tests/training/test_gram_anchoring.py -v --durations=10 \
               --cov=sleap_nn --cov-report=xml
 
       - name: Upload coverage
@@ -405,6 +406,7 @@ jobs:
         run: |
           uv run --frozen --no-group gpu --extra torch-cpu --extra export --extra backbones \
             pytest tests/export \
+              tests/test_bbox_detr_training_options.py \
               tests/inference/layers/backends/test_onnx_backend.py \
               tests/inference/test_factory_export.py \
               tests/inference/ops/test_onnx_export.py \

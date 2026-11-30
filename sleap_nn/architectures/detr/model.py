@@ -705,8 +705,9 @@ class BBoxDetrHead(nn.Module):
             ``(B, G * Q, K, 2)`` (normalized ``xy``) and ``pred_keypoint_logits``
             ``(B, G * Q, K)``. In training with ``dn_enabled`` and ``targets``,
             also ``dn_outputs``: the denoising queries' ``pred_logits``,
-            ``pred_boxes`` (and keypoints), ``aux_outputs`` and ``dn_meta``, or
-            ``None`` when the batch has no targets.
+            ``pred_boxes`` (and keypoints), ``aux_outputs`` and ``dn_meta``, or,
+            when the batch has no targets, ``{"dn_meta": None, "zero": z}`` (see
+            :meth:`_denoising_outputs`).
 
         Raises:
             ValueError: If the map has fewer tokens than ``num_queries``.
@@ -807,10 +808,20 @@ class BBoxDetrHead(nn.Module):
         memory_map: torch.Tensor,
         spatial_shapes: List[Tuple[int, int]],
     ) -> Optional[Dict]:
-        """Decode the denoising queries of ``targets`` (one extra decoder pass)."""
+        """Decode the denoising queries of ``targets`` (one extra decoder pass).
+
+        A batch without targets has no denoising queries: the result is then
+        ``{"dn_meta": None, "zero": z}`` with ``z`` a zero tied to the denoising
+        parameters, so every parameter still gets a (zero) gradient, as DDP
+        without ``find_unused_parameters`` requires.
+        """
         prep = self.prepare_dn_queries(targets, memory.device, memory.dtype)
         if prep is None:
-            return None
+            params = [p for n, p in self.named_parameters() if n.startswith("dn_")]
+            zero = memory.new_zeros(())
+            for p in params:
+                zero = zero + p.sum() * 0.0
+            return {"dn_meta": None, "zero": zero}
         dn_queries, dn_ref, dn_attn_mask, dn_meta = prep
         dn_hidden, dn_layer_refs = self._decode(
             dn_queries, dn_ref, memory, spatial_shapes, 1, attn_mask=dn_attn_mask

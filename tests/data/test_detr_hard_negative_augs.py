@@ -85,7 +85,13 @@ def test_off_or_missed_draws_change_nothing(tmp_path):
 
 def test_bank_loads_without_pickle(tmp_path):
     path = tmp_path / "evil.npz"
-    np.savez(path, patch_data=np.array([{"a": 1}], dtype=object))
+    np.savez(
+        path,
+        patch_data=np.array([{"a": 1}], dtype=object),
+        patch_offsets=np.zeros(2, dtype=np.int64),
+        patch_shapes=np.ones((1, 3), dtype=np.int32),
+        rel_wh=np.ones((1, 2), dtype=np.float32),
+    )
     aug = HardFixtureCopyPaste(str(path), p=1.0)
     with pytest.raises(ValueError, match="allow_pickle"):
         aug(
@@ -199,3 +205,55 @@ def test_config_defaults_are_off():
     assert intensity.dhf_bank is None and intensity.dhf_p == 0.0
     with pytest.raises(ValueError):
         IntensityConfig(dhf_p=2.0)
+
+
+def test_banks_are_validated_when_built(tmp_path):
+    with pytest.raises(FileNotFoundError, match="hard_fixture_bank"):
+        HardFixtureCopyPaste(str(tmp_path / "missing.npz"), p=1.0)
+    np.savez(tmp_path / "wrong.npz", something=np.zeros(3))
+    with pytest.raises(ValueError, match="patch_data"):
+        HardFixtureCopyPaste(str(tmp_path / "wrong.npz"), p=1.0)
+    with pytest.raises(ValueError, match="noise_tiles"):
+        DHFNoiseInjection(str(tmp_path / "wrong.npz"), p=1.0)
+    (tmp_path / "text.npz").write_text("not an npz")
+    with pytest.raises(ValueError, match="readable"):
+        DHFNoiseInjection(str(tmp_path / "text.npz"), p=1.0)
+    # Through the config: a missing noise bank fails at construction.
+    with pytest.raises(FileNotFoundError, match="dhf_bank"):
+        ExtraPhotometric.from_intensity(
+            {"dhf_bank": str(tmp_path / "missing.npz"), "dhf_p": 0.5}
+        )
+
+
+def test_dataset_validates_banks_in_the_main_process(tmp_path, minimal_instance):
+    import sleap_io as sio
+
+    from sleap_nn.data.bboxes import SetTargetEncoder, add_bboxes_to_labels
+    from sleap_nn.data.custom_datasets import DetrBBoxDataset
+
+    labels = sio.load_slp(minimal_instance.as_posix())
+    add_bboxes_to_labels(labels, source="instances", padding=2.0)
+    with pytest.raises(FileNotFoundError, match="hard_fixture_bank"):
+        DetrBBoxDataset(
+            labels=[labels],
+            target_encoder=SetTargetEncoder(),
+            categories=["object"],
+            max_stride=32,
+            apply_aug=True,
+            max_hw=(96, 128),
+            detr_aug={
+                **attrs.asdict(DetrAugmentationConfig()),
+                "hard_fixture_bank": str(tmp_path / "missing.npz"),
+                "hard_fixture_p": 0.5,
+            },
+        )
+
+
+def test_config_ranges_are_checked():
+    with pytest.raises(ValueError, match="hard_fixture_min"):
+        DetrAugmentationConfig(hard_fixture_min=4, hard_fixture_max=2)
+    with pytest.raises(ValueError, match="hard_fixture_scale_min"):
+        DetrAugmentationConfig(hard_fixture_scale_min=2.0, hard_fixture_scale_max=1.0)
+    with pytest.raises(ValueError, match="dhf_strength_min"):
+        IntensityConfig(dhf_strength_min=0.2, dhf_strength_max=0.1)
+    DetrAugmentationConfig(hard_fixture_min=2, hard_fixture_max=2)

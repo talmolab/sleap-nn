@@ -230,7 +230,7 @@ class DCAGate(nn.Module):
 
     Replaces the residual sum ``h + ca`` before the cross-attention LayerNorm by
     ``w_q * h + w_c * ca`` with ``(w_q, w_c) = softmax(fc2(GELU(fc1([h, ca]))))``
-    per query (the gated fusion of UDAPose, arXiv 2604.10485). ``fc2`` starts at
+    per query (a learned gated fusion). ``fc2`` starts at
     zero, so both weights start at 0.5 and the layer starts as
     ``LayerNorm((h + ca) / 2)``. Static shapes only, so it exports to ONNX.
     """

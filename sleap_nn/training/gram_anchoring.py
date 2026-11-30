@@ -13,7 +13,7 @@ with every token L2-normalized along ``D``.
 
 With ``gram_anchor_psc_k > 0`` the teacher tokens first lose their top-``k``
 principal directions measured on uniform white noise at the teacher's final
-layer (subspace cancellation, arXiv 2611.31238): ``X_G <- X_G (I - V V^T)``.
+layer (subspace cancellation): ``X_G <- X_G (I - V V^T)``.
 
 The teacher is not an ``nn.Module`` child of the LightningModule, so it is never
 in the model's ``state_dict`` or checkpoints, and it is built only by the
@@ -54,6 +54,9 @@ class DINOv3GramAnchor:
         psc_noise_hw: Size of the white-noise images for the subspace.
         psc_noise_batch: Number of white-noise images.
         psc_seed: Seed of the white noise.
+        pretrained: Whether ``teacher_enc`` holds pretrained weights (read by
+            ``SPDAdamW`` to anchor on them). Ignored when the teacher is built
+            from ``model_name`` (then ``weights`` decides).
     """
 
     def __init__(
@@ -70,6 +73,7 @@ class DINOv3GramAnchor:
         psc_noise_hw: Tuple[int, int] = (768, 768),
         psc_noise_batch: int = 4,
         psc_seed: int = 42,
+        pretrained: bool = True,
     ) -> None:
         """Build (or adopt) the frozen teacher."""
         self.model_name = str(model_name)
@@ -92,7 +96,9 @@ class DINOv3GramAnchor:
 
         if teacher_enc is not None:
             self.teacher = teacher_enc
+            self.pretrained = bool(pretrained)
         else:
+            self.pretrained = bool(weights)
             from transformers import AutoConfig
 
             from sleap_nn.architectures.pretrained import _build_timm_wrapper
@@ -331,5 +337,10 @@ def build_gram_anchor(config, backbone) -> Optional[DINOv3GramAnchor]:
         teacher = copy.deepcopy(enc)
         if snapshot is not None:
             teacher.load_state_dict(snapshot)
-        return DINOv3GramAnchor(str(t_name), teacher_enc=teacher, **kwargs)
+        return DINOv3GramAnchor(
+            str(t_name),
+            teacher_enc=teacher,
+            pretrained=snapshot is not None,
+            **kwargs,
+        )
     return DINOv3GramAnchor(str(t_name), **kwargs)

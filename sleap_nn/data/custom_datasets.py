@@ -6767,6 +6767,12 @@ class BBoxDataset(BaseDataset):
         return out, boxes, classes, points
 
 
+def _opt(node, key, default):
+    """``node[key]``, or ``default`` when absent or ``None`` (0 is kept)."""
+    value = node.get(key, None)
+    return default if value is None else value
+
+
 class DetrBBoxDataset(BBoxDataset):
     """:class:`BBoxDataset` for ``bbox_detr``: RF-DETR's resize, crop and flip.
 
@@ -6858,6 +6864,7 @@ class DetrBBoxDataset(BBoxDataset):
         self.resize_mode = resize_mode
         self.train_hw = (int(train_hw[0]), int(train_hw[1]))
         self.detr_aug = detr_aug
+        self._check_banks(self.intensity_aug if self.apply_aug else None)
         self._carries_classes = bool(
             detr_aug is not None
             and str(detr_aug.get("zoom_out_canvas", "zero") or "zero") == "frame"
@@ -7122,7 +7129,7 @@ class DetrBBoxDataset(BBoxDataset):
                         ),
                         rng=self._occl_rng,
                     )
-            p_hf = float(aug.get("hard_fixture_p", 0.0) or 0.0)
+            p_hf = float(_opt(aug, "hard_fixture_p", 0.0))
             hf_bank = aug.get("hard_fixture_bank", None)
             if p_hf > 0 and hf_bank:
                 # Experimental hard-negative patches (no boxes added).
@@ -7132,13 +7139,13 @@ class DetrBBoxDataset(BBoxDataset):
                     self._hf_aug = HardFixtureCopyPaste(
                         bank_path=str(hf_bank),
                         p=p_hf,
-                        min_patches=int(aug.get("hard_fixture_min", 1) or 1),
-                        max_patches=int(aug.get("hard_fixture_max", 3) or 3),
+                        min_patches=int(_opt(aug, "hard_fixture_min", 1)),
+                        max_patches=int(_opt(aug, "hard_fixture_max", 3)),
                         scale_range=(
-                            float(aug.get("hard_fixture_scale_min", 0.6) or 0.6),
-                            float(aug.get("hard_fixture_scale_max", 1.4) or 1.4),
+                            float(_opt(aug, "hard_fixture_scale_min", 0.6)),
+                            float(_opt(aug, "hard_fixture_scale_max", 1.4)),
                         ),
-                        feather=float(aug.get("hard_fixture_feather", 0.18) or 0.18),
+                        feather=float(_opt(aug, "hard_fixture_feather", 0.18)),
                     )
                     self._hf_rng = np.random.default_rng((53, torch.initial_seed()))
                     self._hf_pid = os.getpid()
@@ -7375,6 +7382,32 @@ class DetrBBoxDataset(BBoxDataset):
         if new_p:
             points = torch.cat([points, torch.stack(new_p).to(points.dtype)], 0)
         return out, boxes, classes, points
+
+    def _check_banks(self, intensity_aug) -> None:
+        """Validate the experimental ``.npz`` banks now (main process).
+
+        The augmentations load them lazily in each worker; this makes a wrong
+        path or layout fail at dataset construction instead of epochs later.
+        """
+        from sleap_nn.data.detr_augmentation import HARD_FIXTURE_BANK_ARRAYS
+        from sleap_nn.data.photometric_extra import DHF_BANK_ARRAYS, validate_npz_bank
+
+        aug = self.detr_aug
+        if (
+            self.apply_aug
+            and aug is not None
+            and aug.get("hard_fixture_bank")
+            and float(_opt(aug, "hard_fixture_p", 0.0)) > 0
+        ):
+            validate_npz_bank(
+                aug["hard_fixture_bank"], HARD_FIXTURE_BANK_ARRAYS, "hard_fixture_bank"
+            )
+        if (
+            intensity_aug is not None
+            and intensity_aug.get("dhf_bank")
+            and float(_opt(intensity_aug, "dhf_p", 0.0)) > 0
+        ):
+            validate_npz_bank(intensity_aug["dhf_bank"], DHF_BANK_ARRAYS, "dhf_bank")
 
     def _frame_photometric(self, image: torch.Tensor) -> torch.Tensor:
         """The warp pipeline's photometric ops on a whole ``(1, C, H, W)`` uint8 frame.

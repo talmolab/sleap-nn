@@ -1569,15 +1569,17 @@ class LightningModel(L.LightningModule):
         return optimizers[self.optimizer](params, **kwargs)
 
     def _spd_param_groups(self, params, kwargs: Dict[str, Any]) -> List[Dict]:
-        """Mark the pretrained encoder's weights for ``SPDAdamW``.
+        """Mark the pretrained encoder's decayed weights for ``SPDAdamW``.
 
-        Every group is split into the parameters of the ``pretrained`` backbone's
-        encoder (``backbone.enc``), marked ``spd=True``, and the rest (heads,
-        decoder, necks, adapters), marked ``spd=False``; both halves keep the
-        group's options. Groups named ``.../no_decay`` are never projected. The
-        anchors are the pretrained weights: the Gram-anchoring teacher's when
-        ``gram_anchoring`` is on, else the backbone's snapshot of its loaded
-        weights, else the weights when the optimizer is built. Adds
+        Only the weights that ``weight_decay`` decays (the ``.../decay`` halves:
+        matrices and kernels, never biases, norms, position embeddings or special
+        tokens) of the backbone's encoder (``backbone.enc``) are projected, and
+        only those with a genuinely pretrained anchor: the backbone's snapshot of
+        its loaded pretrained weights, else a pretrained Gram-anchoring teacher's
+        (``gram_anchoring`` with a Hub teacher). Mixed groups are split by
+        parameter (both halves keep the group's options); everything else is
+        ``spd=False`` and trains as AdamW. Without ``weight_decay`` or without
+        pretrained anchors nothing is projected (with a warning). Adds
         ``spd_lambda`` and ``spd_anchors`` to ``kwargs``.
 
         Args:
@@ -1591,38 +1593,44 @@ class LightningModel(L.LightningModule):
             params = [{"params": list(params), "name": "base"}]
         backbone = getattr(self.model, "backbone", None)
         enc = getattr(backbone, "enc", None)
-        enc_ids = {id(p) for p in enc.parameters()} if enc is not None else set()
-        if not enc_ids:
+        reference = None
+        if enc is not None:
+            if getattr(backbone, "_pretrained_sd", None) is not None:
+                reference = backbone._pretrained_sd
+            elif self.gram_anchor is not None and self.gram_anchor.pretrained:
+                reference = self.gram_anchor.pretrained_encoder_state_dict()
+        anchors: Dict[int, torch.Tensor] = {}
+        if reference is not None:
+            for name, p in enc.named_parameters():
+                if name in reference and reference[name].shape == p.shape:
+                    anchors[id(p)] = reference[name]
+        if self.weight_decay is None or not anchors:
+            reason = (
+                "trainer_config.optimizer.weight_decay is unset (it selects the "
+                "weights to project)"
+                if self.weight_decay is None
+                else "this model has no pretrained encoder weights to anchor to"
+            )
             logger.warning(
-                "optimizer_name 'SPDAdamW' projects a `pretrained` backbone's "
-                "encoder toward its pretrained weights; this model has none, so it "
+                f"optimizer_name 'SPDAdamW': {reason}; nothing is projected and it "
                 "trains as AdamW."
             )
         groups = []
         for group in params:
             rest = {k: v for k, v in group.items() if k != "params"}
-            projectable = not str(rest.get("name", "")).endswith("no_decay")
-            spd = [p for p in group["params"] if projectable and id(p) in enc_ids]
-            other = [
-                p for p in group["params"] if not (projectable and id(p) in enc_ids)
-            ]
+            decayed = float(rest.get("weight_decay", 0.0) or 0.0) > 0.0 and not str(
+                rest.get("name", "")
+            ).endswith("no_decay")
+            if self.weight_decay is None:
+                decayed = False
+            spd = [p for p in group["params"] if decayed and id(p) in anchors]
+            other = [p for p in group["params"] if not (decayed and id(p) in anchors)]
             for half, flag in ((spd, True), (other, False)):
                 if half:
                     groups.append({**rest, "params": half, "spd": flag})
-
-        anchors: Dict[int, torch.Tensor] = {}
-        if enc is not None:
-            reference = None
-            if self.gram_anchor is not None:
-                reference = self.gram_anchor.pretrained_encoder_state_dict()
-            elif getattr(backbone, "_pretrained_sd", None) is not None:
-                reference = backbone._pretrained_sd
-            if reference is not None:
-                for name, p in enc.named_parameters():
-                    if name in reference and reference[name].shape == p.shape:
-                        anchors[id(p)] = reference[name]
         kwargs["spd_lambda"] = float(self.spd_lambda)
-        kwargs["spd_anchors"] = anchors
+        spd_ids = {id(p) for g in groups if g["spd"] for p in g["params"]}
+        kwargs["spd_anchors"] = {k: v for k, v in anchors.items() if k in spd_ids}
         return groups
 
     def _optimizer_steps_per_epoch(self) -> int:

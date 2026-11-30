@@ -165,27 +165,76 @@ def test_bbox_detr_training_step_adds_the_gram_loss(tmp_path, monkeypatch):
     )
 
 
-def test_spdadamw_projects_only_the_pretrained_encoder(tmp_path, monkeypatch):
-    module, _ = _gram_module(tmp_path, monkeypatch, teacher_weights=False)
+def _spd_module(tmp_path, monkeypatch, pretrained_snapshot=True, **gram):
+    module, _ = _gram_module(tmp_path, monkeypatch, teacher_weights=False, **gram)
     module.optimizer = "SPDAdamW"
     module.spd_lambda = 0.5
-    for weight_decay in (None, 1e-4):
-        module.weight_decay = weight_decay
-        opt = module._build_optimizer()
-        enc_ids = {id(p) for p in module.model.backbone.enc.parameters()}
-        for group in opt.param_groups:
-            ids = {id(p) for p in group["params"]}
-            if group["spd"]:
-                assert ids <= enc_ids
-                assert not str(group.get("name", "")).endswith("no_decay")
-            else:
-                assert not (ids & enc_ids) or str(group["name"]).endswith("no_decay")
-        assert any(g["spd"] for g in opt.param_groups)
-        # Anchors are the teacher's (pretrained) weights.
-        teacher = module.gram_anchor.pretrained_encoder_state_dict()
-        name_of = {id(p): n for n, p in module.model.backbone.enc.named_parameters()}
-        for pid, anchor in opt._anchors.items():
-            assert torch.equal(anchor, teacher[name_of[pid]])
+    backbone = module.model.backbone
+    # The tiny backbone is random (weights: false); a snapshot stands in for the
+    # weights a real pretrained load records.
+    backbone._pretrained_sd = (
+        {k: v.clone() for k, v in backbone.enc.state_dict().items()}
+        if pretrained_snapshot
+        else None
+    )
+    return module
+
+
+def _warnings_of(fn):
+    from loguru import logger
+
+    messages = []
+    handler = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        result = fn()
+    finally:
+        logger.remove(handler)
+    return result, "".join(messages)
+
+
+def test_spdadamw_projects_only_decayed_pretrained_encoder_weights(
+    tmp_path, monkeypatch
+):
+    import re
+
+    module = _spd_module(tmp_path, monkeypatch)
+    module.weight_decay = 1e-4
+    opt = module._build_optimizer()
+    enc = module.model.backbone.enc
+    name_of = {id(p): n for n, p in enc.named_parameters()}
+    marked = {id(p) for g in opt.param_groups if g["spd"] for p in g["params"]}
+    assert marked and marked <= set(name_of)
+    for pid in marked:
+        name = name_of[pid]
+        assert not re.search(
+            r"bias|norm|pos_embed|cls_token|reg_token|gamma", name
+        ), name
+    for group in opt.param_groups:
+        if group["spd"]:
+            assert group["weight_decay"] > 0 and not group["name"].endswith("no_decay")
+    # Anchors are the pretrained snapshot.
+    snap = module.model.backbone._pretrained_sd
+    assert set(opt._anchors) == marked
+    for pid, anchor in opt._anchors.items():
+        assert torch.equal(anchor, snap[name_of[pid]])
+
+
+def test_spdadamw_without_weight_decay_projects_nothing(tmp_path, monkeypatch):
+    module = _spd_module(tmp_path, monkeypatch)
+    module.weight_decay = None
+    opt, text = _warnings_of(module._build_optimizer)
+    assert not any(g["spd"] for g in opt.param_groups)
+    assert "weight_decay is unset" in text
+
+
+def test_spdadamw_without_pretrained_weights_projects_nothing(tmp_path, monkeypatch):
+    # Random backbone and a random (teacher_weights: false) Gram teacher.
+    module = _spd_module(tmp_path, monkeypatch, pretrained_snapshot=False)
+    module.weight_decay = 1e-4
+    assert module.gram_anchor is not None and not module.gram_anchor.pretrained
+    opt, text = _warnings_of(module._build_optimizer)
+    assert not any(g["spd"] for g in opt.param_groups)
+    assert "no pretrained encoder weights" in text
 
 
 def test_gram_anchoring_is_refused_for_other_model_types(config):
