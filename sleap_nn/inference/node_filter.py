@@ -215,6 +215,23 @@ def slice_head_conv(model: nn.Module, head_name: str, idx: Sequence[int]) -> nn.
     raise ValueError(f"The model has no {head_name}.")
 
 
+def slice_model_nodes(model: nn.Module, model_type: str, idx: Sequence[int]) -> None:
+    """Keep only the ``idx`` nodes of a model's confidence-map head, in place.
+
+    Slices the head's output convolution (:func:`slice_head_conv`; a
+    :class:`~sleap_nn.architectures.heads.CosineConv2d` keeps its weight, bias and
+    scale rows) and, for a ``centered_instance`` model with a ProbPose head, that
+    head's per-node parameters, so both keep the same nodes. A ProbPose
+    expected-OKS output aggregates over the kept nodes, so it changes slightly;
+    the confidence maps and per-node ProbPose outputs of the kept nodes do not.
+    """
+    from sleap_nn.architectures.model import Model
+
+    slice_head_conv(model, NODE_FILTER_HEADS[model_type], idx)
+    if isinstance(model, Model) and model.probpose_head is not None:
+        model.probpose_head.slice_nodes(idx)
+
+
 def _head_target(assets, model_types: Sequence[str]) -> Tuple[str, nn.Module, object]:
     """``(model_type, lightning module, its confmaps head config)`` to filter."""
     if "centered_instance" in model_types:
@@ -277,9 +294,7 @@ def apply_node_filter(
     if flip:
         check_flip_partners(skeleton, keep)
 
-    slice_head_conv(module.model, NODE_FILTER_HEADS[model_type], idx)
-    if getattr(module.model, "probpose_head", None) is not None:
-        module.model.probpose_head.slice_nodes(idx)
+    slice_model_nodes(module.model, model_type, idx)
     for head in module.model.heads:
         if head.name == NODE_FILTER_HEADS[model_type]:
             head.part_names = list(out_names)

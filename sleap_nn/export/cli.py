@@ -1663,12 +1663,12 @@ def _resolve_export_node_filter(
 
 
 def _slice_export_head(model, model_type: str, idx) -> None:
-    """Slice a loaded model's confmap head to the node filter's channels."""
+    """Slice a loaded model's confmap head (and ProbPose head) to the filter's nodes."""
     if idx is None:
         return
-    from sleap_nn.inference.node_filter import NODE_FILTER_HEADS, slice_head_conv
+    from sleap_nn.inference.node_filter import slice_model_nodes
 
-    slice_head_conv(model, NODE_FILTER_HEADS[model_type], idx)
+    slice_model_nodes(model, model_type, idx)
 
 
 def _training_config_path(model_path: Path) -> Optional[Path]:

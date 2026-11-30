@@ -131,3 +131,80 @@ def test_new_modules_export_at_opset_17(tmp_path, backbone_kw, head_kw):
     assert got["ProbPoseHead"].shape == (3, len(PARTS), 3)
     for k in names:
         np.testing.assert_allclose(got[k], expected[k].numpy(), atol=1e-4, rtol=1e-4)
+
+
+def test_node_slicing_keeps_confmaps_and_probpose_of_the_kept_nodes(tmp_path):
+    """--nodes slices the confmap head (cosine included) and ProbPose together."""
+    import copy
+
+    from sleap_nn.inference.node_filter import slice_model_nodes
+
+    model = _model(
+        _clip_dir(tmp_path),
+        {},
+        {"probpose_head": True, "probpose_eoks_head": True, "cosine_head": True},
+    )
+    sliced = copy.deepcopy(model)
+    keep = [0, 2]
+    slice_model_nodes(sliced, "centered_instance", keep)
+    x = torch.rand(2, 3, 64, 64)
+    with torch.no_grad():
+        full, part = model(x), sliced(x)
+    assert torch.equal(
+        part["CenteredInstanceConfmapsHead"],
+        full["CenteredInstanceConfmapsHead"][:, keep],
+    )
+    torch.testing.assert_close(
+        part["ProbPoseHead"], full["ProbPoseHead"][:, keep], atol=1e-5, rtol=0
+    )
+    # Expected OKS aggregates over the kept nodes: it changes (documented).
+    assert part["ProbPoseEOKS"].shape == full["ProbPoseEOKS"].shape
+    assert torch.isfinite(part["ProbPoseEOKS"]).all()
+
+
+def test_cli_nodes_slices_probpose_too(
+    tmp_path, minimal_instance_centered_instance_ckpt
+):
+    import shutil
+
+    import lightning as L
+    import onnx
+    from click.testing import CliRunner
+
+    from sleap_nn.export.cli import export as export_cmd
+    from sleap_nn.training.lightning_modules import LightningModel
+
+    run_dir = tmp_path / "run"
+    shutil.copytree(minimal_instance_centered_instance_ckpt, run_dir)
+    cfg = OmegaConf.load(run_dir / "training_config.yaml")
+    cfg.model_config.head_configs.centered_instance.confmaps.probpose_head = True
+    OmegaConf.save(cfg, run_dir / "training_config.yaml")
+    lm = LightningModel.get_lightning_model_from_config(cfg).eval()
+    torch.save(
+        {"state_dict": lm.state_dict(), "pytorch-lightning_version": L.__version__},
+        run_dir / "best.ckpt",
+    )
+    first = list(cfg.model_config.head_configs.centered_instance.confmaps.part_names)
+    res = CliRunner().invoke(
+        export_cmd,
+        [
+            str(run_dir),
+            "-o",
+            str(tmp_path / "out"),
+            "--format",
+            "onnx",
+            "--nodes",
+            first[0],
+        ],
+        catch_exceptions=False,
+    )
+    assert res.exit_code == 0, res.output
+    import onnxruntime as ort
+
+    path = (tmp_path / "out" / "model.onnx").as_posix()
+    onnx.checker.check_model(path)
+    sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    inp = sess.get_inputs()[0]
+    shape = [1] + [d if isinstance(d, int) else 160 for d in inp.shape[1:]]
+    peaks = sess.run(["peaks"], {inp.name: np.zeros(shape, np.uint8)})[0]
+    assert peaks.shape == (1, 1, 2)
