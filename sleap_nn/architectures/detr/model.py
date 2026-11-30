@@ -14,7 +14,9 @@ only. Given the backbone's tapped token maps:
    deltas (``reference_point_embed``, zero-init) applied on the proposal boxes,
    both ``num_queries * group_detr`` long. Training uses all groups; eval only
    group 0.
-4. **Decoder.** Every layer attends around the same reference boxes.
+4. **Decoder.** Every layer attends around the same reference boxes (RF-DETR's
+   ``lite_refpoint_refine``), or, with ``iter_box_refine`` (off by default),
+   around the previous layer's refined boxes (Deformable DETR / DINO).
 5. **Heads.** One class head (``num_classes + 1`` sigmoid logits) and one box MLP
    (deltas on the reference boxes), shared by every decoder layer. Optionally
    (``num_keypoints > 0``, experimental) a keypoint MLP and a visibility head on
@@ -220,6 +222,8 @@ class BBoxDetrHead(nn.Module):
         dn_kpt_noise_scale: float = 0.25,
         dn_label_noise_ratio: float = 0.25,
         dca_gate: bool = False,
+        iter_box_refine: bool = False,
+        vis_prior_prob: Optional[float] = None,
     ):
         """Initialize the detector.
 
@@ -259,12 +263,20 @@ class BBoxDetrHead(nn.Module):
             dca_gate: Fuse each decoder query with its cross-attention output by
                 a learned :class:`~sleap_nn.architectures.detr.decoder.DCAGate`
                 instead of a residual sum (modules ``decoder.layers.*.dca_gate``).
+            iter_box_refine: Refine the reference boxes layer by layer with the
+                shared box head (see :meth:`Decoder.forward`); every layer's boxes
+                are deltas on the reference that layer attended around. No
+                parameters.
+            vis_prior_prob: With keypoints, initialize the visibility bias to this
+                prior probability (``None``: PyTorch's default init). Used with
+                ``keypoints.unmatched_vis_weight``.
         """
         super().__init__()
         self.num_classes = num_classes
         self.hidden_dim = hidden_dim
         self.num_queries = num_queries
         self.group_detr = group_detr
+        self.iter_box_refine = bool(iter_box_refine)
 
         self.projector = ScaleProjector(
             in_channels,
@@ -323,6 +335,11 @@ class BBoxDetrHead(nn.Module):
             # Every point starts at its box center.
             nn.init.zeros_(self.keypoint_embed.layers[-1].weight)
             nn.init.zeros_(self.keypoint_embed.layers[-1].bias)
+            if vis_prior_prob is not None and 0.0 < vis_prior_prob < 1.0:
+                nn.init.constant_(
+                    self.keypoint_visibility_embed.bias,
+                    -math.log((1.0 - vis_prior_prob) / vis_prior_prob),
+                )
             if self.pose_lqe_enabled:
                 self.pose_lqe = PoseLQERefiner(hidden_dim)
         if self.dn_enabled:
@@ -725,9 +742,11 @@ class BBoxDetrHead(nn.Module):
         )
         queries = self.query_feat.weight[:num_total][None].expand(batch, -1, -1)
 
-        hidden = self.decoder(queries, reference, memory, spatial_shapes, groups)
+        hidden, layer_refs = self._decode(
+            queries, reference, memory, spatial_shapes, groups
+        )
         logits = self.class_embed(hidden)  # (L, B, G * Q, C + 1)
-        boxes = refine_boxes(reference, self.bbox_embed(hidden))
+        boxes = refine_boxes(layer_refs, self.bbox_embed(hidden))
 
         out = {
             "pred_logits": logits[-1],
@@ -752,6 +771,35 @@ class BBoxDetrHead(nn.Module):
             )
         return out
 
+    def _decode(
+        self,
+        queries: torch.Tensor,
+        reference: torch.Tensor,
+        memory: torch.Tensor,
+        spatial_shapes: List[Tuple[int, int]],
+        num_groups: int,
+        attn_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``(hidden (L, B, Q, D), reference of each layer)`` of the decoder.
+
+        Without ``iter_box_refine`` every layer's reference is ``reference``
+        (returned as is, broadcast against the layer axis).
+        """
+        if self.iter_box_refine:
+            return self.decoder(
+                queries,
+                reference,
+                memory,
+                spatial_shapes,
+                num_groups,
+                attn_mask=attn_mask,
+                bbox_embed=self.bbox_embed,
+            )
+        hidden = self.decoder(
+            queries, reference, memory, spatial_shapes, num_groups, attn_mask=attn_mask
+        )
+        return hidden, reference
+
     def _denoising_outputs(
         self,
         targets: Sequence[Dict[str, torch.Tensor]],
@@ -764,16 +812,11 @@ class BBoxDetrHead(nn.Module):
         if prep is None:
             return None
         dn_queries, dn_ref, dn_attn_mask, dn_meta = prep
-        dn_hidden = self.decoder(
-            dn_queries,
-            dn_ref,
-            memory,
-            spatial_shapes,
-            num_groups=1,
-            attn_mask=dn_attn_mask,
+        dn_hidden, dn_layer_refs = self._decode(
+            dn_queries, dn_ref, memory, spatial_shapes, 1, attn_mask=dn_attn_mask
         )
         dn_logits = self.class_embed(dn_hidden)
-        dn_boxes = refine_boxes(dn_ref, self.bbox_embed(dn_hidden))
+        dn_boxes = refine_boxes(dn_layer_refs, self.bbox_embed(dn_hidden))
         dn_out = {
             "pred_logits": dn_logits[-1],
             "pred_boxes": dn_boxes[-1],
@@ -806,6 +849,9 @@ def build_bbox_detr_head(
     Returns:
         The detector head.
     """
+    from sleap_nn.config.model_config import check_unsupported_detr_keys
+
+    check_unsupported_detr_keys(detr_config)
     if num_classes is None:
         num_classes = len(detr_config.categories or [None])
     num_keypoints = detr_num_keypoints(detr_config)
@@ -837,6 +883,16 @@ def build_bbox_detr_head(
         dn_kpt_noise_scale=float(opt(detr_config, "dn_kpt_noise_scale", 0.25)),
         dn_label_noise_ratio=float(opt(detr_config, "dn_label_noise_ratio", 0.25)),
         dca_gate=bool(opt(detr_config, "dca_gate", False)),
+        iter_box_refine=bool(opt(detr_config, "iter_box_refine", False)),
+        vis_prior_prob=(
+            0.05
+            if num_keypoints > 0
+            and float(
+                opt(detr_keypoints_config(detr_config), "unmatched_vis_weight", 0.0)
+            )
+            > 0.0
+            else None
+        ),
     )
 
 

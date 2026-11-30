@@ -1316,6 +1316,98 @@ def drop_removed_embedding_keys(leaf, where: str = _EMBEDDING_LEAF):
     return removed
 
 
+#: Keys that saved configs from other sleap-nn builds may carry but this release
+#: does not implement, by parent path, with the value that leaves each off. A key
+#: at that value is accepted and ignored (dropped before a schema merge); any other
+#: value is refused, since the model or its training would not be what was saved.
+UNSUPPORTED_SAVED_KEYS = {
+    "model_config.head_configs.bbox_detr.detr": {
+        "egss_loss_coef": 0.0,
+        "fsqi_p4_only": False,
+    },
+    "model_config.backbone_config.pretrained": {
+        "vit_num_heads": None,
+        "vit_mlp_dim": None,
+    },
+}
+_DETR_LEAF = "model_config.head_configs.bbox_detr.detr"
+
+
+def check_unsupported_keys(leaf, where: str, drop: bool = False, quiet: bool = False):
+    """Accept the :data:`UNSUPPORTED_SAVED_KEYS` of ``where`` when off, refuse them on.
+
+    Args:
+        leaf: The config node at ``where`` (``dict``, ``DictConfig`` or attrs
+            object), or ``None``.
+        where: The node's config path (a key of :data:`UNSUPPORTED_SAVED_KEYS`).
+        drop: Also remove the keys found (in place), so the config merges into
+            the schema.
+        quiet: Do not log the warning for keys found (only refuse).
+
+    Returns:
+        The full paths of the keys found.
+
+    Raises:
+        ValueError: If one of them holds anything but its "off" value.
+    """
+    from omegaconf import DictConfig, open_dict
+
+    keys = UNSUPPORTED_SAVED_KEYS.get(where, {})
+    if leaf is None or not hasattr(leaf, "get") or not keys:
+        return []
+    found = []
+    for key, off in keys.items():
+        if key not in leaf:
+            continue
+        value = leaf.get(key)
+        if value != off:
+            raise ValueError(
+                f"`{where}.{key}: {value}` is not supported by this version of "
+                f"sleap-nn (only `{off}`, which turns it off). This config was saved "
+                "by a build with that option; remove the key or set it to that value."
+            )
+        found.append(f"{where}.{key}")
+        if drop:
+            if isinstance(leaf, DictConfig):
+                with open_dict(leaf):
+                    leaf.pop(key)
+            else:
+                leaf.pop(key)
+    if found and not quiet:
+        logger.warning(
+            f"Ignoring {found}: options this version of sleap-nn does not implement, "
+            "set to their 'off' value."
+        )
+    return found
+
+
+def check_unsupported_detr_keys(leaf, quiet: bool = True):
+    """Refuse enabled unsupported keys of a ``bbox_detr`` ``detr`` leaf.
+
+    See :func:`check_unsupported_keys`; quiet by default (the loaders warn).
+    """
+    return check_unsupported_keys(leaf, _DETR_LEAF, quiet=quiet)
+
+
+def check_unsupported_saved_keys(cfg, drop: bool = False):
+    """:func:`check_unsupported_keys` on every path of a full saved config.
+
+    Args:
+        cfg: A full training config (``DictConfig``).
+        drop: Remove the keys found (in place).
+
+    Returns:
+        The full paths of the keys found.
+    """
+    from omegaconf import OmegaConf
+
+    found = []
+    for where in UNSUPPORTED_SAVED_KEYS:
+        node = OmegaConf.select(cfg, where, default=None)
+        found += check_unsupported_keys(node, where, drop=drop)
+    return found
+
+
 def _objective_option(section: str, options: tuple, many: bool = False):
     """Attrs validator: the value (each entry, if ``many``) must be one of ``options``.
 
@@ -1850,6 +1942,11 @@ class DetrKeypointsConfig:
             in units of half the box size. When both are on, their weights are
             scaled down to sum to at most 0.9. ``0`` disables it. *Default*:
             ``0.0``.
+        unmatched_vis_weight: (float) Experimental, training only. Weight of a
+            focal "not visible" loss on the keypoints of queries matched to no
+            target (``loss_keypoint_vis_neg``; with denoising, also on the hard
+            negatives). When ``> 0``, the visibility bias also starts at prior
+            0.05. ``0`` disables it. *Default*: ``0.0``.
         pose_lqe: (bool) Experimental. Refine each point's visibility logit from
             the memory sampled at the predicted point (Pose-LQE, DETRPose; module
             ``pose_lqe``, zero-initialized). Runs at inference too. *Default*:
@@ -1871,6 +1968,7 @@ class DetrKeypointsConfig:
     kpt_centerness_weight: float = field(
         default=0.0, validator=[validators.ge(0), validators.le(1)]
     )
+    unmatched_vis_weight: float = field(default=0.0, validator=validators.ge(0))
     pose_lqe: bool = False
 
 
@@ -2100,6 +2198,11 @@ class DetrHeadConfig:
             it. *Default*: ``0.0``.
         nwd_constant: (float) Normalizing constant of the NWD loss, in
             normalized box units. *Default*: ``0.035``.
+        iter_box_refine: (bool) Refine the decoder's reference boxes layer by
+            layer with the shared box head (Deformable DETR / DINO) instead of
+            attending every layer around the same boxes (RF-DETR's default). No
+            parameters, but it changes the decoder's outputs, so a model must
+            run with the value it was trained with. *Default*: ``False``.
         ugs_box_weight_max: (float) Experimental. Upweight the L1, GIoU (and NWD)
             box losses of small targets by ``(0.01 / area) ** 0.25`` (area in
             normalized units), clipped to ``[1, ugs_box_weight_max]``. ``1``
@@ -2147,6 +2250,7 @@ class DetrHeadConfig:
     nwd_loss_coef: float = field(default=0.0, validator=validators.ge(0))
     nwd_constant: float = field(default=0.035, validator=validators.gt(0))
     ugs_box_weight_max: float = field(default=1.0, validator=validators.ge(1.0))
+    iter_box_refine: bool = False
 
 
 @define

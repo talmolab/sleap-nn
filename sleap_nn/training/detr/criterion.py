@@ -524,6 +524,11 @@ def loss_keypoints(
       point divided by the target box's normalized size (at least
       :data:`KEYPOINT_MIN_BOX_SIZE`);
     * visibility: ``w * BCE(logit, v)``.
+    * experimental, with ``criterion.unmatched_vis_weight > 0``
+      (``loss_keypoint_vis_neg``): every unmatched query's visibility logits are
+      pushed toward "not visible" by the focal-weighted ``p^gamma *
+      softplus(logit)`` (``p`` the visibility probability), summed and divided by
+      ``num_boxes * K``; queries inside ignore boxes are exempt.
 
     Each is a weighted mean: the L1 sum divided by the summed ``w * v``, the
     visibility sum by the summed ``w`` (each at least 1, so a batch with few
@@ -555,10 +560,31 @@ def loss_keypoints(
     bce = F.binary_cross_entropy_with_logits(logits, visible, reduction="none")
     on_weight = (weights * visible).sum().detach().clamp(min=1.0)
     weight = weights.sum().detach().clamp(min=1.0)
-    return {
+    out = {
         "loss_keypoints": (weights * error).sum() / on_weight,
         "loss_keypoint_vis": (weights * bce).sum() / weight,
     }
+    if float(criterion.unmatched_vis_weight or 0.0) > 0.0:
+        # Unmatched queries (outside ignore boxes) toward "not visible", focal
+        # weighted (p^gamma), normalized like loss_ce by num_boxes * K.
+        all_logits = outputs["pred_keypoint_logits"]  # (B, Q, K)
+        unmatched = torch.ones(
+            all_logits.shape[:2], dtype=torch.bool, device=all_logits.device
+        )
+        unmatched[idx] = False
+        ignored = _queries_in_ignore_boxes(
+            outputs["pred_boxes"], targets, criterion.ignore_min_cover
+        )
+        if ignored is not None:
+            unmatched = unmatched & (~ignored)
+        neg_w = (all_logits.sigmoid() ** criterion.focal_gamma) * unmatched[
+            ..., None
+        ].to(all_logits.dtype)
+        k_dim = max(int(all_logits.shape[-1]), 1)
+        out["loss_keypoint_vis_neg"] = (neg_w * F.softplus(all_logits)).sum() / (
+            num_boxes * k_dim
+        )
+    return out
 
 
 @register_loss_term("cardinality")
@@ -610,6 +636,8 @@ class SetCriterion(nn.Module):
         ugs_box_weight_max, nwd_loss_coef, nwd_constant: Experimental small-box
             weighting and NWD loss (see :func:`loss_boxes`).
         repulsion_margin_scale: Radius scale of :func:`loss_repulsion`.
+        unmatched_vis_weight: Experimental "not visible" loss on unmatched
+            queries' keypoints (see :func:`loss_keypoints`).
     """
 
     ignore_min_cover: float = 0.5
@@ -621,6 +649,7 @@ class SetCriterion(nn.Module):
     nwd_loss_coef: float = 0.0
     nwd_constant: float = 0.035
     repulsion_margin_scale: float = 0.55
+    unmatched_vis_weight: float = 0.0
 
     def __init__(
         self,
@@ -791,6 +820,8 @@ class SetCriterion(nn.Module):
                 keys.append("loss_dn_nwd")
             if "pred_keypoints" in outputs and "keypoints" in self.losses:
                 keys += ["loss_dn_keypoints", "loss_dn_keypoint_vis"]
+                if float(self.unmatched_vis_weight or 0.0) > 0.0:
+                    keys.append("loss_dn_keypoint_vis_neg")
             return {
                 key + suffix: zero
                 for suffix in [""] + [f"_{i}" for i in range(n_aux)]
@@ -893,6 +924,16 @@ class SetCriterion(nn.Module):
                 zero = logits.sum() * 0.0
                 out["loss_dn_keypoints"] = zero
                 out["loss_dn_keypoint_vis"] = zero
+            if float(self.unmatched_vis_weight or 0.0) > 0.0:
+                # The hard negatives' points toward "not visible" (focal).
+                all_v = layer["pred_keypoint_logits"]
+                neg_vw = (all_v.sigmoid() ** self.focal_gamma) * neg_mask[..., None].to(
+                    all_v.dtype
+                )
+                k_dim = max(int(all_v.shape[-1]), 1)
+                out["loss_dn_keypoint_vis_neg"] = (neg_vw * F.softplus(all_v)).sum() / (
+                    num_dn_pos * k_dim
+                )
         return out
 
     def total_loss(self, losses: Dict[str, torch.Tensor]) -> torch.Tensor:
@@ -951,6 +992,9 @@ def build_set_criterion(detr_config, num_classes: Optional[int] = None) -> SetCr
         losses = losses + ("keypoints",)
         weight_dict["loss_keypoints"] = float(keypoints.loss_weight)
         weight_dict["loss_keypoint_vis"] = float(keypoints.visibility_loss_weight)
+    unmatched_w = float(opt(keypoints, "unmatched_vis_weight", 0.0))
+    if keypoints is not None and unmatched_w > 0.0:
+        weight_dict["loss_keypoint_vis_neg"] = unmatched_w
 
     repulsion_coef = float(opt(detr_config, "repulsion_loss_coef", 0.0))
     if repulsion_coef > 0.0:
@@ -972,6 +1016,8 @@ def build_set_criterion(detr_config, num_classes: Optional[int] = None) -> SetCr
                 weight_dict["loss_dn_keypoint_vis"] = dn_w * float(
                     keypoints.visibility_loss_weight
                 )
+                if unmatched_w > 0.0:
+                    weight_dict["loss_dn_keypoint_vis_neg"] = dn_w * unmatched_w
 
     matcher = HungarianMatcher(
         cost_class=detr_config.set_cost_class,
@@ -997,6 +1043,8 @@ def build_set_criterion(detr_config, num_classes: Optional[int] = None) -> SetCr
     )
     criterion.ugs_box_weight_max = float(opt(detr_config, "ugs_box_weight_max", 1.0))
     criterion.nwd_loss_coef = nwd_coef
+    if keypoints is not None:
+        criterion.unmatched_vis_weight = unmatched_w
     criterion.nwd_constant = float(opt(detr_config, "nwd_constant", 0.035))
     criterion.repulsion_margin_scale = float(
         opt(detr_config, "repulsion_margin_scale", 0.55)

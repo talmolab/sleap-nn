@@ -10,15 +10,17 @@ Port of HF transformers' ``RfDetrDecoder`` / ``RfDetrDecoderLayer``
 - Post-norm layers: self-attention -> deformable cross-attention -> FFN, each with a
   residual and a LayerNorm.
 - Optional (off by default): a learned softmax gate in place of the cross-attention
-  residual sum (:class:`DCAGate`, ``dca_gate``), and a self-attention mask
-  (``attn_mask``, used by the training-only denoising queries).
+  residual sum (:class:`DCAGate`, ``dca_gate``), a self-attention mask
+  (``attn_mask``, used by the training-only denoising queries), and layer-by-layer
+  reference-box refinement (``bbox_embed`` in :meth:`Decoder.forward`,
+  ``iter_box_refine``) in place of ``lite_refpoint_refine``.
 
 Module and parameter names follow HF's so RF-DETR weights load by renaming
 prefixes only.
 """
 
 import math
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -391,21 +393,40 @@ class Decoder(nn.Module):
         spatial_shapes: List[Tuple[int, int]],
         num_groups: int = 1,
         attn_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        bbox_embed: Optional[nn.Module] = None,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Decode the queries.
 
         Args:
             queries: ``(B, G * Q, d_model)`` initial content queries.
-            reference_boxes: ``(B, G * Q, 4)`` normalized ``cxcywh``, used by every
-                layer.
+            reference_boxes: ``(B, G * Q, 4)`` normalized ``cxcywh``. Without
+                ``bbox_embed``, used by every layer.
             memory: ``(B, S, d_model)`` flattened feature maps.
             spatial_shapes: ``(h, w)`` of each feature level.
             num_groups: Query groups ``G``.
             attn_mask: Optional self-attention mask passed to every layer.
+            bbox_embed: Optional box MLP for iterative reference-box refinement
+                (Deformable DETR / DINO; ``iter_box_refine``). Each layer after the
+                first attends around the previous layer's reference refined by
+                ``bbox_embed`` of its normed output (detached; width/height deltas
+                clamped to ``[-5, 5]``, centers to ``[1e-4, 1 - 1e-4]``, sizes to
+                ``[1e-4, 1]``).
 
         Returns:
-            ``(num_layers, B, G * Q, d_model)`` normed output of every layer.
+            ``(num_layers, B, G * Q, d_model)`` normed output of every layer, or,
+            with ``bbox_embed``, ``(that, layer_refs)`` with ``layer_refs``
+            ``(num_layers, B, G * Q, 4)`` the reference box each layer used.
         """
+        if bbox_embed is not None:
+            return self._forward_iterative(
+                queries,
+                reference_boxes,
+                memory,
+                spatial_shapes,
+                num_groups,
+                attn_mask,
+                bbox_embed,
+            )
         query_pos = self.ref_point_head(
             sine_position_embedding(reference_boxes, num_pos_feats=self.d_model // 2)
         )
@@ -423,3 +444,49 @@ class Decoder(nn.Module):
             )
             intermediate.append(self.layernorm(hidden_states))
         return torch.stack(intermediate)
+
+    def _forward_iterative(
+        self,
+        queries: torch.Tensor,
+        reference_boxes: torch.Tensor,
+        memory: torch.Tensor,
+        spatial_shapes: List[Tuple[int, int]],
+        num_groups: int,
+        attn_mask: Optional[torch.Tensor],
+        bbox_embed: nn.Module,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """:meth:`forward` with layer-by-layer reference refinement."""
+        hidden_states = queries
+        ref = reference_boxes
+        intermediate, refs = [], []
+        n_layers = len(self.layers)
+        for i, layer in enumerate(self.layers):
+            query_pos = self.ref_point_head(
+                sine_position_embedding(ref, num_pos_feats=self.d_model // 2)
+            )
+            hidden_states = layer(
+                hidden_states,
+                query_pos,
+                ref,
+                memory,
+                spatial_shapes,
+                num_groups,
+                attn_mask=attn_mask,
+            )
+            normed = self.layernorm(hidden_states)
+            intermediate.append(normed)
+            refs.append(ref)
+            if i < n_layers - 1:
+                deltas = bbox_embed(normed).detach()
+                safe_deltas = torch.cat(
+                    [deltas[..., :2], deltas[..., 2:].clamp(-5.0, 5.0)], dim=-1
+                )
+                new_ref = refine_boxes(ref.detach(), safe_deltas)
+                ref = torch.cat(
+                    [
+                        new_ref[..., :2].clamp(1e-4, 1.0 - 1e-4),
+                        new_ref[..., 2:].clamp(1e-4, 1.0),
+                    ],
+                    dim=-1,
+                )
+        return torch.stack(intermediate), torch.stack(refs)

@@ -552,6 +552,7 @@ Under `model_config.head_configs.bbox_detr.detr`:
 
 | Key | Default | Meaning |
 |---|---|---|
+| `iter_box_refine` | `false` | Refine the decoder's reference boxes layer by layer with the shared box head (Deformable DETR / DINO) instead of attending every layer around the same boxes. No parameters, but it changes the decoder's outputs: a model must run with the value it was trained with (read from its saved config). Exports. |
 | `dca_gate` | `false` | Fuse each decoder query with its cross-attention output by a learned softmax gate (zero-initialized to an equal mix) instead of a residual sum. Adds `decoder.layers.*.dca_gate`; runs at inference and exports. |
 | `dn_enabled` | `false` | Training-only denoising queries: noised copies of the targets (box, label and, with keypoints, the keypoints) decoded in a separate pass with known matches, plus hard negatives (shifted boxes and the union of two neighbouring targets) supervised as background. Logs `train/loss_dn_*`. No inference cost; adds `dn_label_embed` (and `dn_pose_embed`). |
 | `dn_num_groups`, `dn_max_queries`, `dn_box_noise_scale`, `dn_kpt_noise_scale`, `dn_label_noise_ratio`, `dn_loss_weight` | `5`, `100`, `0.4`, `0.25`, `0.25`, `1.0` | Denoising groups, cap on denoising queries per image, box / keypoint jitter, label noise, and the multiplier on the matching loss weights. |
@@ -565,6 +566,7 @@ Under `detr.keypoints` (the keypoint branch):
 |---|---|---|
 | `pose_lqe` | `false` | Refine each point's visibility logit from the memory sampled at the point (module `pose_lqe`, zero-initialized). Runs at inference and exports. |
 | `set_cost_kpt` | `0.0` | Keypoint L1 cost in the Hungarian matching. |
+| `unmatched_vis_weight` | `0.0` | Training only: a focal "not visible" loss on the points of queries matched to no target (`loss_keypoint_vis_neg`; with denoising, also on its hard negatives). When on, the visibility bias starts at prior 0.05. |
 | `ksvf_weight`, `ksvf_oks_sigma` | `0.0`, `0.10` | Class-loss soft target `(1 - w) * IoU + w * OKS` for matched queries with labelled points. |
 | `kpt_centerness_weight` | `0.0` | Same, with the box center's Gaussian distance to the centroid of the labelled points. |
 | `kpt_warmup_epochs` | `0` | Epochs before the keypoint matching cost and class targets turn on (`train/kpt_warmup_active`). |
@@ -583,6 +585,16 @@ support the deviation (strength `optimizer.spd_lambda`), and
 structure close to a frozen copy of the pretrained encoder. The frozen copy is
 made from the backbone's own pretrained weights (no second download when it is the
 same model), is used only during training and is never saved in checkpoints.
+
+The denoising queries exist only in training: at inference (and in exported
+graphs) the head never builds them, and `dn_label_embed` / `dn_pose_embed` are
+loaded with the checkpoint but unused.
+
+A saved config may carry options that this version does not implement (from
+another sleap-nn build): `detr.egss_loss_coef`, `detr.fsqi_p4_only`,
+`backbone_config.pretrained.vit_num_heads` and `vit_mlp_dim`. At their "off"
+value (`0.0`, `false`, `null`, `null`) they are ignored with a warning; any other
+value is refused with an error naming the key.
 
 A RoPE ViT detector (DINOv3) can run at a smaller size than it was trained at:
 pass `max_height` / `max_width` at inference (they override the training

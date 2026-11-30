@@ -645,3 +645,277 @@ def test_pretrained_vit_detector_runs_at_an_overridden_inference_size(tmp_path):
         [o.name for o in session.get_outputs()], session.run(None, {"image": x.numpy()})
     ):
         np.testing.assert_allclose(value, expected[name].numpy(), atol=1e-4, rtol=0)
+
+
+# --------------------------------------------------------------------------- #
+# Iterative reference-box refinement
+# --------------------------------------------------------------------------- #
+def test_iter_box_refine_matches_a_hand_computed_refinement():
+    from sleap_nn.architectures.detr.decoder import MLP, Decoder, refine_boxes
+
+    torch.manual_seed(0)
+    dec = Decoder(
+        num_layers=3, d_model=16, sa_nheads=2, ca_nheads=4, dim_feedforward=32
+    )
+    embed = MLP(16, 16, 4, num_layers=3)
+    with torch.no_grad():
+        for p in embed.parameters():
+            p.normal_(0, 0.5)  # large deltas: exercise the clamps
+    queries = torch.randn(2, 5, 16)
+    ref0 = torch.tensor([0.5, 0.5, 0.2, 0.2]).expand(2, 5, 4).clone()
+    memory = torch.randn(2, 16, 16)
+    plain = dec(queries, ref0, memory, [(4, 4)])
+    assert torch.is_tensor(plain)  # the default return is unchanged
+    hidden, refs = dec(queries, ref0, memory, [(4, 4)], bbox_embed=embed)
+    assert hidden.shape == (3, 2, 5, 16) and refs.shape == (3, 2, 5, 4)
+    assert torch.equal(refs[0], ref0)
+    torch.testing.assert_close(hidden[0], plain[0])  # layer 0 sees the same ref
+    for i in (1, 2):
+        d = embed(hidden[i - 1])
+        d = torch.cat([d[..., :2], d[..., 2:].clamp(-5.0, 5.0)], dim=-1)
+        r = refine_boxes(refs[i - 1], d)
+        expected = torch.cat(
+            [r[..., :2].clamp(1e-4, 1 - 1e-4), r[..., 2:].clamp(1e-4, 1.0)], dim=-1
+        )
+        torch.testing.assert_close(refs[i], expected)
+        assert not torch.allclose(refs[i], refs[i - 1])
+    assert not torch.allclose(hidden[-1], plain[-1])
+    assert not refs.requires_grad  # references are detached
+
+
+def test_iter_box_refine_head_outputs_dn_and_reload():
+    torch.manual_seed(0)
+    base = dict(**HEAD, num_keypoints=3, dn_enabled=True, pose_lqe=True)
+    plain = BBoxDetrHead(**base)
+    torch.manual_seed(0)
+    refined = BBoxDetrHead(**base, iter_box_refine=True)
+    # No parameters: identical keys and initial weights, strict loads both ways.
+    assert plain.state_dict().keys() == refined.state_dict().keys()
+    refined.load_state_dict(plain.state_dict(), strict=True)
+    with torch.no_grad():
+        for p in refined.bbox_embed.parameters():
+            p.normal_(0, 0.3)
+    plain.load_state_dict(refined.state_dict(), strict=True)
+    feats = [torch.randn(2, 8, 4, 4)]
+    targets = _targets(n=(2, 1))
+    plain.train(), refined.train()
+    torch.manual_seed(1)
+    a = plain(feats, targets=targets)
+    torch.manual_seed(1)
+    b = refined(feats, targets=targets)
+    # Layer 0 is the same; later layers attend around refined boxes.
+    torch.testing.assert_close(
+        a["aux_outputs"][0]["pred_boxes"], b["aux_outputs"][0]["pred_boxes"]
+    )
+    assert not torch.allclose(a["pred_boxes"], b["pred_boxes"])
+    # The denoising pass refines the same way.
+    torch.testing.assert_close(
+        a["dn_outputs"]["aux_outputs"][0]["pred_boxes"],
+        b["dn_outputs"]["aux_outputs"][0]["pred_boxes"],
+    )
+    assert not torch.allclose(
+        a["dn_outputs"]["pred_boxes"], b["dn_outputs"]["pred_boxes"]
+    )
+    # The encoder proposals do not depend on it.
+    torch.testing.assert_close(
+        a["enc_outputs"]["pred_boxes"], b["enc_outputs"]["pred_boxes"]
+    )
+    crit = build_set_criterion(
+        DetrHeadConfig(
+            **HEAD_CFG,
+            dn_enabled=True,
+            iter_box_refine=True,
+            keypoints=DetrKeypointsConfig(part_names=["a", "b", "c"]),
+        )
+    ).train()
+    loss = crit.total_loss(crit(b, targets))
+    loss.backward()
+    assert torch.isfinite(loss)
+
+
+def test_iter_box_refine_exports_to_onnx(tiny_backbone, tmp_path):
+    ort = pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnx")
+    from sleap_nn.export.exporters.onnx_exporter import export_to_onnx
+    from sleap_nn.export.wrappers.bbox import BBoxONNXWrapper
+
+    torch.manual_seed(0)
+    model = _model(
+        iter_box_refine=True,
+        dca_gate=True,
+        keypoints={"part_names": ["a", "b"], "pose_lqe": True},
+    ).eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.normal_(0, 0.1)
+    wrapper = BBoxONNXWrapper(model, model_type="bbox_detr").eval()
+    path = export_to_onnx(
+        wrapper, tmp_path / "detr.onnx", input_shape=(1, 1, 64, 64), opset_version=17
+    )
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    x = torch.randint(0, 256, (2, 1, 64, 64), dtype=torch.uint8)
+    with torch.no_grad():
+        expected = wrapper(x)
+    names = [o.name for o in session.get_outputs()]
+    for name, value in zip(names, session.run(None, {"image": x.numpy()})):
+        np.testing.assert_allclose(value, expected[name].numpy(), atol=1e-4, rtol=0)
+
+
+# --------------------------------------------------------------------------- #
+# "Not visible" loss on unmatched queries
+# --------------------------------------------------------------------------- #
+def test_unmatched_visibility_loss_and_prior():
+    from sleap_nn.training.detr.criterion import loss_keypoints
+
+    kp = DetrKeypointsConfig(part_names=["a", "b"], unmatched_vis_weight=0.5)
+    head = build_bbox_detr_head(DetrHeadConfig(**HEAD_CFG, keypoints=kp), in_channels=8)
+    torch.testing.assert_close(
+        head.keypoint_visibility_embed.bias,
+        torch.full((2,), -float(np.log(0.95 / 0.05))),
+    )
+    plain_head = build_bbox_detr_head(
+        DetrHeadConfig(
+            **HEAD_CFG, keypoints=DetrKeypointsConfig(part_names=["a", "b"])
+        ),
+        in_channels=8,
+    )
+    assert not torch.allclose(
+        plain_head.keypoint_visibility_embed.bias, head.keypoint_visibility_embed.bias
+    )
+
+    crit = build_set_criterion(DetrHeadConfig(dn_enabled=True, keypoints=kp))
+    assert crit.unmatched_vis_weight == 0.5
+    assert crit.weight_dict["loss_keypoint_vis_neg"] == 0.5
+    assert crit.weight_dict["loss_dn_keypoint_vis_neg"] == 0.5
+    logits = torch.tensor([[[2.0, -1.0], [0.0, 3.0]]], requires_grad=True)
+    outputs = {
+        "pred_logits": torch.zeros(1, 2, 2),
+        "pred_boxes": torch.tensor([[[0.5, 0.5, 0.2, 0.2], [0.2, 0.2, 0.1, 0.1]]]),
+        "pred_keypoints": torch.rand(1, 2, 2, 2),
+        "pred_keypoint_logits": logits,
+    }
+    target = {
+        "labels": torch.tensor([0]),
+        "boxes": torch.tensor([[0.5, 0.5, 0.2, 0.2]]),
+        "keypoints": torch.rand(1, 2, 2),
+        "keypoint_visible": torch.ones(1, 2),
+        "keypoint_weights": torch.ones(1, 2),
+    }
+    indices = [(torch.tensor([0]), torch.tensor([0]))]
+    out = loss_keypoints(crit, outputs, [target], indices, torch.tensor(2.0))
+    p = logits[0, 1].detach().sigmoid()
+    expected = ((p**2) * torch.nn.functional.softplus(logits[0, 1].detach())).sum() / 4
+    torch.testing.assert_close(out["loss_keypoint_vis_neg"], expected)
+    out["loss_keypoint_vis_neg"].backward()
+    assert logits.grad[0, 0].abs().sum() == 0 and logits.grad[0, 1].abs().sum() > 0
+    # Off by default: no key.
+    plain = build_set_criterion(
+        DetrHeadConfig(keypoints=DetrKeypointsConfig(part_names=["a", "b"]))
+    )
+    assert "loss_keypoint_vis_neg" not in loss_keypoints(
+        plain, outputs, [target], indices, torch.tensor(2.0)
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Saved configs from builds with options this release does not implement
+# --------------------------------------------------------------------------- #
+def _shipped_like_config():
+    """A full saved bbox_detr config with the shipped detector's option set."""
+    from sleap_nn.config.training_job_config import TrainingJobConfig
+
+    cfg = OmegaConf.structured(TrainingJobConfig())
+    hc = OmegaConf.structured(get_head_configs("bbox_detr"))
+    hc.bbox_detr.detr.update(
+        categories=["a"],
+        **{k: v for k, v in HEAD_CFG.items()},
+        num_select=6,
+        dca_gate=True,
+        dn_enabled=True,
+        iter_box_refine=True,
+        keypoints=DetrKeypointsConfig(
+            part_names=["a", "b"], pose_lqe=True, unmatched_vis_weight=0.5
+        ),
+    )
+    cfg.model_config.head_configs = hc
+    from sleap_nn.config.model_config import UNetConfig
+
+    cfg.model_config.backbone_config.unet = OmegaConf.structured(
+        UNetConfig(in_channels=1, output_stride=16)
+    )
+    plain = OmegaConf.create(OmegaConf.to_container(cfg))
+    detr = plain.model_config.head_configs.bbox_detr.detr
+    detr.egss_loss_coef = 0.0
+    detr.fsqi_p4_only = False
+    return plain
+
+
+def test_saved_config_with_unsupported_keys_off_loads(tiny_backbone, tmp_path, caplog):
+    from sleap_nn.config.training_job_config import verify_training_cfg
+    from sleap_nn.config.utils import load_saved_config
+    from sleap_nn.inference.loaders import _load_training_config
+    from sleap_nn.training.lightning_modules import LightningModel
+
+    saved = _shipped_like_config()
+    OmegaConf.save(saved, tmp_path / "training_config.yaml")
+    loaded, _ = _load_training_config(str(tmp_path))
+    assert loaded.model_config.head_configs.bbox_detr.detr.egss_loss_coef == 0.0
+    verified = verify_training_cfg(load_saved_config(tmp_path / "training_config.yaml"))
+    detr = verified.model_config.head_configs.bbox_detr.detr
+    assert "egss_loss_coef" not in detr and "fsqi_p4_only" not in detr
+    assert detr.iter_box_refine and detr.keypoints.unmatched_vis_weight == 0.5
+    module = LightningModel.get_lightning_model_from_config(verified)
+    head = module.model.detr
+    assert head.iter_box_refine and head.dn_enabled and head.pose_lqe_enabled
+    # A checkpoint of that model reloads strictly into one built from the
+    # plain saved config (the inference path, which never merges the schema).
+    from sleap_nn.architectures.model import Model
+
+    rebuilt = Model(
+        backbone_type="unet",
+        backbone_config=loaded.model_config.backbone_config.unet,
+        head_configs=loaded.model_config.head_configs.bbox_detr,
+        model_type="bbox_detr",
+    )
+    rebuilt.load_state_dict(module.model.state_dict(), strict=True)
+    # Pruned-ViT keys at their off value are accepted too.
+    from sleap_nn.config.model_config import check_unsupported_saved_keys
+
+    pre = OmegaConf.create(
+        {"model_config": {"backbone_config": {"pretrained": {"vit_mlp_dim": None}}}}
+    )
+    assert check_unsupported_saved_keys(pre) == [
+        "model_config.backbone_config.pretrained.vit_mlp_dim"
+    ]
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        ("model_config.head_configs.bbox_detr.detr.egss_loss_coef", 0.5),
+        ("model_config.head_configs.bbox_detr.detr.fsqi_p4_only", True),
+    ],
+)
+def test_saved_config_with_unsupported_keys_on_is_refused(tmp_path, path, value):
+    from sleap_nn.config.training_job_config import verify_training_cfg
+    from sleap_nn.inference.loaders import _load_training_config
+
+    saved = _shipped_like_config()
+    OmegaConf.update(saved, path, value)
+    key = path.rsplit(".", 1)[1]
+    with pytest.raises(ValueError, match=key):
+        verify_training_cfg(saved)
+    OmegaConf.save(saved, tmp_path / "training_config.yaml")
+    with pytest.raises(ValueError, match=key):
+        _load_training_config(str(tmp_path))
+    with pytest.raises(ValueError, match=key):
+        build_bbox_detr_head(
+            saved.model_config.head_configs.bbox_detr.detr, in_channels=8
+        )
+    pruned = OmegaConf.create(
+        {"model_config": {"backbone_config": {"pretrained": {"vit_num_heads": 3}}}}
+    )
+    from sleap_nn.config.model_config import check_unsupported_saved_keys
+
+    with pytest.raises(ValueError, match="vit_num_heads"):
+        check_unsupported_saved_keys(pruned)

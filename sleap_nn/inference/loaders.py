@@ -116,7 +116,12 @@ def _load_training_config(ckpt_dir: str) -> tuple["DictConfig", bool]:
     """
     p = Path(ckpt_dir)
     if (p / "training_config.yaml").exists():
-        return load_saved_config(p / "training_config.yaml"), False
+        from sleap_nn.config.model_config import check_unsupported_saved_keys
+
+        config = load_saved_config(p / "training_config.yaml")
+        # Options of other builds: ignored when off, refused when on.
+        check_unsupported_saved_keys(config)
+        return config, False
     if (p / "training_config.json").exists():
         return (
             TrainingJobConfig.load_sleap_config(
