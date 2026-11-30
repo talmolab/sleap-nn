@@ -349,3 +349,24 @@ def test_config_values_reproduce_the_former_fixed_rule():
             np.testing.assert_allclose(M, ref, rtol=1e-12, atol=1e-12)
             checked += 1
     assert checked > 200
+
+
+def test_dataset_refuses_unknown_oriented_crop_nodes(tmp_path):
+    from sleap_nn.data.topdown_warp import WarpCenteredInstanceDataset
+
+    labels, sk = _labels(tmp_path)
+    head = OmegaConf.structured(
+        CenteredInstanceConfMapsConfig(
+            part_names=list(sk.node_names), sigma=2.0, output_stride=4
+        )
+    )
+    with pytest.raises(ValueError, match="oriented_crop_posterior_indices: 'qq' match"):
+        WarpCenteredInstanceDataset(
+            labels=[labels],
+            crop_size=64,
+            confmap_head_config=head,
+            max_stride=16,
+            bbox_crop=BBoxCropSpec(aspect="square", padding=0.1),
+            gpu_confmaps=True,
+            oriented_crop=OrientedCropSpec.build([["f1", "f2"], "qq"], ["b0"]),
+        )

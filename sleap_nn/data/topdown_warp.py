@@ -52,6 +52,7 @@ from sleap_nn.architectures.prompt_adapter import (
     PromptSpec,
     augment_neighbor_prompt_keypoints,
     augment_prompt_keypoints,
+    check_named_points,
     resolve_named_points,
 )
 
@@ -243,8 +244,9 @@ def build_instance_table(
 
     Raises:
         ValueError: If ``bbox_source`` resolves to ``masks`` (not supported here),
-            ``crop_bbox_source`` / ``crop_bbox_fallback`` is unknown, or no instance
-            is left.
+            ``crop_bbox_source`` / ``crop_bbox_fallback`` is unknown, a
+            ``prompt_nodes`` / ``oriented_nodes`` entry matches no node of any
+            file's skeleton, or no instance is left.
     """
     if crop_bbox_source not in ("gt", "detector"):
         raise ValueError(
@@ -308,6 +310,15 @@ def build_instance_table(
             )
         )
     check_some_node_weighted(file_masks, labels_list)
+    file_skeletons = [labels.skeletons[0].node_names for labels in labels_list]
+    if use_prompt:
+        check_named_points(file_skeletons, prompt_nodes, "prompt_nodes")
+    if use_orient:
+        check_named_points(
+            file_skeletons,
+            [(n,) for n in oriented_nodes],
+            "oriented_crop_anterior_indices / oriented_crop_posterior_indices",
+        )
     for li, labels in enumerate(labels_list):
         sk_names = labels.skeletons[0].node_names
         src = np.array([sk_names.index(n) if n in sk_names else -1 for n in node_names])

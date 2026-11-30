@@ -124,6 +124,57 @@ def resolve_named_points(
     return out
 
 
+def check_named_points(
+    skeletons: Sequence[Sequence[str]],
+    entries: Sequence[Sequence[str]],
+    what: str,
+) -> None:
+    """Check named nodes against the training files' skeletons.
+
+    Each entry is a tuple of alternative names, matched as in
+    :func:`resolve_named_points`. An entry that matches no node of any skeleton
+    is an error (a typo would otherwise train with an empty prompt channel or
+    without oriented crops). An entry that only some skeletons have is allowed,
+    since files with different skeletons can train one model, and is logged: the
+    other files' instances get no point for it.
+
+    Args:
+        skeletons: Node names of each training file's skeleton.
+        entries: The configured entries, each a tuple of alternative names.
+        what: The config key(s) the entries come from, for the messages.
+
+    Raises:
+        ValueError: If an entry matches no node of any skeleton.
+    """
+    if not skeletons or not entries:
+        return
+    found = np.stack([resolve_named_points(sk, entries) >= 0 for sk in skeletons])
+
+    def label(alts: Sequence[str]) -> str:
+        return repr(alts[0]) if len(alts) == 1 else repr(list(alts))
+
+    missing = [label(entries[i]) for i in range(len(entries)) if not found[:, i].any()]
+    if missing:
+        known = sorted({n for sk in skeletons for n in sk})
+        raise ValueError(
+            f"{what}: {', '.join(missing)} match(es) no node of the training "
+            f"skeletons (nodes: {known}). Check the spelling, or give the node by "
+            "its index into the model's part_names."
+        )
+    partial = [
+        f"{label(entries[i])} ({int((~found[:, i]).sum())} of {len(skeletons)})"
+        for i in range(len(entries))
+        if not found[:, i].all()
+    ]
+    if partial:
+        from loguru import logger
+
+        logger.warning(
+            f"{what}: some training files have no node for {', '.join(partial)}; "
+            "their instances get no point for those entries."
+        )
+
+
 def gather_points(
     points: torch.Tensor, index: torch.Tensor, values: Optional[torch.Tensor] = None
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:

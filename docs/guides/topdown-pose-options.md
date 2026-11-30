@@ -53,6 +53,10 @@ model_config:
   doubling the channel count.
 - `model_config.backbone_config.pretrained.prompt_channels` must equal the number
   of channels drawn; a mismatch is an error at config load.
+- Training checks every `prompt_nodes` entry against the training files'
+  skeletons: an entry that matches no node of any file (a typo, for example) is an
+  error. An entry that only some files have is allowed, with a warning: the other
+  files' instances get an empty channel for it.
 
 Training draws the prompts from the ground truth and corrupts them like detector
 output (`prompt_dropout_p`, `prompt_kpt_drop_p`, the `prompt_jitter_*` keys,
@@ -93,6 +97,9 @@ data_config:
 - With no front group or no back point, or an axis shorter than
   `oriented_crop_min_trunk_ratio` x the box's longer side, the crop falls back to an
   axis-aligned square of `oriented_crop_fallback_scale` x the box's longer side.
+- The nodes are checked like `prompt_nodes`: a node that no training file has is
+  an error; one that only some files have is a warning, and those files'
+  instances use the remaining nodes (or the fallback).
 - Training uses the ground-truth points, jittered (`oriented_crop_kpt_jitter`),
   forces the fallback with probability `oriented_crop_fallback_p` (then rotating a
   full circle), and mirrors across the crop's axis. Validation samples carry the

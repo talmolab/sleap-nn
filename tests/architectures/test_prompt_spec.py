@@ -17,6 +17,7 @@ from sleap_nn.architectures.prompt_adapter import (
     SpatialPromptAdapter,
     augment_neighbor_prompt_keypoints,
     augment_prompt_keypoints,
+    check_named_points,
     normalize_prompt_mode,
     render_frame_neighbor_prompts,
     render_spatial_prompt,
@@ -514,3 +515,45 @@ def test_config_values_reproduce_the_former_line_channel():
     v[torch.rand(500, 4, generator=g) < 0.1] = 0.0
     got = render_spatial_prompt(k, v, (48, 64), sigma=6.0, edges=spec.edges)
     assert torch.equal(got[:, 4], _former_line_channel(k, v, (48, 64), 6.0))
+
+
+def test_check_named_points_rejects_names_no_skeleton_has():
+    from loguru import logger
+
+    skeletons = [["a", "b", "view/c"], ["a", "x"]]
+    # Exact names, "view/node" short names and alternatives all count.
+    check_named_points(skeletons, [("a",), ("c",), ("zz", "x")], "prompt_nodes")
+    with pytest.raises(ValueError, match=r"prompt_nodes: 'zz', \['yy', 'qq'\] match"):
+        check_named_points(skeletons, [("a",), ("zz",), ("yy", "qq")], "prompt_nodes")
+
+    # A name only some files have is allowed and logged.
+    messages = []
+    sink = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        check_named_points(skeletons, [("a",), ("b",)], "prompt_nodes")
+    finally:
+        logger.remove(sink)
+    assert any("'b' (1 of 2)" in m for m in messages)
+
+
+def test_warp_dataset_refuses_unknown_prompt_nodes(tmp_path: Path):
+    from sleap_nn.config.model_config import CenteredInstanceConfMapsConfig
+    from sleap_nn.data.instance_cropping import BBoxCropSpec
+    from sleap_nn.data.topdown_warp import WarpCenteredInstanceDataset
+
+    labels, sk = _two_instance_labels(tmp_path)
+    head = OmegaConf.structured(
+        CenteredInstanceConfMapsConfig(
+            part_names=list(sk.node_names), sigma=2.0, output_stride=4
+        )
+    )
+    with pytest.raises(ValueError, match="prompt_nodes: 'zz', 'yy' match"):
+        WarpCenteredInstanceDataset(
+            labels=[labels],
+            crop_size=64,
+            confmap_head_config=head,
+            max_stride=16,
+            bbox_crop=BBoxCropSpec(aspect="square", padding=0.5),
+            gpu_confmaps=True,
+            prompt_spec=PromptSpec.build(["a", "zz", "yy"]),
+        )
