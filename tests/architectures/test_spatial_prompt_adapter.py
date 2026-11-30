@@ -1100,3 +1100,53 @@ def test_prompt_channels_refused_without_a_patch_embedding_module(
     monkeypatch.setattr(PretrainedBackbone, "_hf_patch_embedding", lambda self: None)
     with pytest.raises(ValueError, match="no embeddings.patch_embeddings"):
         _make_prompted_model(_tiny_hf_vit_dir(tmp_path, "vit"))
+
+
+@pytest.mark.parametrize("family", ["clip", "siglip"])
+def test_prompted_onnx_export_keeps_the_prompt_input_on_hf_vit_families(
+    tmp_path: Path, family: str
+):
+    """The two-input export of a CLIP / SigLIP prompted model uses `prompt_maps`.
+
+    With the prompt dropped (the former patch-embedding lookup) the exporter
+    pruned the unused input although the metadata asks for it.
+    """
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+
+    from sleap_nn.export.exporters.onnx_exporter import export_to_onnx
+    from sleap_nn.export.wrappers.network import PromptedNetworkONNXWrapper
+
+    torch.manual_seed(3)
+    model = _make_prompted_model(_tiny_hf_vit_dir(tmp_path, family)).eval()
+    with torch.no_grad():
+        for p in model.backbone.prompt_adapter.parameters():
+            p.normal_(0.0, 0.1)
+    wrapper = PromptedNetworkONNXWrapper(
+        model, head_names=["CenteredInstanceConfmapsHead"]
+    ).eval()
+    path = export_to_onnx(
+        wrapper,
+        tmp_path / "model.onnx",
+        input_shape=(1, 3, 64, 64),
+        input_dtype=torch.float32,
+        output_names=["CenteredInstanceConfmapsHead"],
+        extra_inputs={"prompt_maps": ((1, 5, 64, 64), torch.float32)},
+        verify=True,
+    )
+    proto = onnx.load(path.as_posix())
+    assert [i.name for i in proto.graph.input] == ["image", "prompt_maps"]
+    sess = ort.InferenceSession(path.as_posix(), providers=["CPUExecutionProvider"])
+    image = np.random.default_rng(0).random((2, 3, 64, 64)).astype(np.float32)
+    zeros = np.zeros((2, 5, 64, 64), np.float32)
+    prompt = np.random.default_rng(1).random((2, 5, 64, 64)).astype(np.float32)
+    plain = sess.run(None, {"image": image, "prompt_maps": zeros})[0]
+    prompted = sess.run(None, {"image": image, "prompt_maps": prompt})[0]
+    assert np.abs(prompted - plain).max() > 1e-4
+    with torch.no_grad():
+        eager = wrapper(torch.from_numpy(image), torch.from_numpy(prompt))
+    if isinstance(eager, dict):
+        eager = eager["CenteredInstanceConfmapsHead"]
+    elif isinstance(eager, (tuple, list)):
+        eager = eager[0]
+    np.testing.assert_allclose(prompted, eager.numpy(), atol=1e-4, rtol=1e-4)

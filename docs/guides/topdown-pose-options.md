@@ -235,7 +235,15 @@ window, beta, stride, inputs, outputs, `thresholds_applied: false`). `--nodes` /
 `--node-prefix` slice the model first. `--opt-batch-size` / `--max-batch-size`
 shape the TensorRT profile of every input.
 
-TensorRT engines of these graphs are not tested in CI.
+The graph's peaks match `sleap-nn predict --integral_refinement
+window_soft_argmax` except on exact ties of a node's maximum: the graph takes
+the first maximum in row-major order, while the Python peak finder takes x and y
+from separate reductions, so with two tied maxima it can report the x of one and
+the y of the other.
+
+`sleap-nn predict` / `track` do not run this graph yet and refuse such an export
+directory; use it from your own runtime, or export without `--peak-refinement`
+to predict with sleap-nn. TensorRT engines of these graphs are not tested in CI.
 
 ## Upgrading configs written for earlier versions of these options
 

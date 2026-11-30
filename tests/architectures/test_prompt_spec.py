@@ -557,3 +557,34 @@ def test_warp_dataset_refuses_unknown_prompt_nodes(tmp_path: Path):
             gpu_confmaps=True,
             prompt_spec=PromptSpec.build(["a", "zz", "yy"]),
         )
+
+
+def test_no_keypoint_stage_1_is_logged():
+    """GT boxes or a keypoint-less box detector: one warning, then fallbacks."""
+    from loguru import logger
+
+    from sleap_nn.inference.predictor import _attach_keypoint_crop_options
+
+    pre = {
+        "prompt_mode": "keypoints",
+        "prompt_nodes": ["a", "b", "c", "d"],
+        "oriented_crop": True,
+        "oriented_crop_anterior_indices": ["a"],
+        "oriented_crop_posterior_indices": ["d"],
+    }
+    messages = []
+    sink = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        for detector in (None, SimpleNamespace(skeletons=[])):
+            layer = SimpleNamespace()
+            cfg = OmegaConf.create({"data_config": {"preprocessing": pre}})
+            _attach_keypoint_crop_options(layer, cfg, detector)
+            assert layer.prompt_spec is not None and layer.oriented_crop is not None
+        layer = SimpleNamespace()
+        plain = OmegaConf.create({"data_config": {"preprocessing": {}}})
+        _attach_keypoint_crop_options(layer, plain, None)
+    finally:
+        logger.remove(sink)
+    hits = [m for m in messages if "predicts no keypoints" in m]
+    assert len(hits) == 2
+    assert "axis-aligned fallback" in hits[0] and "prompt is empty" in hits[0]

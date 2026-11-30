@@ -694,6 +694,15 @@ def _attach_keypoint_crop_options(layer: TopDownLayer, cfg: Any, detector: Any) 
     names = list(skeletons[0].node_names) if skeletons else None
     if names is None:
         # No keypoint detector: every crop falls back / is drawn without a prompt.
+        effects = []
+        if oriented is not None:
+            effects.append("every crop uses the axis-aligned fallback")
+        if prompts is not None:
+            effects.append("every spatial prompt is empty")
+        logger.warning(
+            "Stage 1 predicts no keypoints (ground-truth boxes or a box detector "
+            f"without keypoints), so {' and '.join(effects)}."
+        )
         return
     if oriented is not None:
         idx = oriented.node_index(names)

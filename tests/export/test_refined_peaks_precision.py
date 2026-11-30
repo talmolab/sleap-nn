@@ -74,7 +74,36 @@ def test_typed_fp16_graph(tmp_path):
     typed = onnx.shape_inference.infer_shapes(onnx.load(str(typed_path)))
     elem = {v.name: v.type.tensor_type.elem_type for v in typed.graph.value_info}
     elem.update({v.name: v.type.tensor_type.elem_type for v in typed.graph.output})
+    elem.update({v.name: v.type.tensor_type.elem_type for v in typed.graph.input})
     fp16 = onnx.TensorProto.FLOAT16
+
+    # (ii) checked on the graph itself: each attention Softmax in the backbone
+    # is fed by exactly one logits MatMul a few elementwise ops upstream, and
+    # that MatMul computes in fp32 (fp32 inputs and output).
+    producer = {out: n for n in typed.graph.node for out in n.output}
+    softmaxes = [
+        n
+        for n in typed.graph.node
+        if n.op_type == "Softmax" and BACKBONE_SCOPE in _scope_path(n)
+    ]
+    assert len(softmaxes) == DEPTH
+    for sm in softmaxes:
+        frontier, matmuls = list(sm.input), []
+        for _ in range(4):  # scale, mask add, casts
+            nxt = []
+            for name in frontier:
+                node = producer.get(name)
+                if node is None:
+                    continue
+                if node.op_type == "MatMul":
+                    matmuls.append(node)
+                else:
+                    nxt.extend(node.input)
+            frontier = nxt
+        assert len(matmuls) == 1, [m.name for m in matmuls]
+        mm = matmuls[0]
+        types = [elem.get(t) for t in (*mm.input, *mm.output)]
+        assert types == [onnx.TensorProto.FLOAT] * 3, (mm.name, types)
     outside, inside_fp16 = [], 0
     for node in typed.graph.node:
         in_scope = BACKBONE_SCOPE in _scope_path(node)
@@ -108,11 +137,11 @@ def test_typed_fp16_graph(tmp_path):
     a = fp32.run(None, feed)
     b = half.run(None, feed)
     assert not any(np.isnan(x).any() for x in b)
-    np.testing.assert_allclose(b[1], a[1], atol=0.05)  # peak values
+    # Measured on this model: peaks within 2.4e-4 px (median 7.5e-5), peak
+    # values within 4.7e-5. The bounds leave about 20x headroom.
+    np.testing.assert_allclose(b[1], a[1], atol=1e-3)  # peak values
     err = np.abs(b[0] - a[0])
-    # A rough argmax can flip to a neighbouring cell under fp16 (a multi-pixel
-    # outlier); most peaks stay put.
-    assert np.median(err) < 0.5
+    assert err.max() < 5e-3 and np.median(err) < 1e-3
 
 
 def test_input_profiles_cover_every_input():
