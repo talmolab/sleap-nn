@@ -113,3 +113,89 @@ def test_an_engine_only_folder_off_cuda_gets_an_accurate_message(tmp_path):
     both = _folder(tmp_path, "both", NETWORK_ONLY, graphs=("model.onnx", "model.trt"))
     with pytest.raises(ValueError, match="--runtime onnx"):
         ExportedNetwork(both, runtime="tensorrt", device="cpu")
+
+
+# --------------------------------------------- prompt keys from the export's config
+
+
+def _prompt_export(tmp_path, monkeypatch, pretrained=None, preprocessing=None):
+    """A two-input (image + prompt) export whose metadata has no prompt keys.
+
+    ``ExportedNetwork`` then reads ``prompt_channels`` / ``prompt_sigma`` /
+    ``prompt_vis_power`` from the copied ``training_config.yaml``. The backend is
+    stubbed, so no ONNX runtime is needed.
+    """
+    import types
+
+    import yaml
+
+    import sleap_nn.inference.predictor as predictor_mod
+
+    monkeypatch.setattr(
+        predictor_mod,
+        "_build_export_backend",
+        lambda runtime, path, device: types.SimpleNamespace(
+            input_names=["image", "prompt_maps"]
+        ),
+    )
+    d = _folder(tmp_path, "prompted", NETWORK_ONLY)
+    cfg = yaml.safe_load((d / "training_config.yaml").read_text())
+    if pretrained is not None:
+        cfg["model_config"]["backbone_config"]["pretrained"] = pretrained
+    if preprocessing is not None:
+        cfg["data_config"]["preprocessing"].update(preprocessing)
+    (d / "training_config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    return d
+
+
+def test_prompt_keys_are_read_from_a_plain_export_config(tmp_path, monkeypatch):
+    from sleap_nn.inference.exported_network import ExportedNetwork
+
+    d = _prompt_export(
+        tmp_path,
+        monkeypatch,
+        pretrained={"prompt_channels": 5, "prompt_sigma": 12.5, "prompt_vis_power": 2},
+    )
+    net = ExportedNetwork(d, runtime="onnx", device="cpu")
+    assert net.prompt_channels == 5
+    assert net.prompt_sigma == pytest.approx(12.5)
+    assert net.prompt_vis_power == pytest.approx(2.0)
+
+
+def test_prompt_vis_power_falls_back_to_preprocessing(tmp_path, monkeypatch):
+    from sleap_nn.inference.exported_network import ExportedNetwork
+
+    d = _prompt_export(
+        tmp_path,
+        monkeypatch,
+        pretrained={"prompt_channels": 3},
+        preprocessing={"prompt_vis_power": 3.0},
+    )
+    net = ExportedNetwork(d, runtime="onnx", device="cpu")
+    assert net.prompt_channels == 3
+    assert net.prompt_sigma == pytest.approx(16.0)  # the default
+    assert net.prompt_vis_power == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize(
+    "pretrained",
+    [
+        {"prompt_channels": "${oc.env:SLEAP_TEST_EXPORT_SECRET}"},
+        {"prompt_channels": 5, "prompt_sigma": "${oc.env:SLEAP_TEST_EXPORT_SECRET}"},
+        {
+            "prompt_channels": 5,
+            "prompt_vis_power": "${oc.env:SLEAP_TEST_EXPORT_SECRET}",
+        },
+    ],
+    ids=["prompt_channels", "prompt_sigma", "prompt_vis_power"],
+)
+def test_export_config_interpolations_are_refused_not_resolved(
+    tmp_path, monkeypatch, pretrained
+):
+    """A shared export's ``${oc.env:...}`` is never evaluated (load_saved_config)."""
+    from sleap_nn.inference.exported_network import ExportedNetwork
+
+    monkeypatch.setenv("SLEAP_TEST_EXPORT_SECRET", "7")
+    d = _prompt_export(tmp_path, monkeypatch, pretrained=pretrained)
+    with pytest.raises(ValueError, match="disallowed OmegaConf interpolation"):
+        ExportedNetwork(d, runtime="onnx", device="cpu")
