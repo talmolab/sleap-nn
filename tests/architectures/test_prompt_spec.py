@@ -484,13 +484,13 @@ def _former_line_channel(kpts, vis, hw, sigma):
     valid = torch.isfinite(kpts).all(-1) & (vis > 0)
     w = torch.where(valid, vis.clamp(0, 1), torch.zeros_like(vis))
     xy = torch.where(valid[..., None], kpts, torch.zeros_like(kpts))
-    has_ears = valid[:, 1] & valid[:, 2]
+    has_mid_pair = valid[:, 1] & valid[:, 2]
     mid = 0.5 * (xy[:, 1] + xy[:, 2])
     a = torch.where(valid[:, 0, None], xy[:, 0], mid)
     a_w = torch.where(
         valid[:, 0],
         w[:, 0],
-        torch.where(has_ears, torch.minimum(w[:, 1], w[:, 2]), 0.0),
+        torch.where(has_mid_pair, torch.minimum(w[:, 1], w[:, 2]), 0.0),
     )
     w_line = torch.sqrt((a_w * w[:, 3]).clamp_min(0.0))
     ab = xy[:, 3] - a

@@ -243,9 +243,7 @@ edit loads strictly into the edited config.
 | `prompt_mode: kpt4` / `kpt4_nbr` | still read, as `keypoints` / `keypoints_neighbors`; add `prompt_nodes` and `prompt_edges` |
 | `prompt_role_nodes` (or no node list at all) | `prompt_nodes` (the four role nodes, in role order) and `prompt_edges` |
 | `oriented_crop: true` without node lists | add `oriented_crop_anterior_indices`, `oriented_crop_anterior_scales`, `oriented_crop_posterior_indices` |
-| `trainer_config.tail_losses` | `trainer_config.chain_losses` |
-| `tail_losses.tail_chains` | `chain_losses.keypoint_chains` |
-| `tail_losses.trunk_pairs` | `chain_losses.scale_pairs` |
+| the earlier chain-loss section, its chain list and its scale-pair list | `trainer_config.chain_losses`, `keypoint_chains` and `scale_pairs` |
 
 With the four former prompt roles on nodes `a`, `b`, `c`, `d` (in role order),
 these values reproduce the earlier channels and crops exactly:
@@ -259,9 +257,9 @@ data_config:
     oriented_crop_anterior_scales: [1.0, 1.3]
     oriented_crop_posterior_indices: [d]
 trainer_config:
-  chain_losses:          # formerly tail_losses
-    keypoint_chains: ... # formerly tail_chains
-    scale_pairs: ...     # formerly trunk_pairs
+  chain_losses:          # the earlier chain-loss section, renamed
+    keypoint_chains: ... # its chain list
+    scale_pairs: ...     # its scale-pair list
 ```
 
 Earlier configs that relied on the name lists to find their chains must list
