@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Dict, Iterable, Optional, Sequence, Tuple
 
 import torch
 from loguru import logger
@@ -878,32 +878,17 @@ def _export_tensorrt_onnx(
     profile = builder.create_optimization_profile()
     input_name = network.get_input(0).name
 
-    # A static ONNX dimension (a RoPE backbone's height/width, or a batch the
-    # torch.export fallback pinned) admits only its own value; a profile range
-    # across it fails the engine build.
-    min_shape, opt_shape, max_shape = _pin_static_dims(
-        tuple(network.get_input(0).shape), min_shape, opt_shape, max_shape
-    )
-    if verbose:
-        print(f"  Profile Min/Opt/Max: {min_shape} / {opt_shape} / {max_shape}")
-    profile.set_shape(input_name, min_shape, opt_shape, max_shape)
-    for idx in range(1, int(getattr(network, "num_inputs", 1) or 1)):
-        extra = network.get_input(idx)
-        extra_dims = tuple(extra.shape)
-        extra_c = (
-            int(extra_dims[1])
-            if len(extra_dims) >= 4 and int(extra_dims[1]) > 0
-            else min_shape[1]
-        )
-        e_min, e_opt, e_max = _pin_static_dims(
-            extra_dims,
-            (min_shape[0], extra_c, min_shape[2], min_shape[3]),
-            (opt_shape[0], extra_c, opt_shape[2], opt_shape[3]),
-            (max_shape[0], extra_c, max_shape[2], max_shape[3]),
-        )
+    inputs = [
+        (network.get_input(i).name, tuple(network.get_input(i).shape))
+        for i in range(int(getattr(network, "num_inputs", 1) or 1))
+    ]
+    for name, (lo, opt, hi) in input_profiles(
+        inputs, min_shape, opt_shape, max_shape
+    ).items():
         if verbose:
-            print(f"  Profile '{extra.name}' Min/Opt/Max: {e_min} / {e_opt} / {e_max}")
-        profile.set_shape(extra.name, e_min, e_opt, e_max)
+            which = "" if name == input_name else f" '{name}'"
+            print(f"  Profile{which} Min/Opt/Max: {lo} / {opt} / {hi}")
+        profile.set_shape(name, lo, opt, hi)
     config.add_optimization_profile(profile)
 
     # Build engine
@@ -923,6 +908,51 @@ def _export_tensorrt_onnx(
         print(f"  Engine size: {os.path.getsize(engine_path) / 1e6:.2f} MB")
 
     return engine_path
+
+
+def input_profiles(
+    inputs: Sequence[Tuple[str, Tuple[int, ...]]],
+    min_shape: Tuple[int, ...],
+    opt_shape: Tuple[int, ...],
+    max_shape: Tuple[int, ...],
+) -> Dict[str, Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]]]:
+    """The TensorRT optimization profile of every network input.
+
+    The first input (the image) takes ``min_shape`` / ``opt_shape`` /
+    ``max_shape``. Every other ``(B, C, H, W)`` input (e.g. ``prompt_maps``) takes
+    the same batch range and spatial size with its own channel count, so
+    ``--opt-batch-size`` / ``--max-batch-size`` apply to all inputs alike. A static
+    ONNX dimension (a RoPE backbone's height/width, or a batch the torch.export
+    fallback pinned) admits only its own value: the profile is clamped to it
+    (:func:`_pin_static_dims`).
+
+    Args:
+        inputs: ``(name, dims)`` of each network input, in order (``-1`` =
+            dynamic).
+        min_shape: The image input's requested minimum shape.
+        opt_shape: Its requested optimal shape.
+        max_shape: Its requested maximum shape.
+
+    Returns:
+        ``{name: (min, opt, max)}``.
+    """
+    out = {}
+    first, first_dims = inputs[0]
+    lo, opt, hi = _pin_static_dims(tuple(first_dims), min_shape, opt_shape, max_shape)
+    out[first] = (tuple(lo), tuple(opt), tuple(hi))
+    for name, dims in inputs[1:]:
+        dims = tuple(dims)
+        c = int(dims[1]) if len(dims) >= 4 and int(dims[1]) > 0 else lo[1]
+        out[name] = tuple(
+            tuple(x)
+            for x in _pin_static_dims(
+                dims,
+                (lo[0], c, lo[2], lo[3]),
+                (opt[0], c, opt[2], opt[3]),
+                (hi[0], c, hi[2], hi[3]),
+            )
+        )
+    return out
 
 
 def _platform_has_fast_fp16(trt, device: torch.device) -> bool:

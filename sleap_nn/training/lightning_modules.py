@@ -104,6 +104,42 @@ from sleap_nn.training.weight_transfer import (
 from sleap_nn.training.distillation import drop_distiller_keys
 from sleap_nn.training.coordinate_losses import build_coordinate_losses
 
+
+def _build_chain_losses(config, model):
+    """The experimental ``trainer_config.chain_losses`` suite, or ``None`` when off."""
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.select(config, "trainer_config.chain_losses", default=None)
+    if cfg is None:
+        return None
+    kwargs = OmegaConf.to_container(cfg, resolve=True)
+    if not any(
+        kwargs.get(k)
+        for k in (
+            "s2hand_enabled",
+            "blapose_enabled",
+            "trace_enabled",
+            "rspose_enabled",
+        )
+    ):
+        return None
+    from sleap_nn.training.chain_losses import ChainLossSuite
+
+    cm = config.model_config.head_configs.centered_instance.confmaps
+    stride = int(cm.output_stride)
+    return ChainLossSuite(
+        part_names=list(cm.part_names),
+        output_stride=stride,
+        feat_channels=int(model.backbone.decoder_stride_to_filters[stride]),
+        **kwargs,
+    )
+
+
+#: Prefix of the chain-loss suite's (training-only) weights in a ``state_dict``.
+CHAIN_LOSSES_PREFIX = "chain_losses."
+#: Checkpoint key the chain-loss suite's weights are saved under.
+CHAIN_LOSSES_CHECKPOINT_KEY = "chain_losses"
+
 #: ``trainer_config.optimizer_name`` -> optimizer class.
 OPTIMIZERS = {
     "Adam": torch.optim.Adam,
@@ -112,7 +148,7 @@ OPTIMIZERS = {
 }
 
 #: Model types whose training step consumes ``trainer_config.gram_anchoring``.
-GRAM_ANCHORING_MODEL_TYPES = ("bbox_detr",)
+GRAM_ANCHORING_MODEL_TYPES = ("bbox_detr", "centered_instance")
 
 MODEL_WEIGHTS = {
     "Swin_T_Weights": Swin_T_Weights,
@@ -153,13 +189,20 @@ def _bbox_crop_points_to_frame(points, batch: dict, i: int) -> np.ndarray:
     Args:
         points: ``(n_nodes, 2)`` keypoints in the model's (input-scaled) crop pixels.
         batch: A batch from a ``crop_mode="bbox"`` dataset (``crop_window``,
-            ``crop_scale``, ``input_scale``, ``eff_scale``).
+            ``crop_scale``, ``input_scale``, ``eff_scale``; an oriented crop's
+            ``crop_affine_inv`` is used instead of the window when present).
         i: Sample index in the batch.
     """
     from sleap_nn.data.instance_cropping import points_from_crop
 
     pts = torch.as_tensor(np.asarray(points), dtype=torch.float32)[None]
     pts = pts / float(batch["input_scale"][i])
+    if "crop_affine_inv" in batch:
+        from sleap_nn.data.oriented_crop import apply_affine_points
+
+        m_inv = batch["crop_affine_inv"][i].reshape(1, 2, 3).float().cpu()
+        frame = apply_affine_points(pts, m_inv)[0]
+        return (frame / float(batch["eff_scale"][i])).numpy()
     window = batch["crop_window"][i].reshape(1, 4).float().cpu()
     scale = batch["crop_scale"][i].reshape(1, 2).float().cpu()
     frame = points_from_crop(pts, window, scale)[0]
@@ -269,6 +312,9 @@ class LightningModel(L.LightningModule):
         # `trainer_config.distillation` (set by `attach_distillation`): adds the
         # teacher -> student loss to the supported training steps.
         self.distiller = None
+        # Experimental training-only chain-loss suite (`_build_chain_losses`); an
+        # instance attribute (not a class one) so the submodule set later is found.
+        self.chain_losses = None
         self.negative_loss_weight = negative_loss_weight
         self.init_from = init_from
         self.transfer_reports = []
@@ -503,6 +549,14 @@ class LightningModel(L.LightningModule):
         ``checkpoint["distillation"]``.
         """
         checkpoint[CHECKPOINT_HEADS_KEY] = model_head_channels(self)
+        # The chain-loss suite (TRACE head) is training-only: keep it out of
+        # `state_dict` so the checkpoint loads strictly into a plain model.
+        sd = checkpoint.get("state_dict", {})
+        own = {
+            k: sd.pop(k) for k in [k for k in sd if k.startswith(CHAIN_LOSSES_PREFIX)]
+        }
+        if own:
+            checkpoint[CHAIN_LOSSES_CHECKPOINT_KEY] = own
         if self.distiller is not None:
             # The projector is training-only: keep it out of `state_dict` so the
             # checkpoint loads strictly into a plain model.
@@ -603,6 +657,9 @@ class LightningModel(L.LightningModule):
         if model_type == "centered_instance":
             # Experimental `trainer_config.coordinate_losses` (None when unset).
             lightning_model.coord_losses = build_coordinate_losses(config)
+            lightning_model.chain_losses = _build_chain_losses(
+                config, lightning_model.model
+            )
             pre_vp = OmegaConf.select(
                 config, "data_config.preprocessing.prompt_vis_power", default=None
             )
@@ -615,6 +672,11 @@ class LightningModel(L.LightningModule):
                 lightning_model._prompt_vis_power = float(bb_vp)
             elif pre_vp is not None:
                 lightning_model._prompt_vis_power = float(pre_vp)
+            from sleap_nn.architectures.prompt_adapter import PromptSpec
+
+            lightning_model.prompt_spec = PromptSpec.from_preprocessing(
+                OmegaConf.select(config, "data_config.preprocessing", default=None)
+            )
 
         lightning_model.confmap_fg_bg_diagnostics = OmegaConf.select(
             config, "trainer_config.confmap_fg_bg_diagnostics", default=None
@@ -695,10 +757,38 @@ class LightningModel(L.LightningModule):
         dropped.
         """
         self._restore_online_weights(checkpoint)
+        self._restore_chain_losses(checkpoint)
         if self.distiller is not None:
             self.distiller.restore_state(checkpoint, prefix_root="distiller.")
         else:
             drop_distiller_keys(checkpoint)
+
+    def _restore_chain_losses(self, checkpoint: Dict[str, Any]) -> None:
+        """Put the chain-loss weights where this module expects them.
+
+        Moves ``chain_losses.*`` out of ``state_dict``, and also any key saved
+        under another top-level name that is not one of this module's own
+        (``<name>.<chain-loss suite key>``, a checkpoint written before the
+        suite had its current name): the suite's keys are recognized by their
+        structure, not by a list of old names. A module with the suite gets them
+        back (or its own fresh ones), one without (inference) none.
+        """
+        from sleap_nn.training.chain_losses import CHAIN_LOSS_STATE_PREFIXES
+
+        sd = checkpoint.setdefault("state_dict", {})
+        saved = dict(checkpoint.get(CHAIN_LOSSES_CHECKPOINT_KEY) or {})
+        own = set(self._modules)
+        for k in list(sd):
+            top, _, rest = k.partition(".")
+            if top == CHAIN_LOSSES_PREFIX[:-1]:
+                saved[k] = sd.pop(k)
+            elif top not in own and rest.startswith(CHAIN_LOSS_STATE_PREFIXES):
+                saved[CHAIN_LOSSES_PREFIX + rest] = sd.pop(k)
+        if self.chain_losses is not None:
+            for k, v in self.chain_losses.state_dict(
+                prefix=CHAIN_LOSSES_PREFIX
+            ).items():
+                sd[k] = saved.get(k, v)
 
     def _restore_online_weights(self, checkpoint: Dict[str, Any]) -> None:
         """Load an EMA checkpoint's online weights when resuming without EMA."""
@@ -1438,14 +1528,26 @@ class LightningModel(L.LightningModule):
     def _forward_train(
         self, X: torch.Tensor, prompt: Optional[torch.Tensor] = None
     ) -> Tuple[Dict[str, torch.Tensor], Optional[Dict[str, Any]]]:
-        """Head outputs for a training step, plus the backbone's while distilling."""
+        """Head outputs for a training step, plus the backbone's when needed.
+
+        The backbone outputs are returned while distilling, Gram anchoring or
+        training a loss that reads decoder features (`_needs_backbone_outputs`).
+        """
+        need = self.distiller is not None or self._needs_backbone_outputs()
         if prompt is not None:
-            if self.distiller is None:
+            if not need:
                 return self.model(X, prompt=prompt), None
             return self.model(X, return_backbone_outputs=True, prompt=prompt)
-        if self.distiller is None:
+        if not need:
             return self.model(X), None
         return self.model(X, return_backbone_outputs=True)
+
+    def _needs_backbone_outputs(self) -> bool:
+        """Whether a training term other than distillation reads backbone outputs."""
+        chain = self.chain_losses
+        return self.gram_anchor is not None or bool(
+            chain is not None and chain.trace_enabled
+        )
 
     def _with_distillation(
         self,
@@ -2260,7 +2362,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         # Epoch-end eval decodes like `sleap-nn predict` does by default: DARK,
         # blurred with the head's training sigma (it used grid peaks before).
         self.instance_peaks_inf_layer = FindInstancePeaks(
-            torch_model=self.forward,
+            torch_model=self._forward_confmaps,
             peak_threshold=0.2,
             return_confmaps=True,
             output_stride=self.head_configs.centered_instance.confmaps.output_stride,
@@ -2271,6 +2373,13 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         self.node_names = self.head_configs.centered_instance.confmaps.part_names
         self._prompt_vis_power = float(
             getattr(self.model.backbone, "prompt_vis_power", 1.0) or 1.0
+        )
+        cm_cfg = self.head_configs.centered_instance.confmaps
+        self._probpose_loss_weight = float(
+            getattr(cm_cfg, "probpose_loss_weight", 0.002) or 0.0
+        )
+        self._probpose_eoks_loss_weight = float(
+            getattr(cm_cfg, "probpose_eoks_loss_weight", 0.002) or 0.0
         )
         # Experimental coordinate losses (`sleap_nn.training.coordinate_losses`),
         # set from `trainer_config.coordinate_losses` by
@@ -2336,9 +2445,23 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             prompt = img[:, -prompt_ch:].float()
             img = img[:, :-prompt_ch]
         img = normalize_on_gpu(img)
-        if prompt is not None:
-            return self.model(img, prompt=prompt)["CenteredInstanceConfmapsHead"]
-        return self.model(img)["CenteredInstanceConfmapsHead"]
+        outputs = (
+            self.model(img, prompt=prompt) if prompt is not None else self.model(img)
+        )
+        if "ProbPoseHead" in outputs:
+            # The inference layer reads the ProbPose probabilities too.
+            return outputs
+        return outputs["CenteredInstanceConfmapsHead"]
+
+    def _forward_confmaps(self, img, prompt: Optional[torch.Tensor] = None):
+        """:meth:`forward`'s confidence maps only (for the epoch-end decoder)."""
+        out = self.forward(img, prompt=prompt)
+        if isinstance(out, dict):
+            return out["CenteredInstanceConfmapsHead"]
+        return out
+
+    #: Spatial prompt channels (set from the config by the training factory).
+    prompt_spec = None
 
     def _prompt_from_batch(
         self, batch: Dict, X: torch.Tensor
@@ -2347,24 +2470,49 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         prompt_ch = int(getattr(self.model.backbone, "prompt_channels", 0) or 0)
         if prompt_ch <= 0 or "prompt_kpts" not in batch:
             return None
-        from sleap_nn.architectures.prompt_adapter import render_spatial_prompt
+        from sleap_nn.architectures.prompt_adapter import (
+            render_spatial_prompt,
+            render_spatial_prompt_with_neighbors,
+        )
 
-        sigma = float(getattr(self.model.backbone, "prompt_sigma", 16.0) or 16.0)
-        vis = batch.get("prompt_vis")
-        if vis is not None:
-            vis = vis.to(device=X.device, dtype=torch.float32)
-            vis_power = float(
-                getattr(self, "_prompt_vis_power", None)
-                or getattr(self.model.backbone, "prompt_vis_power", 1.0)
-                or 1.0
+        spec = self.prompt_spec
+        if spec is None:
+            raise ValueError(
+                "The batch carries prompt points but the module has no prompt "
+                "settings (data_config.preprocessing.prompt_mode / prompt_nodes)."
             )
-            if vis_power != 1.0:
-                vis = vis.clamp(0.0, 1.0).pow(vis_power)
+        sigma = float(getattr(self.model.backbone, "prompt_sigma", 16.0) or 16.0)
+        vis_power = float(
+            getattr(self, "_prompt_vis_power", None)
+            or getattr(self.model.backbone, "prompt_vis_power", 1.0)
+            or 1.0
+        )
+
+        def weights(key):
+            v = batch.get(key)
+            if v is None:
+                return None
+            v = v.to(device=X.device, dtype=torch.float32)
+            return v.clamp(0.0, 1.0).pow(vis_power) if vis_power != 1.0 else v
+
+        kpts = batch["prompt_kpts"].to(device=X.device)
+        if spec.neighbors:
+            nk = batch.get("neighbor_prompt_kpts")
+            return render_spatial_prompt_with_neighbors(
+                kpts,
+                weights("prompt_vis"),
+                nk.to(device=X.device) if nk is not None else None,
+                weights("neighbor_prompt_vis"),
+                tuple(X.shape[-2:]),
+                sigma=sigma,
+                edges=spec.edges,
+            )
         return render_spatial_prompt(
-            batch["prompt_kpts"].to(device=X.device),
-            vis,
+            kpts,
+            weights("prompt_vis"),
             tuple(X.shape[-2:]),
             sigma=sigma,
+            edges=spec.edges,
         )
 
     def _confmap_targets(self, batch, X):
@@ -2394,6 +2542,107 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             sync_dist=True,
         )
         return term
+
+    def _log_epoch(self, key: str, value: torch.Tensor) -> None:
+        self.log(
+            key, value, prog_bar=False, on_step=False, on_epoch=True, sync_dist=True
+        )
+
+    def _probpose_terms(self, outputs, batch, X, y_preds, stage: str, total=None):
+        """ProbPose BCE and expected-OKS losses (experimental; logged per epoch).
+
+        Returns ``total`` (default 0) plus the weighted terms, added one by one.
+        When the batch lacks the targets, the heads' outputs still enter the sum
+        times zero, so every parameter gets a (zero) gradient, as DDP without
+        ``find_unused_parameters`` requires.
+        """
+        from sleap_nn.architectures.probpose import (
+            compute_eoks_loss,
+            compute_probpose_loss,
+        )
+
+        if total is None:
+            total = y_preds.new_zeros(())
+        if "ProbPoseHead" in outputs:
+            logits = outputs["ProbPoseHead"]
+            if "probpose_targets" in batch:
+                pp_loss, metrics = compute_probpose_loss(
+                    logits, batch["probpose_targets"], batch["probpose_mask"]
+                )
+                self._log_epoch(f"{stage}/probpose_loss", pp_loss)
+                self._log_epoch(f"{stage}/probpose_in_crop_acc", metrics["in_crop_acc"])
+                if stage == "val":
+                    self._log_epoch("val/probpose_oob_bce", metrics["oob_bce"])
+                total = total + self._probpose_loss_weight * pp_loss
+            else:
+                total = total + logits.float().sum() * 0.0
+        if "ProbPoseEOKS" in outputs:
+            eoks = outputs["ProbPoseEOKS"]
+            if "instance" in batch:
+                nw = self._get_node_weights(batch, y_preds.shape[1], y_preds.device)
+                eoks_loss, metrics = compute_eoks_loss(
+                    eoks,
+                    y_preds,
+                    batch["instance"],
+                    nw,
+                    tuple(X.shape[-2:]),
+                    output_stride=int(
+                        self.head_configs.centered_instance.confmaps.output_stride
+                    ),
+                )
+                self._log_epoch(f"{stage}/eoks_loss", eoks_loss)
+                if stage == "val":
+                    self._log_epoch("val/eoks_mae", metrics["eoks_mae"])
+                total = total + self._probpose_eoks_loss_weight * eoks_loss
+            else:
+                total = total + eoks.float().sum() * 0.0
+        return total
+
+    def _extra_train_terms(
+        self, total, outputs, backbone_outputs, batch, X, y, y_preds
+    ):
+        """``total`` plus the experimental training terms (each absent when off).
+
+        ProbPose / expected-OKS (:meth:`_probpose_terms`), the chain losses and
+        Gram anchoring of a pretrained ViT encoder (``train/gram_loss``,
+        ``train/gram_raw``), added one by one in that order.
+        """
+        total = self._probpose_terms(outputs, batch, X, y_preds, "train", total)
+        if self.chain_losses is not None and "instance" in batch:
+            from sleap_nn.architectures.model import _feature_at_stride
+
+            dec_feat = None
+            if backbone_outputs is not None and self.chain_losses.trace_enabled:
+                dec_feat = _feature_at_stride(
+                    backbone_outputs,
+                    int(self.head_configs.centered_instance.confmaps.output_stride),
+                )
+            chain_total, chain_logs = self.chain_losses(
+                y_preds=y_preds,
+                y_gt=y,
+                gt_kpts=batch["instance"],
+                node_weights=self._get_node_weights(
+                    batch, y_preds.shape[1], y_preds.device
+                ),
+                crop_hw=tuple(X.shape[-2:]),
+                decoder_feat=dec_feat,
+            )
+            total = total + chain_total
+            for key, value in chain_logs.items():
+                self._log_epoch(f"train/{key}", value)
+        if self.gram_anchor is not None and backbone_outputs is not None:
+            last_tap = backbone_outputs.get("last_tap", None)
+            if last_tap is not None:
+                gram_raw = self.gram_anchor.compute_loss(
+                    last_tap,
+                    X,
+                    normalize_fn=getattr(self.model.backbone, "_normalize", None),
+                )
+                gram_loss = self.gram_anchor.weight * gram_raw
+                total = total + gram_loss
+                self._log_epoch("train/gram_loss", gram_loss.detach())
+                self._log_epoch("train/gram_raw", gram_raw.detach())
+        return total
 
     def _decoded_step(self, batch, stage: str) -> torch.Tensor:
         """Train/val step of the latent-point head (``coordinate_losses.decoded``).
@@ -2462,6 +2711,9 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         # Accumulate for epoch-averaged loss (logged in on_train_epoch_end)
         self._accumulate_loss(loss)
         total = self._with_distillation(loss, X, outputs, backbone_outputs, batch)
+        total = self._extra_train_terms(
+            total, outputs, backbone_outputs, batch, X, y, y_preds
+        )
         if coord is not None:
             # `loss` / `train/loss` stay the confmap loss; the term is added here.
             total = total + coord.weight * self._coordinate_term(
@@ -2480,9 +2732,12 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         X = normalize_on_gpu(X)
         prompt = self._prompt_from_batch(batch, X)
 
-        y_preds = (
+        val_outputs = (
             self.model(X, prompt=prompt) if prompt is not None else self.model(X)
-        )["CenteredInstanceConfmapsHead"]
+        )
+        y_preds = val_outputs["CenteredInstanceConfmapsHead"]
+        if "ProbPoseHead" in val_outputs:
+            self._probpose_terms(val_outputs, batch, X, y_preds, "val")
         if coord is not None:
             # Logged only: val/loss stays the confmap loss.
             self._coordinate_term(y_preds, batch, "val")

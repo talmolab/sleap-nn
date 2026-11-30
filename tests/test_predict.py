@@ -1548,3 +1548,43 @@ def test_video_index_output_path(
     # Clean up
     for f in output_files:
         f.unlink()
+
+
+def test_run_inference_with_a_probpose_centered_instance_model(
+    minimal_instance, minimal_instance_centered_instance_ckpt, tmp_path
+):
+    """The legacy pipeline (`sleap-nn track`) decodes a ProbPose model's confmaps.
+
+    Its forward returns the head outputs as a dict; the pipeline used to call
+    `.detach()` on it.
+    """
+    import shutil
+    import warnings
+
+    import lightning as L
+
+    from sleap_nn.training.lightning_modules import LightningModel
+
+    run_dir = tmp_path / "run"
+    shutil.copytree(minimal_instance_centered_instance_ckpt, run_dir)
+    cfg = OmegaConf.load(run_dir / "training_config.yaml")
+    cfg.model_config.head_configs.centered_instance.confmaps.probpose_head = True
+    OmegaConf.save(cfg, run_dir / "training_config.yaml")
+    lm = LightningModel.get_lightning_model_from_config(cfg).eval()
+    torch.save(
+        {"state_dict": lm.state_dict(), "pytorch-lightning_version": L.__version__},
+        run_dir / "best.ckpt",
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        labels = run_inference(
+            model_paths=[run_dir.as_posix()],
+            data_path=minimal_instance.as_posix(),
+            make_labels=True,
+            peak_threshold=0.0,
+            device="cpu",
+            output_path=f"{tmp_path}/out.slp",
+            integral_refinement=None,
+        )
+    assert len(labels) == 1 and len(labels[0].instances) == 2
+    assert labels[0].instances[0].numpy().shape == (2, 2)

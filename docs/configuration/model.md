@@ -720,6 +720,12 @@ External HuggingFace / timm backbone (`backbone_config.pretrained`). See the
 | `detail_channels` | list[int] | `null` | Detail-stem channels at strides 2, 4, 8 (exactly three). `null` = `[32, 64, 128]` |
 | `vit_decoder` | str | `unet` | Plain ViT: `unet` (`vit_neck` pyramid + UNet decoder), or a ViTPose-style direct decoder on the last tap: `classic` (deconv 4×4/s2 + BN + ReLU blocks down to `output_stride`) or `simple` (ReLU + bilinear upsampling, no parameters; the heads' output conv becomes 3×3, as in ViTPose). The direct decoders take one tap and ignore `vit_neck`, `neck_channels`, `detail_stem`; `max_stride` need only be a multiple of `token_stride` |
 | `vit_decoder_channels` | int | `256` | Channels of the `classic` deconv blocks |
+| `vit_decoder_norm` | str | `batch` | **Experimental**, `classic`: `batch` or `group` normalization (see [Top-down pose options](../guides/topdown-pose-options.md#vit-decoder-options)) |
+| `vit_decoder_upsample` | str | `deconv` | **Experimental**, `classic`: `deconv` or `pixelshuffle` |
+| `vit_decoder_pepa_tcsu` | bool | `false` | **Experimental**, `classic`: zero-initialized learned-offset upsampler |
+| `vit_detail_skip` | bool | `false` | **Experimental**, direct decoder with `output_stride: 4`: zero-initialized convolutional skip from the input (`vit_detail_skip_channels` (64), `vit_detail_skip_strip`, `vit_detail_skip_anchor_gate`) |
+| `prompt_channels` | int | `0` | **Experimental.** Input channels of the zero-initialized spatial prompt adapter; must match the data config's prompt settings (see [Spatial prompts](../guides/topdown-pose-options.md#spatial-prompts)) |
+| `prompt_sigma` / `prompt_vis_power` | float | `16.0` / `1.0` | Prompt map width at inference, and the power applied to detector visibilities |
 | `vit_final_norm` | bool | `null` | Plain ViT: normalize a last-layer tap with the encoder's own pretrained final norm instead of a fresh LayerNorm. `null` = on for `classic`/`simple`, off for `unet` |
 
 ### single_instance.confmaps
@@ -780,6 +786,12 @@ For pose estimation on cropped instances (top-down stage 2).
 | `sigma` | float | `5.0` | Gaussian spread in pixels |
 | `output_stride` | int | `1` | Output resolution divisor |
 | `loss_weight` | float | `1.0` | Loss weighting |
+| `probpose_head` | bool | `false` | **Experimental.** ProbPose head: per node, in crop / labelled / outside the crop (see [Top-down pose options](../guides/topdown-pose-options.md#probpose-head)) |
+| `probpose_loss_weight` | float | `0.002` | Weight of its loss |
+| `probpose_eoks_head` | bool | `false` | **Experimental.** Also predict each crop's expected OKS |
+| `probpose_eoks_loss_weight` | float | `0.002` | Weight of its loss |
+| `cosine_head` | bool | `false` | **Experimental.** Cosine-similarity output convolution |
+| `cosine_scale` | float | `1.5` | Its scale |
 
 ```yaml
 head_configs:

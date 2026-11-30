@@ -323,9 +323,22 @@ class CenteredInstanceLayer(InferenceLayer):
         peaks_BIN2 = peaks.unsqueeze(1)
         vals_BIN = vals.unsqueeze(1)
 
+        # Experimental ProbPose head: per-node probabilities, and (with
+        # `probpose_threshold > 0`) points it calls not in the crop are dropped.
+        pred_probpose = None
+        if isinstance(raw_out, dict) and "ProbPoseHead" in raw_out:
+            pp_logits = raw_out["ProbPoseHead"].detach().float()
+            pred_probpose = torch.sigmoid(pp_logits).unsqueeze(1)  # (B, 1, N, 3)
+            pp_thr = float(self.postprocess_config.probpose_threshold or 0.0)
+            if pp_thr > 0.0:
+                absent = pred_probpose[..., 0] < pp_thr  # (B, 1, N)
+                peaks_BIN2 = peaks_BIN2.masked_fill(absent.unsqueeze(-1), float("nan"))
+                vals_BIN = vals_BIN.masked_fill(absent, float("nan"))
+
         outputs = Outputs(
             pred_keypoints=peaks_BIN2,
             pred_peak_values=vals_BIN,
+            pred_probpose=pred_probpose,
             preprocess_info=info,
         )
         if self.postprocess_config.return_confmaps and confmaps is not None:

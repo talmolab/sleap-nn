@@ -536,6 +536,29 @@ def _check_decoded_compatible(config: DictConfig) -> None:
             "term's head predicts latent points; set "
             "visualize_preds_during_training: false."
         )
+    # The decoded step computes only the decoded term from the image alone, so
+    # these options would get no loss and no gradient (and DDP would fail on
+    # their unused parameters).
+    confmaps = "model_config.head_configs.centered_instance.confmaps"
+    unsupported = [
+        key
+        for key in (f"{confmaps}.probpose_head", f"{confmaps}.probpose_eoks_head")
+        if sel(key, False)
+    ]
+    if any(
+        sel(f"trainer_config.chain_losses.{k}_enabled", False)
+        for k in ("s2hand", "blapose", "trace", "rspose")
+    ):
+        unsupported.append("trainer_config.chain_losses")
+    if sel("trainer_config.gram_anchoring.enabled", False):
+        unsupported.append("trainer_config.gram_anchoring")
+    if sel("data_config.preprocessing.prompt_mode"):
+        unsupported.append("data_config.preprocessing.prompt_mode")
+    if unsupported:
+        _refuse(
+            "the decoded term trains from the decoded coordinates alone and cannot "
+            f"be combined with {', '.join(unsupported)}; turn them off."
+        )
     monitor = str(sel("trainer_config.model_ckpt.monitor", "val/loss") or "")
     parts = monitor.split("/")
     if len(parts) >= 3 and parts[0] == "val" and parts[-1] == "loss":

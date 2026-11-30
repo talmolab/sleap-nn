@@ -269,6 +269,8 @@ def find_global_peaks(
     refinement: Optional[str] = None,
     integral_patch_size: int = 5,
     dark_blur_sigma: float = 1.0,
+    window: int = 5,
+    beta: float = 8.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Find global peaks with optional refinement.
 
@@ -279,11 +281,18 @@ def find_global_peaks(
             ``"integral"`` runs sub-pixel integral refinement on a small patch
             around each peak; ``"local"`` moves each peak a quarter pixel towards
             its higher neighbor along each axis (:func:`quarter_offset_refinement`);
-            ``"dark"`` runs DARK (:func:`dark_refinement`). ``"auto"`` is not
+            ``"dark"`` runs DARK (:func:`dark_refinement`);
+            ``"window_soft_argmax"`` runs a local soft-argmax over a ``window``
+            neighborhood of each peak (:func:`window_soft_argmax_refinement`;
+            static shapes, exportable). ``"auto"`` is not
             accepted here: resolve it first with :func:`resolve_refinement`.
         integral_patch_size: Side length of the refinement patch.
         dark_blur_sigma: Std (confmap pixels) of the DARK modulation blur; set
             it to the head's training ``sigma``.
+        window: Odd window side length for ``refinement="window_soft_argmax"``
+            (default ``5``, radius 2).
+        beta: Softmax inverse temperature ``1 / tau`` for
+            ``refinement="window_soft_argmax"`` (default ``8.0``, i.e. ``tau=0.125``).
 
     Returns:
         ``(peak_points, peak_vals)`` as in :func:`find_global_peaks_rough`.
@@ -293,14 +302,23 @@ def find_global_peaks(
     """
     if refinement == "none":
         refinement = None
-    if refinement not in (None, "integral", "local", "dark"):
+    if refinement not in (None, "integral", "local", "dark", "window_soft_argmax"):
         raise ValueError(
             f"Unknown peak refinement {refinement!r}; expected one of "
-            "None, 'none', 'integral', 'local' or 'dark'."
+            "None, 'none', 'integral', 'local', 'dark' or 'window_soft_argmax'."
         )
     rough_peaks, peak_vals = find_global_peaks_rough(cms, threshold=threshold)
 
-    if refinement is None or torch.isnan(rough_peaks).all():
+    if refinement is None:
+        return rough_peaks, peak_vals
+    if refinement == "window_soft_argmax":
+        # Ahead of the data-dependent `isnan().all()` guard, so the graph stays
+        # static (exportable).
+        return (
+            window_soft_argmax_refinement(cms, rough_peaks, window=window, beta=beta),
+            peak_vals,
+        )
+    if torch.isnan(rough_peaks).all():
         return rough_peaks, peak_vals
     if refinement == "local":
         return quarter_offset_refinement(cms, rough_peaks), peak_vals
@@ -334,10 +352,10 @@ def find_global_peaks(
 
 
 #: User-facing refinement names. ``"auto"`` resolves per peak finder.
-REFINEMENT_METHODS = ("auto", "dark", "integral", "local", "none")
+REFINEMENT_METHODS = ("auto", "dark", "integral", "local", "window_soft_argmax", "none")
 
 #: Refinements that need one peak per channel (global peaks).
-GLOBAL_PEAK_REFINEMENTS = ("dark", "local")
+GLOBAL_PEAK_REFINEMENTS = ("dark", "local", "window_soft_argmax")
 
 
 def resolve_refinement(
@@ -514,6 +532,85 @@ def dark_refinement(
     offsets = torch.stack([off_x, off_y], dim=-1)
     offsets = torch.where(ok[..., None], offsets, torch.zeros_like(offsets))
     return rough_peaks + offsets.clamp(-1.0, 1.0)
+
+
+def window_soft_argmax_refinement(
+    cms: torch.Tensor,
+    rough_peaks: torch.Tensor,
+    window: int = 5,
+    beta: float = 8.0,
+) -> torch.Tensor:
+    """Refine global peaks with a local (windowed) soft-argmax.
+
+    Each integer rough peak moves to the expectation of ``softmax(beta * cm)``
+    over the ``window x window`` neighborhood centered on it. Pixels outside the
+    map get ``-1e9`` (zero weight), so the window is one-sided at the border and
+    a peak there is biased inward: a sigma-1.5 Gaussian centred on a corner
+    refines to about ``(0.2, 0.2)`` confidence-map pixels (about 0.8 px at
+    stride 4). ``beta`` is fixed, so the refinement depends on the map's scale:
+    a map whose peak is well above 1 makes the softmax nearly one-hot, and the
+    peak stays on the grid. Static shapes only (no ``nonzero`` or
+    data-dependent control flow), so it exports to ONNX at opset 17.
+
+    Args:
+        cms: ``(samples, channels, height, width)`` confidence maps.
+        rough_peaks: ``(samples, channels, 2)`` integer-valued ``(x, y)`` grid
+            peaks from :func:`find_global_peaks_rough` (NaN for missing).
+        window: Odd window side length >= 3 (default ``5``, radius 2).
+        beta: Softmax inverse temperature ``1 / tau`` (default ``8.0``).
+
+    Returns:
+        ``(samples, channels, 2)`` refined ``(x, y)`` peaks (NaN preserved).
+    """
+    k = int(window)
+    if k < 3 or k % 2 == 0:
+        raise ValueError(f"window must be an odd integer >= 3, got {window}.")
+    radius = (k - 1) // 2
+    samples, channels, height, width = cms.shape
+    flat = cms.to(torch.float32).reshape(samples, channels, height * width)
+
+    peaks_int = torch.nan_to_num(rough_peaks, nan=0.0).to(torch.long)
+    px = peaks_int[..., 0]  # (S, C)
+    py = peaks_int[..., 1]  # (S, C)
+
+    offs = torch.arange(-radius, radius + 1, device=cms.device, dtype=torch.long)
+    ys_raw = py.unsqueeze(-1) + offs  # (S, C, k)
+    xs_raw = px.unsqueeze(-1) + offs  # (S, C, k)
+
+    valid_y = (ys_raw >= 0) & (ys_raw < height)
+    valid_x = (xs_raw >= 0) & (xs_raw < width)
+    valid_2d = (valid_y.unsqueeze(-1) & valid_x.unsqueeze(-2)).reshape(
+        samples, channels, k * k
+    )
+
+    ys = ys_raw.clamp(0, height - 1)
+    xs = xs_raw.clamp(0, width - 1)
+    idx = (ys.unsqueeze(-1) * width + xs.unsqueeze(-2)).reshape(
+        samples, channels, k * k
+    )
+    patch = torch.gather(flat, 2, idx)  # (S, C, k*k)
+
+    logits = torch.where(valid_2d, patch * float(beta), torch.full_like(patch, -1e9))
+    probs = torch.softmax(logits, dim=-1)
+
+    dx_grid = (
+        (xs - px.unsqueeze(-1))
+        .unsqueeze(-2)
+        .expand(samples, channels, k, k)
+        .reshape(samples, channels, k * k)
+        .to(torch.float32)
+    )
+    dy_grid = (
+        (ys - py.unsqueeze(-1))
+        .unsqueeze(-1)
+        .expand(samples, channels, k, k)
+        .reshape(samples, channels, k * k)
+        .to(torch.float32)
+    )
+    x_hat = px.to(torch.float32) + (probs * dx_grid).sum(dim=-1)
+    y_hat = py.to(torch.float32) + (probs * dy_grid).sum(dim=-1)
+    refined = torch.stack([x_hat, y_hat], dim=-1)
+    return torch.where(torch.isnan(rough_peaks), rough_peaks, refined)
 
 
 def flip_idx_from_symmetries(n_nodes: int, symmetric_inds) -> torch.Tensor:

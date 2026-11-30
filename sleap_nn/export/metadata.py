@@ -82,6 +82,11 @@ class ExportMetadata:
     prompt_sigma: Optional[float] = None
     prompt_vis_power: Optional[float] = None
 
+    # Experimental refined-peaks centered-instance graph
+    # (`--peak-refinement window_soft_argmax`): refinement, window, beta, output
+    # stride, input / output names and layout, and that no threshold is applied.
+    peak_graph: Optional[Dict[str, Any]] = None
+
     # Training config reference
     training_config_embedded: bool = False
     training_config_hash: str = ""
@@ -138,6 +143,7 @@ class ExportMetadata:
             prompt_channels=data.get("prompt_channels"),
             prompt_sigma=data.get("prompt_sigma"),
             prompt_vis_power=data.get("prompt_vis_power"),
+            peak_graph=data.get("peak_graph"),
             centroid_method=data.get("centroid_method"),
             training_config_embedded=bool(data.get("training_config_embedded", False)),
             training_config_hash=data.get("training_config_hash", ""),
@@ -210,6 +216,7 @@ def build_base_metadata(
     prompt_channels: Optional[int] = None,
     prompt_sigma: Optional[float] = None,
     prompt_vis_power: Optional[float] = None,
+    peak_graph: Optional[Dict[str, Any]] = None,
 ) -> ExportMetadata:
     """Create an ExportMetadata instance with standard defaults."""
     return ExportMetadata(
@@ -249,6 +256,7 @@ def build_base_metadata(
         prompt_channels=prompt_channels,
         prompt_sigma=prompt_sigma,
         prompt_vis_power=prompt_vis_power,
+        peak_graph=peak_graph,
         centroid_method=centroid_method,
         training_config_embedded=training_config_embedded,
         training_config_hash=training_config_hash,

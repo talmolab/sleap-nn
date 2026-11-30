@@ -144,6 +144,31 @@ CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
 )
 @click.option("--verify/--no-verify", default=True, show_default=True)
 @click.option(
+    "--peak-refinement",
+    type=click.Choice(["none", "window_soft_argmax"]),
+    default="none",
+    show_default=True,
+    help="Experimental, centered_instance (not --network-only): 'window_soft_argmax' "
+    "exports a float32 graph that finds every node's peak and refines it in the "
+    "graph (outputs peaks_px, peak_vals, plus probpose / probpose_eoks with a "
+    "ProbPose head; a prompt_maps input with spatial prompts). No threshold is "
+    "applied in that graph. 'none' keeps the standard graph.",
+)
+@click.option(
+    "--soft-argmax-window",
+    type=int,
+    default=5,
+    show_default=True,
+    help="--peak-refinement window_soft_argmax: odd window side.",
+)
+@click.option(
+    "--soft-argmax-beta",
+    type=float,
+    default=8.0,
+    show_default=True,
+    help="--peak-refinement window_soft_argmax: inverse temperature.",
+)
+@click.option(
     "--nodes",
     "nodes",
     type=str,
@@ -210,6 +235,9 @@ def export(
     peak_threshold: float,
     workspace_size_gb: Optional[float],
     verify: bool,
+    peak_refinement: str = "none",
+    soft_argmax_window: int = 5,
+    soft_argmax_beta: float = 8.0,
     nodes: tuple = (),
     node_prefix: Optional[str] = None,
     strip_prefix: bool = False,
@@ -419,11 +447,21 @@ def export(
         else:
             _warn_fp16_vit_pose(c, mt, bt, fmt, precision)
 
+    refined_peaks = peak_refinement == "window_soft_argmax"
+    if refined_peaks and (len(model_paths) != 1 or network_only):
+        raise click.ClickException(
+            "--peak-refinement applies to a single centered_instance model exported "
+            "without --network-only."
+        )
     if len(model_paths) == 1:
         model_path = model_paths[0]
         cfg = cfgs[0]
         model_type = model_types[0]
         backbone_type = backbone_types[0]
+        if refined_peaks and model_type != "centered_instance":
+            raise click.ClickException(
+                "--peak-refinement applies to centered_instance models."
+            )
 
         if model_type not in (
             "centroid",
@@ -484,7 +522,9 @@ def export(
         metadata_prompt_channels = None
         metadata_prompt_sigma = None
         metadata_prompt_vis_power = None
+        metadata_peak_graph = None
         prompt_channels = 0
+        onnx_dynamic_axes = None
 
         if model_type == "centroid":
             wrapper = CentroidONNXWrapper(
@@ -508,10 +548,15 @@ def export(
 
             backbone_mod = getattr(torch_model, "backbone", None)
             prompt_channels = int(getattr(backbone_mod, "prompt_channels", 0) or 0)
+            # A ProbPose head's raw outputs ride along, so prediction with the
+            # exported network gets them too (and applies `probpose_threshold`).
+            head_names = ["CenteredInstanceConfmapsHead"]
+            if torch_model.probpose_head is not None:
+                head_names.append("ProbPoseHead")
+                if torch_model.probpose_head.predict_eoks:
+                    head_names.append("ProbPoseEOKS")
             if prompt_channels > 0:
-                wrapper = PromptedNetworkONNXWrapper(
-                    torch_model, head_names=["CenteredInstanceConfmapsHead"]
-                )
+                wrapper = PromptedNetworkONNXWrapper(torch_model, head_names=head_names)
                 metadata_prompt_channels = prompt_channels
                 metadata_prompt_sigma = float(
                     getattr(backbone_mod, "prompt_sigma", 16.0) or 16.0
@@ -527,12 +572,57 @@ def export(
                 else:
                     metadata_prompt_vis_power = 1.0
             else:
-                wrapper = NetworkONNXWrapper(
-                    torch_model, head_names=["CenteredInstanceConfmapsHead"]
-                )
-            output_names = ["CenteredInstanceConfmapsHead"]
+                wrapper = NetworkONNXWrapper(torch_model, head_names=head_names)
+            output_names = list(head_names)
             node_names = resolve_node_names(cfg, model_type)
             edge_inds = resolve_edge_inds(cfg, node_names)
+        elif model_type == "centered_instance" and refined_peaks:
+            from omegaconf import OmegaConf
+
+            from sleap_nn.export.wrappers.refined_peaks import RefinedPeaksONNXWrapper
+
+            backbone_mod = getattr(torch_model, "backbone", None)
+            prompt_channels = int(getattr(backbone_mod, "prompt_channels", 0) or 0)
+            node_names = resolve_node_names(cfg, model_type)
+            edge_inds = resolve_edge_inds(cfg, node_names)
+            wrapper = RefinedPeaksONNXWrapper(
+                torch_model,
+                n_nodes=len(node_names),
+                output_stride=output_stride,
+                input_scale=resolved_scale,
+                window=soft_argmax_window,
+                beta=soft_argmax_beta,
+                prompt_channels=prompt_channels,
+            )
+            output_names = wrapper.output_names
+            onnx_dynamic_axes = {
+                name: {0: "batch"} for name in wrapper.input_names + output_names
+            }
+            if prompt_channels > 0:
+                metadata_prompt_channels = prompt_channels
+                metadata_prompt_sigma = float(
+                    getattr(backbone_mod, "prompt_sigma", 16.0) or 16.0
+                )
+                bb_vp = getattr(backbone_mod, "prompt_vis_power", None)
+                pre_vp = OmegaConf.select(
+                    cfg, "data_config.preprocessing.prompt_vis_power", default=None
+                )
+                if bb_vp is not None and float(bb_vp) != 1.0:
+                    metadata_prompt_vis_power = float(bb_vp)
+                elif pre_vp is not None:
+                    metadata_prompt_vis_power = float(pre_vp)
+                else:
+                    metadata_prompt_vis_power = 1.0
+            metadata_peak_graph = {
+                "refinement": "window_soft_argmax",
+                "window": wrapper.window,
+                "beta": wrapper.beta,
+                "output_stride": output_stride,
+                "inputs": wrapper.input_names,
+                "outputs": output_names,
+                "peaks_px": "(batch, n_nodes, 2) x, y in crop pixels",
+                "thresholds_applied": False,
+            }
         elif model_type == "centered_instance":
             if (
                 int(
@@ -751,13 +841,21 @@ def export(
         if input_dtype == "auto":
             # A new export type, so its default may match checkpoint inference;
             # every other type keeps the uint8 input it always had.
-            input_dtype = "float32" if model_type == "bbox_detr" else "uint8"
+            input_dtype = (
+                "float32" if model_type == "bbox_detr" or refined_peaks else "uint8"
+            )
+        if refined_peaks and input_dtype != "float32":
+            raise click.ClickException(
+                "--peak-refinement window_soft_argmax graphs take float32 input."
+            )
         if network_only and model_type != "centered_instance":
             raise click.ClickException(
                 "--network-only applies to centered_instance models (box detectors "
                 "always export their network only)."
             )
-        if input_dtype != "uint8" and not (is_detector or network_only):
+        if input_dtype != "uint8" and not (
+            is_detector or network_only or refined_peaks
+        ):
             raise click.ClickException(
                 "--input-dtype float32 applies to box detectors and --network-only "
                 "exports only (their inputs are prepared on the host); other models "
@@ -808,7 +906,7 @@ def export(
                     torch.float32,
                 )
             }
-            if network_only and prompt_channels > 0
+            if (network_only or refined_peaks) and prompt_channels > 0
             else None
         )
 
@@ -822,10 +920,15 @@ def export(
             # A bbox_detr graph's two-stage proposals and decoder grid are fixed at
             # trace time, and the host always fits frames to max_height x max_width:
             # a static height / width is the only correct graph.
-            static_hw=True if model_type == "bbox_detr" else None,
+            static_hw=True if model_type == "bbox_detr" or refined_peaks else None,
+            dynamic_axes=onnx_dynamic_axes,
             verify=verify,
             extra_inputs=extra_inputs,
         )
+        if refined_peaks:
+            from sleap_nn.export.wrappers.refined_peaks import pin_output_dims
+
+            pin_output_dims(model_out_path, wrapper.output_shapes)
 
         cfg_out = cfg if node_idx else None
         if is_detector and (input_height is not None or input_width is not None):
@@ -846,6 +949,10 @@ def export(
             training_config_hash = ""
             training_config_text = None
 
+        # A refined-peaks graph applies no peak threshold: record none.
+        metadata_peak_threshold = (
+            None if metadata_peak_graph is not None else peak_threshold
+        )
         metadata = build_base_metadata(
             export_format="onnx",
             model_type=model_type,
@@ -870,7 +977,7 @@ def export(
             normalization=metadata_normalization,
             n_classes=metadata_n_classes,
             class_names=metadata_class_names,
-            peak_threshold=peak_threshold,
+            peak_threshold=metadata_peak_threshold,
             anchor_part=resolve_anchor_part(cfg, model_type),
             embedding_dim=metadata_embedding_dim,
             normalize=metadata_normalize,
@@ -884,6 +991,7 @@ def export(
             prompt_channels=metadata_prompt_channels,
             prompt_sigma=metadata_prompt_sigma,
             prompt_vis_power=metadata_prompt_vis_power,
+            peak_graph=metadata_peak_graph,
         )
 
         metadata.save(export_dir / "export_metadata.json")
@@ -911,7 +1019,7 @@ def export(
 
             # For centered_instance, single_instance, and embedding models, use the
             # crop size for TensorRT shape profiles since inference uses cropped inputs
-            if network_only:
+            if network_only or refined_peaks:
                 # Exactly the size the host sends (traced above).
                 trt_input_shape = input_shape
                 trt_min_shape = (1, C, H, W)
@@ -991,7 +1099,7 @@ def export(
                 normalization=metadata_normalization,
                 n_classes=metadata_n_classes,
                 class_names=metadata_class_names,
-                peak_threshold=peak_threshold,
+                peak_threshold=metadata_peak_threshold,
                 anchor_part=resolve_anchor_part(cfg, model_type),
                 embedding_dim=metadata_embedding_dim,
                 normalize=metadata_normalize,
@@ -1005,6 +1113,7 @@ def export(
                 prompt_channels=metadata_prompt_channels,
                 prompt_sigma=metadata_prompt_sigma,
                 prompt_vis_power=metadata_prompt_vis_power,
+                peak_graph=metadata_peak_graph,
             )
             trt_metadata.save(export_dir / "model.trt.metadata.json")
             if network_only:
@@ -1663,12 +1772,12 @@ def _resolve_export_node_filter(
 
 
 def _slice_export_head(model, model_type: str, idx) -> None:
-    """Slice a loaded model's confmap head to the node filter's channels."""
+    """Slice a loaded model's confmap head (and ProbPose head) to the filter's nodes."""
     if idx is None:
         return
-    from sleap_nn.inference.node_filter import NODE_FILTER_HEADS, slice_head_conv
+    from sleap_nn.inference.node_filter import slice_model_nodes
 
-    slice_head_conv(model, NODE_FILTER_HEADS[model_type], idx)
+    slice_model_nodes(model, model_type, idx)
 
 
 def _training_config_path(model_path: Path) -> Optional[Path]:

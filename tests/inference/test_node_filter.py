@@ -385,3 +385,52 @@ def test_export_topdown_bundle_with_nodes(
         result.exit_code != 0
         and "single_instance or centered_instance" in result.output
     )
+
+
+def test_filter_training_config_keeps_index_node_lists_on_their_nodes(
+    minimal_instance_centered_instance_ckpt,
+):
+    """Index entries name the same nodes after the filter drops channels."""
+    from sleap_nn.architectures.prompt_adapter import PromptSpec
+    from sleap_nn.data.oriented_crop import OrientedCropSpec
+
+    cfg = OmegaConf.load(
+        minimal_instance_centered_instance_ckpt / "training_config.yaml"
+    )
+    assert list(
+        cfg.model_config.head_configs.centered_instance.confmaps.part_names
+    ) == [
+        "A",
+        "B",
+    ]
+    pre = cfg.data_config.preprocessing
+    pre.prompt_nodes = [0, [1, "x"]]
+    pre.prompt_edges = [[[0, [1, 0]], 1]]
+    pre.oriented_crop_anterior_indices = [0]
+    pre.oriented_crop_posterior_indices = 1
+    # Keeping only B: index 0 would silently become B, index 1 out of range.
+    out, idx = filter_training_config(cfg, "centered_instance", ["B"])
+    assert idx == [1]
+    pre = out.data_config.preprocessing
+    assert OmegaConf.to_container(pre.prompt_nodes) == ["A", ["B", "x"]]
+    assert OmegaConf.to_container(pre.prompt_edges) == [[["A", ["B", "A"]], "B"]]
+    assert list(pre.oriented_crop_anterior_indices) == ["A"]
+    assert pre.oriented_crop_posterior_indices == "B"
+    # The exported config resolves against the sliced head without errors.
+    part_names = list(
+        out.model_config.head_configs.centered_instance.confmaps.part_names
+    )
+    assert part_names == ["B"]
+    spec = PromptSpec.build(pre.prompt_nodes, pre.prompt_edges, part_names=part_names)
+    assert spec.nodes == (("A",), ("B", "x"))
+    crop = OrientedCropSpec.build(
+        pre.oriented_crop_anterior_indices,
+        pre.oriented_crop_posterior_indices,
+        part_names=part_names,
+    )
+    assert crop.nodes == ("A", "B")
+
+    # An index out of range for the original part_names is an error.
+    cfg.data_config.preprocessing.prompt_nodes = [2]
+    with pytest.raises(ValueError, match="prompt_nodes: node index 2 is out of range"):
+        filter_training_config(cfg, "centered_instance", ["B"])

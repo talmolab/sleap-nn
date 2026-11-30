@@ -7,7 +7,7 @@ the parameters required to initialize the trainer config.
 from attrs import define, field, validators
 from pathlib import Path
 import time
-from typing import Optional, List, Any, Dict
+from typing import Optional, List, Any, Dict, Tuple
 from loguru import logger
 import re
 
@@ -777,6 +777,21 @@ class BalancedSamplerConfig:
             `1`). Each file's share of the samples is unchanged; combines with
             `overlap_weight` by multiplying. Not written to `training_config.yaml`
             while `None`. *Default*: `None`.
+        dynamic_importance_gamma: (float) **Experimental.** With `per_sample` and
+            several training files, each validated as its own file (one
+            `val/<name>/loss` per training file, in the same order): after every
+            validation, file `g`'s sampling weight becomes
+            `weights[g] * clip((L_g / median(L)) ** gamma, min_mult, max_mult)`,
+            renormalized, where `L_g` is an exponential moving average of the
+            file's validation loss. Files the model does worse on are drawn more.
+            The weights are not saved in checkpoints (a resumed run starts again
+            from `weights`). `0` disables it. *Default*: `0.0`.
+        dynamic_importance_min_mult: (float) Smallest weight multiplier.
+            *Default*: `0.5`.
+        dynamic_importance_max_mult: (float) Largest weight multiplier.
+            *Default*: `3.0`.
+        dynamic_importance_ema: (float) Weight of the newest validation loss in
+            the moving average. *Default*: `0.7`.
     """
 
     counts: Optional[List[int]] = None
@@ -787,6 +802,138 @@ class BalancedSamplerConfig:
         default=0.25, validator=[validators.gt(0), validators.le(1)]
     )
     frame_weight_key: Optional[str] = None
+    dynamic_importance_gamma: float = field(default=0.0, validator=validators.ge(0))
+    dynamic_importance_min_mult: float = field(default=0.5, validator=validators.gt(0))
+    dynamic_importance_max_mult: float = field(default=3.0, validator=validators.gt(0))
+    dynamic_importance_ema: float = field(
+        default=0.7, validator=[validators.gt(0), validators.le(1)]
+    )
+
+
+@define
+class ChainLossesConfig:
+    """Training-only losses on keypoint chains and labelled channels (experimental).
+
+    For ``centered_instance`` models (``sleap_nn.training.chain_losses``). A
+    keypoint chain is an ordered list of node names from an anchor node to a
+    distal end; S2HAND, BLAPose and TRACE use, per sample, the chain with a
+    visible distal node and the most visible nodes. Nothing is inferred from node
+    names: the chains and scale pairs must be listed. None of these losses runs at
+    inference or adds parameters to the model (TRACE's head is training-only and
+    not saved in the model's ``state_dict``). Logged as ``train/<loss>_loss``
+    (and ``train/<loss>_raw``).
+
+    Attributes:
+        keypoint_chains: (List[List]) Ordered chains of nodes, by name or by
+            index into the head's ``part_names`` (>= 2 each), anchor node first. Needed by S2HAND, BLAPose and TRACE.
+            *Default*: `None`.
+        scale_pairs: (List[List]) Node pairs (names or indices) whose (longest visible)
+            distance is the body scale of BLAPose. *Default*: `None`.
+        s2hand_enabled: (bool) Directed bone-vector loss along the chain between
+            the soft-argmax of the predicted maps and the labels, anchored at the
+            (gradient-stopped) first visible node. *Default*: `False`.
+        s2hand_grad_ratio: (float) S2HAND's weight is set each step so its
+            gradient is this fraction of the confidence-map loss's on the chain
+            channels. *Default*: `0.1`.
+        s2hand_max_weight: (float) Cap on that weight. *Default*: `0.05`.
+        soft_argmax_beta: (float) Soft-argmax inverse temperature. *Default*:
+            `20.0`.
+        soft_argmax_window: (int) Soft-argmax window radius (cells) around the
+            argmax; `None` uses the whole map. *Default*: `7`.
+        blapose_enabled: (bool) Soft-hinge penalties on predicted hops longer than
+            `blapose_hop_ratio`, chains longer than `blapose_total_ratio` (x the
+            body scale), and bends over 150 degrees. *Default*: `False`.
+        blapose_weight: (float) BLAPose weight. *Default*: `0.002`.
+        blapose_hop_ratio: (float) Longest hop, x body scale. *Default*: `0.65`.
+        blapose_total_ratio: (float) Longest chain, x body scale. *Default*:
+            `1.85`.
+        trace_enabled: (bool) A training-only 1x1 head on the decoder features
+            predicts the chain polyline (BCE upweighted where it is weakest +
+            Dice). *Default*: `False`.
+        trace_weight: (float) TRACE weight. *Default*: `0.002`.
+        trace_bottleneck_alpha: (float) Extra weight on the weakest polyline
+            pixels. *Default*: `4.0`.
+        rspose_enabled: (bool) On labelled channels: foreground pixels rank above
+            the hardest background pixels and by target value, and peak heights
+            order by localization quality. *Default*: `False`.
+        rspose_weight: (float) RSPose weight. *Default*: `0.0005`.
+        rspose_k_pos: (int) Foreground pixels ranked per map. *Default*: `12`.
+        rspose_k_neg: (int) Hardest background pixels per map. *Default*: `64`.
+        rspose_inst_sort_weight: (float) Weight of the peak-height sorting term.
+            *Default*: `0.25`.
+    """
+
+    keypoint_chains: Optional[List[List[Any]]] = None
+    scale_pairs: Optional[List[List[Any]]] = None
+    s2hand_enabled: bool = False
+    s2hand_grad_ratio: float = field(default=0.1, validator=validators.gt(0))
+    s2hand_max_weight: float = field(default=0.05, validator=validators.ge(0))
+    soft_argmax_beta: float = field(default=20.0, validator=validators.gt(0))
+    soft_argmax_window: Optional[int] = 7
+    blapose_enabled: bool = False
+    blapose_weight: float = field(default=0.002, validator=validators.ge(0))
+    blapose_hop_ratio: float = field(default=0.65, validator=validators.gt(0))
+    blapose_total_ratio: float = field(default=1.85, validator=validators.gt(0))
+    trace_enabled: bool = False
+    trace_weight: float = field(default=0.002, validator=validators.ge(0))
+    trace_bottleneck_alpha: float = field(default=4.0, validator=validators.ge(0))
+    rspose_enabled: bool = False
+    rspose_weight: float = field(default=0.0005, validator=validators.ge(0))
+    rspose_k_pos: int = field(default=12, validator=validators.ge(1))
+    rspose_k_neg: int = field(default=64, validator=validators.ge(1))
+    rspose_inst_sort_weight: float = field(default=0.25, validator=validators.ge(0))
+
+    @property
+    def any_enabled(self) -> bool:
+        """Whether any loss is on."""
+        return (
+            self.s2hand_enabled
+            or self.blapose_enabled
+            or self.trace_enabled
+            or self.rspose_enabled
+        )
+
+
+#: Older ``trainer_config`` section names read as current ones at load:
+#: ``{old section: (new section, {old key: new key})}``. Empty: configs must use
+#: the current names (an old name fails as an unknown key). Adding an entry here
+#: is all it takes to accept an older spelling.
+LEGACY_TRAINER_SECTIONS: Dict[str, Tuple[str, Dict[str, str]]] = {}
+
+
+def apply_legacy_trainer_sections(cfg, renames=None) -> bool:
+    """Rename older ``trainer_config`` sections and keys in place (see above).
+
+    Args:
+        cfg: A full training config (``DictConfig``).
+        renames: The table to apply (default :data:`LEGACY_TRAINER_SECTIONS`).
+
+    Returns:
+        Whether any section was renamed. A config with both the old and the new
+        section keeps the new one.
+    """
+    from omegaconf import OmegaConf, open_dict
+
+    renames = LEGACY_TRAINER_SECTIONS if renames is None else renames
+    trainer = OmegaConf.select(cfg, "trainer_config", default=None)
+    if trainer is None or not any(old in trainer for old in renames):
+        return False
+    with open_dict(trainer):
+        for old, (new_name, keys) in renames.items():
+            if old not in trainer:
+                continue
+            section = trainer.pop(old)
+            if section is not None and trainer.get(new_name) is None:
+                section = OmegaConf.to_container(section, resolve=False)
+                for a, b in keys.items():
+                    if a in section:
+                        section[b] = section.pop(a)
+                trainer[new_name] = section
+            logger.warning(
+                f"trainer_config.{old} is read as trainer_config.{new_name} "
+                f"({keys}); rename it in the config."
+            )
+    return True
 
 
 @define
@@ -1145,6 +1292,9 @@ class TrainerConfig:
             (``DistillationConfig``); off by default.
         gram_anchoring: Experimental Gram anchoring of a pretrained ViT encoder to
             its frozen original (``GramAnchoringConfig``); off by default.
+        chain_losses: Experimental training-only losses on keypoint chains and
+            labelled channels for ``centered_instance`` models
+            (``ChainLossesConfig``); off by default.
         coordinate_losses: Experimental coordinate losses through a frozen linear
             keypoint autoencoder for ``centered_instance`` models
             (``CoordinateLossesConfig``); off by default, and left out of the
@@ -1201,6 +1351,7 @@ class TrainerConfig:
     freeze_schedule: Optional[FreezeScheduleConfig] = None
     distillation: Optional[DistillationConfig] = None
     gram_anchoring: Optional[GramAnchoringConfig] = None
+    chain_losses: Optional[ChainLossesConfig] = None
     coordinate_losses: Optional[CoordinateLossesConfig] = None
     online_hard_keypoint_mining: Optional[HardKeypointMiningConfig] = field(
         factory=HardKeypointMiningConfig

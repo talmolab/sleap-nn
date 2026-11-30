@@ -1,132 +1,414 @@
-"""Spatial 4-keypoint + torso-line prompt adapter for top-down ViT pose models.
+"""Spatial keypoint prompts for top-down ViT pose models.
 
-Follows the spatial-prompt conditioning blueprint of BBox-Mask-Pose / MaskPose
-(ICCV 2025), PMPose (arXiv:2601.15200), and UniPHD (NeurIPS 2024):
+Follows the spatial-prompt conditioning of BBox-Mask-Pose / MaskPose (ICCV 2025),
+PMPose and UniPHD (NeurIPS 2024): the keypoints a stage-1 detector predicts for
+an instance are drawn into the crop as extra input maps, and a zero-initialized
+adapter adds them to the ViT's patch tokens.
 
-1. Stage-1's 4 canonical keypoints ``[nose, left_ear, right_ear, tail_base]``
-   and per-keypoint visibility probabilities ``vis_k in [0, 1]`` are rendered in
-   crop pixel coordinates into a 5-channel spatial prompt tensor
-   ``(B, 5, H, W)``:
-   - Channels 0..3: soft Gaussian heatmaps weighted by ``vis_k``
-   - Channel 4: soft torso-line ridge connecting ``nose`` (or ear-midpoint
-     fallback when ``nose`` is absent) to ``tail_base``, weighted by
-     ``sqrt(vis_head * vis_tail_base)``.
-2. :class:`SpatialPromptAdapter` projects ``(B, 5, H, W)`` into the ViT's
-   patch-embedding token space via a **zero-initialized** ``Conv2d`` with
-   ``kernel_size=patch_size, stride=patch_size`` added directly as a residual
-   to ``patch_embed(x)`` before positional encoding and transformer blocks.
-   - Zero-initialized weight and bias guarantee exact identity parity at init
-     (and exact box-only fallback whenever all prompt channels are zero or
-     ``prompt=None``).
-   - Zero overhead when disabled (``prompt_channels == 0``), and ``<0.05 ms``
-     per crop when enabled.
+What is drawn is configured, never inferred from node names
+(``data_config.preprocessing``):
+
+- ``prompt_nodes``: the prompted nodes, one channel each (a soft Gaussian at the
+  point, weighted by its visibility). An entry is a node name or a list of
+  alternative names (the first one a skeleton has is used), so files whose
+  skeletons name a node differently can share a prompt channel.
+- ``prompt_edges``: optional line channels, one per edge: a soft ridge along the
+  segment between two endpoints, weighted by ``sqrt(w_start * w_end)``. An
+  endpoint is a prompted node, or a list of alternatives tried in order; an
+  alternative that is itself a list is the midpoint of those nodes (all of them
+  must be present; its weight is their smallest).
+
+With ``prompt_mode: keypoints`` a crop gets ``len(prompt_nodes) +
+len(prompt_edges)`` channels; ``keypoints_neighbors`` doubles that with the same
+channels drawn for the other instances that overlap the crop (their element-wise
+maximum). :class:`SpatialPromptAdapter` projects the maps into the patch-token
+grid with a zero-initialized strided ``Conv2d``, so a new adapter (and an
+all-zero prompt) leaves the model's output unchanged.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Mapping, Optional, Sequence, Tuple
+from dataclasses import replace
+from typing import Any, Iterable, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
 from torch import nn
 
-#: Canonical Stage-1 4-keypoint ordering emitted by ``bbox_detr`` keypoint heads.
-CANONICAL_PROMPT_ROLES: Tuple[str, str, str, str] = (
-    "nose",
-    "left_ear",
-    "right_ear",
-    "tail_base",
-)
+#: ``preprocessing.prompt_mode`` values: the target's channels only, or the
+#: target's channels followed by its overlapping neighbours'.
+PROMPT_MODES: Tuple[str, ...] = ("keypoints", "keypoints_neighbors")
 
-#: Number of spatial prompt channels for ``prompt_mode="kpt4"`` (4 kpts + torso line).
-PROMPT_CHANNELS_KPT4: int = 5
-
-#: Supported ``preprocessing.prompt_mode`` values.
-PROMPT_MODES: Tuple[str, ...] = ("kpt4",)
-
-_DEFAULT_ROLE_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "nose": ("nose", "snout", "nose tip", "nose_tip"),
-    "left_ear": (
-        "left_ear",
-        "ear_l",
-        "ear_left",
-        "left ear",
-        "lear",
-        "l_ear",
-        "leftear",
-        "left_ear_base",
-        "leftearbase",
-    ),
-    "right_ear": (
-        "right_ear",
-        "ear_r",
-        "ear_right",
-        "right ear",
-        "rear",
-        "r_ear",
-        "rightear",
-        "right_ear_base",
-        "rightearbase",
-    ),
-    "tail_base": (
-        "tail_base",
-        "tailbase",
-        "tail base",
-        "base_of_tail",
-        "base of tail",
-        "base_tail",
-        "tailstart",
-        "tti",
-        "tb",
-    ),
-}
+#: Older ``prompt_mode`` spellings, read as the mode they map to.
+LEGACY_PROMPT_MODES = {"kpt4": "keypoints", "kpt4_nbr": "keypoints_neighbors"}
 
 
-def resolve_prompt_indices(
-    skeleton_node_names: Sequence[str],
-    role_nodes: Optional[Mapping[str, Sequence[str]]] = None,
+def normalize_prompt_mode(mode: Optional[str]) -> Optional[str]:
+    """``prompt_mode`` with older spellings mapped to the current ones."""
+    if mode is None:
+        return None
+    mode = LEGACY_PROMPT_MODES.get(str(mode), str(mode))
+    if mode not in PROMPT_MODES:
+        raise ValueError(
+            f"prompt_mode must be None or one of {PROMPT_MODES}, got {mode!r}."
+        )
+    return mode
+
+
+NodeRef = Union[str, int]
+
+
+def node_ref(value: Any, part_names: Optional[Sequence[str]] = None) -> NodeRef:
+    """A node given by name or by index into ``part_names``.
+
+    With ``part_names`` an index is turned into its name; without, it stays an
+    index (:meth:`PromptSpec.bind` resolves it later).
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"A node is a name or an index, got {value!r}.")
+    if isinstance(value, int):
+        if part_names is None:
+            return int(value)
+        if not 0 <= value < len(part_names):
+            raise ValueError(
+                f"Node index {value} is out of range for the model's "
+                f"{len(part_names)} nodes."
+            )
+        return str(part_names[value])
+    return str(value)
+
+
+def _is_single(value: Any) -> bool:
+    return isinstance(value, (str, int)) and not isinstance(value, bool)
+
+
+def _alternatives(
+    entry: Any, part_names: Optional[Sequence[str]] = None
+) -> Tuple[NodeRef, ...]:
+    """A ``prompt_nodes`` entry as a tuple of alternative nodes."""
+    if _is_single(entry):
+        return (node_ref(entry, part_names),)
+    names = tuple(node_ref(n, part_names) for n in entry)
+    if not names:
+        raise ValueError("A prompt node entry needs at least one node.")
+    return names
+
+
+def _require_names(nodes, what: str) -> None:
+    if any(not isinstance(n, str) for alts in nodes for n in alts):
+        raise ValueError(
+            f"{what} gives nodes by index: bind it to the model's part_names first "
+            "(`bind`)."
+        )
+
+
+def resolve_named_points(
+    skeleton_node_names: Sequence[str], entries: Sequence[Sequence[str]]
 ) -> np.ndarray:
-    """Resolve ``[nose, left_ear, right_ear, tail_base]`` indices in a skeleton.
+    """Index of each entry's node in one skeleton (``-1`` where it has none).
 
-    Args:
-        skeleton_node_names: Ordered node names of one file's skeleton.
-        role_nodes: Optional explicit mapping ``{role: [allowed_node_names]}``.
-            When provided, matches exact node names (or suffixes after ``/`` if
-            an entry has no ``/``). When ``None``, falls back to matching
-            standard canonical node basenames case-insensitively.
-
-    Returns:
-        ``(4,)`` int64 array of indices into ``skeleton_node_names`` (``-1`` for
-        roles absent from this skeleton).
+    Each entry is a tuple of alternative names; the first alternative the
+    skeleton has wins. A name matches a node exactly, or a node's part after
+    ``"/"`` (``"view/node"`` style names).
     """
     names = list(skeleton_node_names)
-    idx_out = np.full(len(CANONICAL_PROMPT_ROLES), -1, dtype=np.int64)
-    if role_nodes is not None:
-        for ri, role in enumerate(CANONICAL_PROMPT_ROLES):
-            allowed = set(role_nodes.get(role) or ())
-            if not allowed:
-                continue
-            for ni, name in enumerate(names):
-                short = name.split("/", 1)[1] if "/" in name else name
-                if name in allowed or short in allowed:
-                    idx_out[ri] = ni
-                    break
-        return idx_out
-
-    lower_short = [
-        (n.split("/", 1)[1] if "/" in n else n).strip().lower() for n in names
-    ]
-    for ri, role in enumerate(CANONICAL_PROMPT_ROLES):
-        aliases = _DEFAULT_ROLE_ALIASES[role]
-        for alias in aliases:
-            for ni, low in enumerate(lower_short):
-                if low == alias:
-                    idx_out[ri] = ni
-                    break
-            if idx_out[ri] >= 0:
+    short = [n.split("/", 1)[1] if "/" in n else n for n in names]
+    out = np.full(len(entries), -1, dtype=np.int64)
+    for i, alts in enumerate(entries):
+        for alt in alts:
+            hits = [j for j, (n, s) in enumerate(zip(names, short)) if alt in (n, s)]
+            if hits:
+                out[i] = hits[0]
                 break
-    return idx_out
+    return out
+
+
+def check_named_points(
+    skeletons: Sequence[Sequence[str]],
+    entries: Sequence[Sequence[str]],
+    what: str,
+) -> None:
+    """Check named nodes against the training files' skeletons.
+
+    Each entry is a tuple of alternative names, matched as in
+    :func:`resolve_named_points`. An entry that matches no node of any skeleton
+    is an error (a typo would otherwise train with an empty prompt channel or
+    without oriented crops). An entry that only some skeletons have is allowed,
+    since files with different skeletons can train one model, and is logged: the
+    other files' instances get no point for it.
+
+    Args:
+        skeletons: Node names of each training file's skeleton.
+        entries: The configured entries, each a tuple of alternative names.
+        what: The config key(s) the entries come from, for the messages.
+
+    Raises:
+        ValueError: If an entry matches no node of any skeleton.
+    """
+    if not skeletons or not entries:
+        return
+    found = np.stack([resolve_named_points(sk, entries) >= 0 for sk in skeletons])
+
+    def label(alts: Sequence[str]) -> str:
+        return repr(alts[0]) if len(alts) == 1 else repr(list(alts))
+
+    missing = [label(entries[i]) for i in range(len(entries)) if not found[:, i].any()]
+    if missing:
+        known = sorted({n for sk in skeletons for n in sk})
+        raise ValueError(
+            f"{what}: {', '.join(missing)} match(es) no node of the training "
+            f"skeletons (nodes: {known}). Check the spelling, or give the node by "
+            "its index into the model's part_names."
+        )
+    partial = [
+        f"{label(entries[i])} ({int((~found[:, i]).sum())} of {len(skeletons)})"
+        for i in range(len(entries))
+        if not found[:, i].all()
+    ]
+    if partial:
+        from loguru import logger
+
+        logger.warning(
+            f"{what}: some training files have no node for {', '.join(partial)}; "
+            "their instances get no point for those entries."
+        )
+
+
+def gather_points(
+    points: torch.Tensor, index: torch.Tensor, values: Optional[torch.Tensor] = None
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Points ``(..., K, 2)`` (and values ``(..., K)``) at ``index`` (``-1`` -> NaN)."""
+    index = index.to(points.device)
+    have = index >= 0
+    safe = index.clamp_min(0)
+    out = points[..., safe, :].masked_fill(~have[:, None], float("nan"))
+    if values is None:
+        return out, None
+    v = values.to(points.device)[..., safe].masked_fill(~have, float("nan"))
+    return out, v
+
+
+@dataclass(frozen=True)
+class PromptEdge:
+    """A line channel between two endpoints.
+
+    Attributes:
+        start: Alternatives for the first endpoint, tried in order; each is a
+            tuple of prompt-node positions whose midpoint is the endpoint.
+        end: The same for the second endpoint.
+    """
+
+    start: Tuple[Tuple[int, ...], ...]
+    end: Tuple[Tuple[int, ...], ...]
+
+
+@dataclass(frozen=True)
+class PromptSpec:
+    """Which channels a spatial prompt has (see the module docstring).
+
+    Attributes:
+        nodes: Per point channel, the alternative node names.
+        edges: Line channels.
+        neighbors: Whether the neighbours' channels follow the target's.
+    """
+
+    nodes: Tuple[Tuple[str, ...], ...]
+    edges: Tuple[PromptEdge, ...] = ()
+    neighbors: bool = False
+
+    @property
+    def channels_per_instance(self) -> int:
+        """Channels drawn for one instance (points + edges)."""
+        return len(self.nodes) + len(self.edges)
+
+    @property
+    def channels(self) -> int:
+        """Total prompt channels (the adapter's ``in_channels``)."""
+        return self.channels_per_instance * (2 if self.neighbors else 1)
+
+    @classmethod
+    def build(
+        cls,
+        prompt_nodes: Sequence[Any],
+        prompt_edges: Optional[Sequence[Any]] = None,
+        neighbors: bool = False,
+        part_names: Optional[Sequence[str]] = None,
+    ) -> "PromptSpec":
+        """Parse ``prompt_nodes`` / ``prompt_edges`` config values.
+
+        Nodes are names or indices into ``part_names`` (the model's nodes); with
+        ``part_names`` indices become names. Without them, an edge must refer to
+        a node the way ``prompt_nodes`` does (both by name or both by index).
+        """
+        if not prompt_nodes:
+            raise ValueError("prompt_nodes must list at least one node.")
+        nodes = tuple(_alternatives(e, part_names) for e in prompt_nodes)
+        lookup = {}
+        for i, alts in enumerate(nodes):
+            for name in alts:
+                if name in lookup and lookup[name] != i:
+                    raise ValueError(
+                        f"Node {name!r} appears in more than one prompt_nodes entry."
+                    )
+                lookup[name] = i
+
+        def position(name: Any) -> int:
+            ref = node_ref(name, part_names)
+            if ref not in lookup:
+                raise ValueError(
+                    f"prompt_edges endpoint {name!r} is not in prompt_nodes "
+                    f"{[list(a) for a in nodes]}."
+                )
+            return lookup[ref]
+
+        def endpoint(value: Any) -> Tuple[Tuple[int, ...], ...]:
+            alts = [value] if _is_single(value) else list(value)
+            if not alts:
+                raise ValueError("A prompt_edges endpoint needs at least one node.")
+            out = []
+            for alt in alts:
+                group = [alt] if _is_single(alt) else list(alt)
+                if not group:
+                    raise ValueError("A prompt_edges midpoint needs at least one node.")
+                out.append(tuple(position(n) for n in group))
+            return tuple(out)
+
+        edges = []
+        for e in prompt_edges or ():
+            e = list(e)
+            if len(e) != 2:
+                raise ValueError(f"Each prompt_edges entry is [start, end], got {e!r}.")
+            edges.append(PromptEdge(start=endpoint(e[0]), end=endpoint(e[1])))
+        return cls(nodes=nodes, edges=tuple(edges), neighbors=bool(neighbors))
+
+    def bind(self, part_names: Sequence[str]) -> "PromptSpec":
+        """This spec with nodes given by index replaced by their names."""
+        return replace(
+            self, nodes=tuple(_alternatives(a, part_names) for a in self.nodes)
+        )
+
+    @classmethod
+    def from_preprocessing(
+        cls, pre: Any, part_names: Optional[Sequence[str]] = None
+    ) -> Optional["PromptSpec"]:
+        """The spec of a ``data_config.preprocessing`` section (``None`` when off).
+
+        ``part_names`` (the model's nodes) turn node indices into names.
+
+        Raises:
+            ValueError: If ``prompt_mode`` is set without ``prompt_nodes``, or if
+                the removed ``prompt_role_nodes`` key is set.
+        """
+        from omegaconf import DictConfig, OmegaConf
+
+        def get(key, default=None):
+            if pre is None:
+                return default
+            if isinstance(pre, DictConfig):
+                v = pre.get(key, default)
+                return OmegaConf.to_container(v) if OmegaConf.is_config(v) else v
+            if isinstance(pre, dict):
+                return pre.get(key, default)
+            return getattr(pre, key, default)
+
+        if get("prompt_role_nodes") is not None:
+            raise ValueError(PROMPT_ROLE_NODES_REMOVED)
+        mode = normalize_prompt_mode(get("prompt_mode"))
+        if mode is None:
+            return None
+        nodes = get("prompt_nodes")
+        if not nodes:
+            raise ValueError(
+                f"data_config.preprocessing.prompt_mode={mode!r} needs "
+                "data_config.preprocessing.prompt_nodes (the prompted node names, "
+                "one channel each) and optionally prompt_edges (line channels). "
+                "See docs/guides/topdown-pose-options.md."
+            )
+        return cls.build(
+            nodes,
+            get("prompt_edges"),
+            neighbors=mode == "keypoints_neighbors",
+            part_names=part_names,
+        )
+
+    def node_index(self, skeleton_node_names: Sequence[str]) -> np.ndarray:
+        """Each prompted node's index in a skeleton (``-1`` where absent)."""
+        _require_names(self.nodes, "prompt_nodes")
+        return resolve_named_points(skeleton_node_names, self.nodes)
+
+    def flip_idx(self, symmetries: Iterable[Tuple[str, str]]) -> np.ndarray:
+        """Prompt-node permutation of a left/right mirror.
+
+        Args:
+            symmetries: Pairs of symmetric node names (from the skeletons;
+                ``"view/node"`` names also match by their short part).
+
+        Returns:
+            ``(K,)`` int array: entry ``i`` is the prompt channel that mirrors
+            channel ``i`` (``i`` itself when it has no partner).
+        """
+
+        def forms(name: str) -> Tuple[str, ...]:
+            # A name and, for "view/node" names, its short part (as node_index).
+            return (name, name.split("/", 1)[1]) if "/" in name else (name,)
+
+        _require_names(self.nodes, "prompt_nodes")
+        partner = {}
+        for a, b in symmetries:
+            for fa in forms(str(a)):
+                for fb in forms(str(b)):
+                    partner.setdefault(fa, set()).add(fb)
+                    partner.setdefault(fb, set()).add(fa)
+        out = np.arange(len(self.nodes))
+        for i, alts in enumerate(self.nodes):
+            mates = set().union(*(partner.get(n, set()) for n in alts))
+            for j, other in enumerate(self.nodes):
+                if j != i and mates & set(other):
+                    out[i] = j
+                    break
+        return out
+
+
+#: Error raised for configs that still set ``prompt_role_nodes``.
+PROMPT_ROLE_NODES_REMOVED = (
+    "data_config.preprocessing.prompt_role_nodes is no longer supported: prompts "
+    "no longer have built-in roles. List the prompted nodes in "
+    "data_config.preprocessing.prompt_nodes (one channel each, in the order of "
+    "the old roles; a list entry gives alternative names) and the line channels "
+    "in prompt_edges. See docs/guides/topdown-pose-options.md."
+)
+
+
+def _endpoint(
+    alts: Tuple[Tuple[int, ...], ...],
+    xy: torch.Tensor,
+    w: torch.Tensor,
+    valid: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``(B, 2)`` point and ``(B,)`` weight of an edge endpoint.
+
+    The first alternative whose nodes are all present wins (midpoint of its
+    nodes, weight = their smallest). With none present the weight is 0 (the
+    point is then any finite value).
+    """
+    pts, ws, oks = [], [], []
+    for group in alts:
+        idx = list(group)
+        if len(idx) == 1:
+            p, gw = xy[:, idx[0]], w[:, idx[0]]
+        else:
+            p = xy[:, idx].sum(dim=1) / float(len(idx))
+            gw = w[:, idx].min(dim=1).values
+        pts.append(p)
+        ws.append(gw)
+        oks.append(valid[:, idx].all(dim=1))
+    point = pts[-1]
+    weight = torch.zeros_like(ws[-1])
+    for p, gw, ok in zip(reversed(pts), reversed(ws), reversed(oks)):
+        point = torch.where(ok.unsqueeze(-1), p, point)
+        weight = torch.where(ok, gw, weight)
+    return point, weight
 
 
 def render_spatial_prompt(
@@ -135,49 +417,47 @@ def render_spatial_prompt(
     hw: Tuple[int, int],
     sigma: float = 16.0,
     line_sigma: Optional[float] = None,
+    edges: Sequence[PromptEdge] = (),
 ) -> torch.Tensor:
-    """Render 4 canonical keypoints + soft nose-to-tailbase torso line in crop space.
+    """Draw prompted points and edge lines in crop space.
 
-    Pure tensor implementation with zero GPU->CPU syncs, safe for ``torch.compile``
-    and empty batches.
+    Pure tensor code without GPU->CPU syncs; safe for empty batches.
 
     Args:
-        kpts: ``(B, 4, 2)`` (or ``(4, 2)``) float coordinates in crop pixel-center
-            space, ordered ``[nose, left_ear, right_ear, tail_base]``. NaN marks
-            missing/absent keypoints.
-        vis: Optional ``(B, 4)`` (or ``(4,)``) visibility/confidence weights in
-            ``[0, 1]``. ``None`` weights every finite keypoint by ``1.0``.
-        hw: Output spatial size ``(H, W)`` in crop pixels.
-        sigma: Gaussian standard deviation in crop pixels for channels 0..3. If
-            ``<= 0``, defaults to ``0.0625 * min(H, W)`` (16 px at 256x256).
-        line_sigma: Gaussian standard deviation for channel 4 (soft torso line).
-            Defaults to ``sigma``.
+        kpts: ``(B, K, 2)`` (or ``(K, 2)``) points in crop pixel-center
+            coordinates, in ``prompt_nodes`` order. NaN marks a missing point.
+        vis: Optional ``(B, K)`` (or ``(K,)``) visibility weights in ``[0, 1]``.
+            ``None`` weights every finite point by 1.
+        hw: Output ``(H, W)``.
+        sigma: Gaussian standard deviation of the point channels in crop pixels;
+            ``<= 0`` uses ``0.0625 * min(H, W)``.
+        line_sigma: Standard deviation of the edge channels (default ``sigma``).
+        edges: The line channels (:class:`PromptEdge`), drawn after the points.
 
     Returns:
-        ``(B, 5, H, W)`` float32 prompt tensor in ``[0, 1]``.
+        ``(B, K + len(edges), H, W)`` float32 maps in ``[0, 1]``.
     """
     squeeze_batch = False
     if kpts.ndim == 2:
         kpts = kpts.unsqueeze(0)
         squeeze_batch = True
-    if kpts.ndim != 3 or kpts.shape[1] != 4 or kpts.shape[2] != 2:
+    if kpts.ndim != 3 or kpts.shape[2] != 2:
         raise ValueError(
-            f"kpts must have shape (B, 4, 2) or (4, 2), got {tuple(kpts.shape)}."
+            f"kpts must have shape (B, K, 2) or (K, 2), got {tuple(kpts.shape)}."
         )
 
     H, W = int(hw[0]), int(hw[1])
-    B = kpts.shape[0]
+    B, K = kpts.shape[0], kpts.shape[1]
+    C = K + len(edges)
     device = kpts.device
     kpts_f = kpts.to(dtype=torch.float32)
 
     if B == 0:
-        out = torch.zeros(
-            (0, PROMPT_CHANNELS_KPT4, H, W), device=device, dtype=torch.float32
-        )
+        out = torch.zeros((0, C, H, W), device=device, dtype=torch.float32)
         return out[0] if squeeze_batch else out
 
     if vis is None:
-        vis_f = torch.ones((B, 4), device=device, dtype=torch.float32)
+        vis_f = torch.ones((B, K), device=device, dtype=torch.float32)
     else:
         vis_f = vis.to(device=device, dtype=torch.float32)
         if vis_f.ndim == 1:
@@ -192,56 +472,202 @@ def render_spatial_prompt(
     w = torch.where(valid, vis_f.clamp(0.0, 1.0), torch.zeros_like(vis_f))
     xy = torch.where(valid.unsqueeze(-1), kpts_f, torch.zeros_like(kpts_f))
 
-    # Channels 0..3: separable 2D Gaussians at [nose, left_ear, right_ear, tail_base].
+    # Point channels: separable 2D Gaussians.
     xs = torch.arange(W, device=device, dtype=torch.float32)  # (W,)
     ys = torch.arange(H, device=device, dtype=torch.float32)  # (H,)
-    dx = xs[None, None, :] - xy[:, :, 0:1]  # (B, 4, W)
-    dy = ys[None, None, :] - xy[:, :, 1:2]  # (B, 4, H)
-    gx = torch.exp((dx * dx) * inv_2s2)  # (B, 4, W)
-    gy = torch.exp((dy * dy) * inv_2s2)  # (B, 4, H)
-    ch_kpts = w[:, :, None, None] * (
-        gy[:, :, :, None] * gx[:, :, None, :]
-    )  # (B, 4, H, W)
+    dx = xs[None, None, :] - xy[:, :, 0:1]  # (B, K, W)
+    dy = ys[None, None, :] - xy[:, :, 1:2]  # (B, K, H)
+    gx = torch.exp((dx * dx) * inv_2s2)  # (B, K, W)
+    gy = torch.exp((dy * dy) * inv_2s2)  # (B, K, H)
+    channels = [w[:, :, None, None] * (gy[:, :, :, None] * gx[:, :, None, :])]
 
-    # Channel 4: soft nose -> tail_base torso-line capsule (ear-midpoint fallback if nose absent).
-    has_nose = valid[:, 0]
-    has_ears = valid[:, 1] & valid[:, 2]
-    ear_mid = 0.5 * (xy[:, 1] + xy[:, 2])
-    ear_w = torch.minimum(w[:, 1], w[:, 2])
-    head_xy = torch.where(has_nose.unsqueeze(-1), xy[:, 0], ear_mid)  # (B, 2)
-    head_w = torch.where(
-        has_nose,
-        w[:, 0],
-        torch.where(has_ears, ear_w, torch.zeros_like(w[:, 0])),
-    )  # (B,)
-    tb_xy = xy[:, 3]  # (B, 2)
-    tb_w = w[:, 3]  # (B,)
-    w_line = torch.sqrt((head_w * tb_w).clamp_min(0.0))  # (B,)
+    # Edge channels: a soft capsule around each segment.
+    for edge in edges:
+        a_xy, a_w = _endpoint(edge.start, xy, w, valid)
+        b_xy, b_w = _endpoint(edge.end, xy, w, valid)
+        w_line = torch.sqrt((a_w * b_w).clamp_min(0.0))  # (B,)
+        ab = b_xy - a_xy  # (B, 2)
+        ab_sq = (ab * ab).sum(dim=-1).clamp_min(1e-6)  # (B,)
+        ap_x = xs[None, None, :] - a_xy[:, 0:1, None]  # (B, 1, W)
+        ap_y = ys[None, :, None] - a_xy[:, 1:2, None]  # (B, H, 1)
+        # Projection parameter t in [0, 1] along the segment.
+        proj = (ap_x * ab[:, 0:1, None] + ap_y * ab[:, 1:2, None]) / ab_sq[
+            :, None, None
+        ]
+        t = proj.clamp(0.0, 1.0)  # (B, H, W)
+        rx = ap_x - t * ab[:, 0:1, None]
+        ry = ap_y - t * ab[:, 1:2, None]
+        d2 = rx * rx + ry * ry
+        line = w_line[:, None, None] * torch.exp(d2 * inv_2ls2)  # (B, H, W)
+        channels.append(line.unsqueeze(1))
 
-    ab = tb_xy - head_xy  # (B, 2)
-    ab_sq = (ab * ab).sum(dim=-1).clamp_min(1e-6)  # (B,)
-    ap_x = xs[None, None, :] - head_xy[:, 0:1, None]  # (B, 1, W)
-    ap_y = ys[None, :, None] - head_xy[:, 1:2, None]  # (B, H, 1)
-    # Broadcasted projection parameter t in [0, 1] along segment head -> tail_base.
-    proj = (ap_x * ab[:, 0:1, None] + ap_y * ab[:, 1:2, None]) / ab_sq[:, None, None]
-    t = proj.clamp(0.0, 1.0)  # (B, H, W)
-    rx = ap_x - t * ab[:, 0:1, None]
-    ry = ap_y - t * ab[:, 1:2, None]
-    d2 = rx * rx + ry * ry
-    ch_line = w_line[:, None, None] * torch.exp(d2 * inv_2ls2)  # (B, H, W)
-
-    out = torch.cat([ch_kpts, ch_line.unsqueeze(1)], dim=1)  # (B, 5, H, W)
+    out = torch.cat(channels, dim=1)  # (B, C, H, W)
     return out[0] if squeeze_batch else out
+
+
+def render_spatial_prompt_with_neighbors(
+    kpts: torch.Tensor,
+    vis: Optional[torch.Tensor],
+    nbr_kpts: Optional[torch.Tensor],
+    nbr_vis: Optional[torch.Tensor],
+    hw: Tuple[int, int],
+    sigma: float = 16.0,
+    line_sigma: Optional[float] = None,
+    edges: Sequence[PromptEdge] = (),
+) -> torch.Tensor:
+    """Target channels followed by the neighbours' (their element-wise maximum).
+
+    Args:
+        kpts: ``(B, K, 2)`` target points in crop coordinates.
+        vis: Optional ``(B, K)`` target visibilities.
+        nbr_kpts: Optional ``(B, M, K, 2)`` neighbour points in crop coordinates
+            (NaN for padded / absent entries).
+        nbr_vis: Optional ``(B, M, K)`` neighbour visibilities.
+        hw: Output ``(H, W)``.
+        sigma: Point Gaussian standard deviation in crop pixels.
+        line_sigma: Edge standard deviation (default ``sigma``).
+        edges: The line channels.
+
+    Returns:
+        ``(B, 2 * (K + len(edges)), H, W)`` float32 maps. Without neighbours
+        the second half is exactly zero.
+    """
+    target_ch = render_spatial_prompt(
+        kpts, vis, hw, sigma=sigma, line_sigma=line_sigma, edges=edges
+    )
+    squeeze_batch = target_ch.ndim == 3
+    if squeeze_batch:
+        target_ch = target_ch.unsqueeze(0)
+    B, C, H, W = target_ch.shape
+    K = C - len(edges)
+
+    nk, nv = nbr_kpts, nbr_vis
+    if nk is not None and nk.ndim == 3:
+        nk = nk.unsqueeze(0)
+        if nv is not None and nv.ndim == 2:
+            nv = nv.unsqueeze(0)
+    if nk is None or nk.numel() == 0 or nk.shape[1] == 0:
+        nbr_ch = torch.zeros_like(target_ch)
+    else:
+        M = nk.shape[1]
+        rendered = render_spatial_prompt(
+            nk.reshape(B * M, K, 2),
+            nv.reshape(B * M, K) if nv is not None else None,
+            hw,
+            sigma=sigma,
+            line_sigma=line_sigma,
+            edges=edges,
+        )
+        nbr_ch = rendered.reshape(B, M, C, H, W).amax(dim=1)
+
+    out = torch.cat([target_ch, nbr_ch], dim=1)
+    return out[0] if squeeze_batch else out
+
+
+def render_frame_neighbor_prompts(
+    boxes: torch.Tensor,
+    kpts: torch.Tensor,
+    vis: Optional[torch.Tensor],
+    M: torch.Tensor,
+    crop_hw: Tuple[int, int],
+    *,
+    sigma: float = 16.0,
+    iou_thr: float = 0.05,
+    max_neighbors: int = 8,
+    sample_inds: Optional[torch.Tensor] = None,
+    edges: Sequence[PromptEdge] = (),
+) -> torch.Tensor:
+    """Target + neighbour prompts for the detections of a batch.
+
+    For each crop ``i``, the other detections of the same frame whose box has
+    ``IoU > iou_thr`` with box ``i`` (at most ``max_neighbors``, highest IoU
+    first) are the neighbours: their points are mapped into crop ``i`` with
+    ``M[i]`` and drawn as the second half of the channels.
+
+    Args:
+        boxes: ``(N, 4)`` xyxy boxes in frame pixels (the detections that seed
+            crops; callers pass only those that passed the score threshold).
+        kpts: ``(N, K, 2)`` points in frame pixels, in ``prompt_nodes`` order.
+        vis: Optional ``(N, K)`` visibilities (default: finite points are 1).
+        M: ``(N, 2, 3)`` frame -> crop affines.
+        crop_hw: Crop ``(H, W)``.
+        sigma: Point Gaussian standard deviation in crop pixels.
+        iou_thr: Box IoU above which another detection is a neighbour.
+        max_neighbors: Most neighbours drawn per crop.
+        sample_inds: ``(N,)`` frame of each detection (default: one frame).
+        edges: The line channels.
+
+    Returns:
+        ``(N, 2 * (K + len(edges)), H, W)`` float32 maps.
+    """
+    from sleap_nn.data.oriented_crop import apply_affine_points
+
+    N, K = kpts.shape[0], kpts.shape[1]
+    H, W = int(crop_hw[0]), int(crop_hw[1])
+    device = boxes.device
+    if N == 0:
+        return torch.zeros(
+            (0, 2 * (K + len(edges)), H, W), device=device, dtype=torch.float32
+        )
+
+    b = boxes.to(device=device, dtype=torch.float32)
+    k = kpts.to(device=device, dtype=torch.float32)
+    v = (
+        vis.to(device=device, dtype=torch.float32)
+        if vis is not None
+        else torch.isfinite(k).all(dim=-1).float()
+    )
+    M_f = M.to(device=device, dtype=torch.float32)
+    target_kpts_crop = apply_affine_points(k, M_f)
+
+    # Pairwise box IoU (N, N).
+    x1 = torch.maximum(b[:, None, 0], b[None, :, 0])
+    y1 = torch.maximum(b[:, None, 1], b[None, :, 1])
+    x2 = torch.minimum(b[:, None, 2], b[None, :, 2])
+    y2 = torch.minimum(b[:, None, 3], b[None, :, 3])
+    inter = (x2 - x1).clamp_min(0.0) * (y2 - y1).clamp_min(0.0)
+    area = (b[:, 2] - b[:, 0]).clamp_min(1.0) * (b[:, 3] - b[:, 1]).clamp_min(1.0)
+    iou = inter / (area[:, None] + area[None, :] - inter).clamp_min(1e-6)
+
+    eye = torch.eye(N, device=device, dtype=torch.bool)
+    same_frame = (
+        (sample_inds[:, None] == sample_inds[None, :])
+        if sample_inds is not None
+        else torch.ones((N, N), device=device, dtype=torch.bool)
+    )
+    nbr_mask = same_frame & (~eye) & (iou > float(iou_thr))
+
+    m_cap = max(1, int(max_neighbors))
+    nbr_kpts = torch.full(
+        (N, m_cap, K, 2), float("nan"), device=device, dtype=torch.float32
+    )
+    nbr_vis = torch.zeros((N, m_cap, K), device=device, dtype=torch.float32)
+    if bool(nbr_mask.any()):
+        iou_masked = torch.where(nbr_mask, iou, torch.full_like(iou, -1.0))
+        k_take = min(m_cap, N)
+        top_vals, top_idx = torch.topk(iou_masked, k=k_take, dim=1)
+        valid_nbr = top_vals > float(iou_thr)
+        warped = apply_affine_points(k[top_idx], M_f)  # (N, k_take, K, 2)
+        nbr_kpts[:, :k_take] = torch.where(
+            valid_nbr[:, :, None, None], warped, nbr_kpts[:, :k_take]
+        )
+        raw_nv = v[top_idx]
+        nbr_vis[:, :k_take] = torch.where(
+            valid_nbr[:, :, None], raw_nv, torch.zeros_like(raw_nv)
+        )
+
+    return render_spatial_prompt_with_neighbors(
+        target_kpts_crop, v, nbr_kpts, nbr_vis, (H, W), sigma=sigma, edges=edges
+    )
 
 
 @dataclass
 class PromptAugConfig:
-    """Training-time augmentation knobs for 4-keypoint spatial prompts.
+    """Training-time augmentation of spatial prompt keypoints.
 
-    Calibrated to typical Stage-1 detector keypoint error and visibility
-    distributions so Stage 2 uses the prompt as an instance-selection cue in
-    crowds without overfitting to exact prompt coordinates and while remaining
-    fully backward-compatible with box-only inference via full prompt dropout.
+    Simulates stage-1 detector errors so the pose model uses the prompt as an
+    instance-selection cue without trusting its exact coordinates, and keeps
+    prompt-free (box-only) inference working through full prompt dropout.
     """
 
     dropout_p: float = 0.30
@@ -251,6 +677,19 @@ class PromptAugConfig:
     jitter_tail_p: float = 0.25
     single_corrupt_p: float = 0.15
     oob_margin: float = 0.15
+    neighbor_dropout_p: float = 0.50
+    max_neighbors: int = 8
+    neighbor_iou_thr: float = 0.05
+
+
+def _soft_visibility(rng: np.random.Generator) -> float:
+    """A stage-1-like visibility weight for a kept prompt point."""
+    u = rng.random()
+    if u < 0.55:
+        return float(rng.uniform(0.75, 1.0))
+    if u < 0.85:
+        return float(rng.uniform(0.30, 0.75))
+    return float(rng.uniform(0.08, 0.30))
 
 
 def augment_prompt_keypoints(
@@ -261,29 +700,34 @@ def augment_prompt_keypoints(
     apply_aug: bool = True,
     aug_cfg: Optional[PromptAugConfig] = None,
     neighbor_kpts_crop: Optional[np.ndarray] = None,
+    flip_idx: Optional[Sequence[int]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Produce ``(prompt_kpts, prompt_vis)`` in crop coords for one training/val sample.
+    """``(prompt_kpts, prompt_vis)`` in crop coordinates for one sample.
 
     Args:
-        kpts_crop: ``(4, 2)`` float32 canonical keypoints already warped to crop
-            coordinates (with L/R ears swapped if the crop was flipped).
-        crop_hw: ``(H, W)`` crop dimensions.
-        rng: Worker NumPy RNG (required when ``apply_aug=True``).
-        apply_aug: If ``False`` (validation), returns clean in-crop prompts with
-            ``vis=1.0`` for valid keypoints and ``0.0`` for missing/OOB ones.
-        aug_cfg: Optional :class:`PromptAugConfig` overrides.
-        neighbor_kpts_crop: Optional ``(M, 4, 2)`` float32 canonical keypoints of
-            other instances in the same frame, already warped/flipped with the
-            crop, used for realistic single-keypoint neighbor swaps.
+        kpts_crop: ``(K, 2)`` prompt points already warped to the crop (and
+            permuted by ``flip_idx`` if the crop was mirrored).
+        crop_hw: ``(H, W)``.
+        rng: Worker NumPy RNG (required when ``apply_aug``).
+        apply_aug: ``False`` (validation) returns the clean in-crop points with
+            visibility 1 (0 for missing / out-of-crop ones).
+        aug_cfg: :class:`PromptAugConfig` overrides.
+        neighbor_kpts_crop: Optional ``(M, K, 2)`` points of the other instances
+            of the frame in crop coordinates, used for realistic swaps onto a
+            neighbour's point.
+        flip_idx: ``(K,)`` mirror partner of each prompt point (from the
+            skeleton symmetries); a corrupted point with a present partner may
+            be swapped with it. ``None``: no partners.
 
     Returns:
-        ``(aug_kpts, aug_vis)`` with shapes ``(4, 2)`` and ``(4,)`` float32.
+        ``(aug_kpts, aug_vis)`` with shapes ``(K, 2)`` and ``(K,)`` float32.
     """
     cfg = aug_cfg or PromptAugConfig()
     H, W = float(crop_hw[0]), float(crop_hw[1])
     side = min(H, W)
 
     pts = np.asarray(kpts_crop, dtype=np.float32).copy()
+    K = pts.shape[0]
     valid = np.isfinite(pts).all(axis=-1)
     margin_x = cfg.oob_margin * W
     margin_y = cfg.oob_margin * H
@@ -300,32 +744,26 @@ def augment_prompt_keypoints(
     if not apply_aug or rng is None or not in_bounds.any():
         return pts, vis
 
-    # 1. Full prompt dropout (box-only backward compatibility + crowd robustness).
+    empty = np.full((K, 2), np.nan, dtype=np.float32), np.zeros(K, dtype=np.float32)
+    # 1. Full prompt dropout (box-only inference stays supported).
     if cfg.dropout_p > 0.0 and rng.random() < cfg.dropout_p:
-        return np.full((4, 2), np.nan, dtype=np.float32), np.zeros(4, dtype=np.float32)
+        return empty
 
-    # 2. Independent per-keypoint dropout.
+    # 2. Independent per-point dropout.
     keep = in_bounds.copy()
     if cfg.kpt_drop_p > 0.0:
-        drop = rng.random(4) < cfg.kpt_drop_p
-        keep = keep & ~drop
+        keep = keep & ~(rng.random(K) < cfg.kpt_drop_p)
     if not keep.any():
-        return np.full((4, 2), np.nan, dtype=np.float32), np.zeros(4, dtype=np.float32)
+        return empty
 
     pts[~keep] = np.nan
     vis[:] = 0.0
 
-    # 3. Realistic Stage-1 soft visibility weights on kept keypoints.
+    # 3. Soft visibility weights on the kept points.
     for k in np.flatnonzero(keep):
-        u = rng.random()
-        if u < 0.55:
-            vis[k] = float(rng.uniform(0.75, 1.0))
-        elif u < 0.85:
-            vis[k] = float(rng.uniform(0.30, 0.75))
-        else:
-            vis[k] = float(rng.uniform(0.08, 0.30))
+        vis[k] = _soft_visibility(rng)
 
-    # 4. Stage-1-calibrated core + heavy-tail Gaussian coordinate jitter.
+    # 4. Core + heavy-tail Gaussian coordinate jitter.
     if cfg.jitter_sigma > 0.0 or cfg.jitter_tail_sigma > 0.0:
         for k in np.flatnonzero(keep):
             use_tail = cfg.jitter_tail_p > 0.0 and rng.random() < cfg.jitter_tail_p
@@ -333,13 +771,13 @@ def augment_prompt_keypoints(
             if sig > 0.0:
                 pts[k] += rng.normal(0.0, sig, size=2).astype(np.float32)
 
-    # 5. Synthetic single-keypoint swap / outlier corruption (15% default).
+    # 5. Corrupt one point: snap to a neighbour's, swap with its mirror partner,
+    # or move it far away.
     if cfg.single_corrupt_p > 0.0 and rng.random() < cfg.single_corrupt_p:
         kept_idx = np.flatnonzero(keep)
         if len(kept_idx) > 0:
             k_bad = int(rng.choice(kept_idx))
             swapped = False
-            # Prefer snapping to a real in-crop neighbor instance's keypoint when available.
             if (
                 neighbor_kpts_crop is not None
                 and len(neighbor_kpts_crop) > 0
@@ -360,9 +798,9 @@ def augment_prompt_keypoints(
                     ).astype(np.float32)
                     swapped = True
             if not swapped:
-                # L/R ear swap or large random displacement.
-                if k_bad in (1, 2) and keep[1] and keep[2] and rng.random() < 0.5:
-                    pts[1], pts[2] = pts[2].copy(), pts[1].copy()
+                mate = int(flip_idx[k_bad]) if flip_idx is not None else k_bad
+                if mate != k_bad and keep[mate] and rng.random() < 0.5:
+                    pts[k_bad], pts[mate] = pts[mate].copy(), pts[k_bad].copy()
                 else:
                     angle = float(rng.uniform(0.0, 2.0 * np.pi))
                     mag = float(rng.uniform(0.20, 0.40)) * side
@@ -372,17 +810,96 @@ def augment_prompt_keypoints(
     return pts, vis
 
 
+def augment_neighbor_prompt_keypoints(
+    neighbor_kpts_crop: Optional[np.ndarray],
+    n_points: int,
+    crop_hw: Tuple[int, int],
+    rng: Optional[np.random.Generator],
+    *,
+    apply_aug: bool = True,
+    aug_cfg: Optional[PromptAugConfig] = None,
+    drop_all: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Fixed-shape ``(M_max, K, 2)``, ``(M_max, K)`` neighbour prompts in crop space.
+
+    Neighbours with no point near the crop are skipped. In training the whole
+    neighbour set is dropped with ``neighbor_dropout_p``, and each kept
+    neighbour gets per-point dropout, soft visibilities and jitter.
+
+    Args:
+        neighbor_kpts_crop: ``(M, K, 2)`` neighbour points in crop coordinates,
+            or ``None``.
+        n_points: ``K`` (the output shape when there are no neighbours).
+        crop_hw: ``(H, W)``.
+        rng: Worker NumPy RNG.
+        apply_aug: Training augmentation on/off.
+        aug_cfg: :class:`PromptAugConfig` overrides.
+        drop_all: Return no neighbours (used when the target prompt is empty, so
+            the whole prompt is zero as in prompt-free inference).
+    """
+    cfg = aug_cfg or PromptAugConfig()
+    m_max = max(1, int(cfg.max_neighbors))
+    K = int(n_points)
+    H, W = float(crop_hw[0]), float(crop_hw[1])
+    side = min(H, W)
+
+    out_k = np.full((m_max, K, 2), np.nan, dtype=np.float32)
+    out_v = np.zeros((m_max, K), dtype=np.float32)
+    if drop_all or neighbor_kpts_crop is None or len(neighbor_kpts_crop) == 0:
+        return out_k, out_v
+    if apply_aug and rng is not None and cfg.neighbor_dropout_p > 0.0:
+        if rng.random() < cfg.neighbor_dropout_p:
+            return out_k, out_v
+
+    margin_x = cfg.oob_margin * W
+    margin_y = cfg.oob_margin * H
+    kept = 0
+    for mi in range(len(neighbor_kpts_crop)):
+        if kept >= m_max:
+            break
+        pts = np.asarray(neighbor_kpts_crop[mi], dtype=np.float32).copy()
+        valid = np.isfinite(pts).all(axis=-1)
+        in_b = (
+            valid
+            & (pts[:, 0] >= -margin_x)
+            & (pts[:, 0] <= W - 1.0 + margin_x)
+            & (pts[:, 1] >= -margin_y)
+            & (pts[:, 1] <= H - 1.0 + margin_y)
+        )
+        if not in_b.any():
+            continue
+        pts[~in_b] = np.nan
+        vis = in_b.astype(np.float32)
+        if apply_aug and rng is not None:
+            keep = in_b.copy()
+            if cfg.kpt_drop_p > 0.0:
+                keep = keep & ~(rng.random(K) < cfg.kpt_drop_p)
+            if not keep.any():
+                continue
+            pts[~keep] = np.nan
+            vis[:] = 0.0
+            for k in np.flatnonzero(keep):
+                vis[k] = _soft_visibility(rng)
+                if cfg.jitter_sigma > 0.0:
+                    sig = cfg.jitter_sigma * side
+                    pts[k] += rng.normal(0.0, sig, size=2).astype(np.float32)
+        out_k[kept] = pts
+        out_v[kept] = vis
+        kept += 1
+    return out_k, out_v
+
+
 class SpatialPromptAdapter(nn.Module):
     """Zero-initialized patch-embedding residual adapter for spatial prompts.
 
-    Projects a ``(B, in_channels, H, W)`` spatial prompt map directly into the
-    ViT's ``(B, embed_dim, H/patch, W/patch)`` patch-token grid via a single
-    strided ``Conv2d`` whose weights and bias are initialized to exact zeros.
+    Projects a ``(B, in_channels, H, W)`` prompt into the ViT's ``(B, embed_dim,
+    H/patch, W/patch)`` patch-token grid with one strided ``Conv2d`` whose
+    weight and bias start at exactly zero.
     """
 
     def __init__(
         self,
-        in_channels: int = PROMPT_CHANNELS_KPT4,
+        in_channels: int,
         embed_dim: int = 768,
         patch_size: int = 16,
     ) -> None:
@@ -407,23 +924,44 @@ class SpatialPromptAdapter(nn.Module):
             nn.init.zeros_(self.proj.bias)
 
     def forward(self, prompt: torch.Tensor) -> torch.Tensor:
-        """Project ``(B, C_p, H, W)`` spatial prompt to ``(B, D, gh, gw)``."""
+        """Project ``(B, C_p, H, W)`` spatial prompt to ``(B, D, gh, gw)``.
+
+        A prompt with fewer channels than the adapter (a target-only prompt for
+        a neighbour-aware adapter) is zero-padded; extra channels are dropped.
+        """
+        c_in = prompt.shape[1]
+        if c_in < self.in_channels:
+            pad = prompt.new_zeros(
+                (prompt.shape[0], self.in_channels - c_in) + tuple(prompt.shape[2:])
+            )
+            prompt = torch.cat([prompt, pad], dim=1)
+        elif c_in > self.in_channels:
+            prompt = prompt[:, : self.in_channels]
         return self.proj(prompt)
 
     @staticmethod
     def add_to_patch_embeddings(pe: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
         """Add ``delta (B, D, gh, gw)`` to ViT ``patch_embed`` output ``pe``.
 
-        Supports all three timm / HF patch-embedding layouts:
+        Supports the timm / HF patch-embedding layouts (square and rectangular
+        grids):
         - ``NHWC``: ``(B, gh, gw, D)`` (timm EVA / DINOv3)
         - ``NCHW``: ``(B, D, gh, gw)``
         - ``NLC``: ``(B, gh * gw, D)`` (standard timm / HF ViT)
         """
         delta = delta.to(dtype=pe.dtype, device=pe.device)
         if pe.ndim == 4:
-            if pe.shape[-1] == delta.shape[1] and pe.shape[1] == delta.shape[2]:
+            if (
+                pe.shape[-1] == delta.shape[1]
+                and pe.shape[1] == delta.shape[2]
+                and pe.shape[2] == delta.shape[3]
+            ):
                 return pe + delta.permute(0, 2, 3, 1)
-            if pe.shape[1] == delta.shape[1] and pe.shape[2] == delta.shape[2]:
+            if (
+                pe.shape[1] == delta.shape[1]
+                and pe.shape[2] == delta.shape[2]
+                and pe.shape[3] == delta.shape[3]
+            ):
                 return pe + delta
         elif pe.ndim == 3:
             if (

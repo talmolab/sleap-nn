@@ -1,4 +1,4 @@
-"""Unit tests for the zero-initialized 4-keypoint + torso-line spatial prompt adapter."""
+"""Unit tests for the zero-initialized spatial prompt adapter (points + edge lines)."""
 
 from __future__ import annotations
 
@@ -15,12 +15,11 @@ from omegaconf import OmegaConf
 
 from sleap_nn.architectures.model import Model
 from sleap_nn.architectures.prompt_adapter import (
-    PROMPT_CHANNELS_KPT4,
     PromptAugConfig,
+    PromptSpec,
     SpatialPromptAdapter,
     augment_prompt_keypoints,
     render_spatial_prompt,
-    resolve_prompt_indices,
 )
 from sleap_nn.config.model_config import (
     CenteredInstanceConfMapsConfig,
@@ -42,6 +41,16 @@ from sleap_nn.training.lightning_modules import (
     LightningModel,
     TopDownCenteredInstanceLightningModule,
 )
+
+#: Four prompted nodes and one line from p0 (else the p1-p2 midpoint) to p3.
+PART_NAMES = ["p0", "p1", "p2", "p3"]
+SPEC = PromptSpec.build(PART_NAMES, [[["p0", ["p1", "p2"]], "p3"]])
+EDGES = SPEC.edges
+PROMPT_PRE = {
+    "prompt_mode": "keypoints",
+    "prompt_nodes": PART_NAMES,
+    "prompt_edges": [[["p0", ["p1", "p2"]], "p3"]],
+}
 
 
 def _tiny_dinov3_dir(tmp_path: Path) -> str:
@@ -137,24 +146,26 @@ def _make_prompted_lm(
         HeadConfig(
             centered_instance=CenteredInstanceConfig(
                 confmaps=CenteredInstanceConfMapsConfig(
-                    part_names=["nose", "left_ear", "right_ear", "tail_base"],
+                    part_names=PART_NAMES,
                     sigma=2.0,
                     output_stride=4,
                 )
             )
         )
     )
-    return TopDownCenteredInstanceLightningModule(
+    lm = TopDownCenteredInstanceLightningModule(
         model_type="centered_instance",
         backbone_type="pretrained",
         backbone_config=bcfg,
         head_configs=hcfg,
         init_weights=init_weights,
     )
+    lm.prompt_spec = SPEC
+    return lm
 
 
 def test_render_spatial_prompt_geometry_and_fallback():
-    """Verify peak locations, visibility scaling, torso line, ear-midpoint fallback, and NaN safety."""
+    """Peak locations, visibility scaling, the edge line, its midpoint fallback, NaN safety."""
     kpts = torch.tensor(
         [
             [[64.0, 64.0], [80.0, 50.0], [80.0, 78.0], [192.0, 64.0]],
@@ -171,8 +182,8 @@ def test_render_spatial_prompt_geometry_and_fallback():
         ],
         dtype=torch.float32,
     )
-    pmap = render_spatial_prompt(kpts, vis, (256, 256), sigma=12.0)
-    assert pmap.shape == (3, PROMPT_CHANNELS_KPT4, 256, 256)
+    pmap = render_spatial_prompt(kpts, vis, (256, 256), sigma=12.0, edges=EDGES)
+    assert pmap.shape == (3, 5, 256, 256)
     assert torch.isfinite(pmap).all()
     assert float(pmap.min()) >= 0.0
     assert float(pmap.max()) <= 1.0 + 1e-6
@@ -182,23 +193,23 @@ def test_render_spatial_prompt_geometry_and_fallback():
     assert pytest.approx(float(pmap[0, 1, 50, 80]), abs=1e-5) == 0.5
     assert pytest.approx(float(pmap[0, 2, 78, 80]), abs=1e-5) == 0.9
     assert pytest.approx(float(pmap[0, 3, 64, 192]), abs=1e-5) == 0.5
-    # Midpoint of torso line (128, 64) peaks at sqrt(0.8 * 0.5).
+    # Midpoint of the line (128, 64) peaks at sqrt(0.8 * 0.5).
     expected_line0 = float(np.sqrt(0.8 * 0.5))
     assert pytest.approx(float(pmap[0, 4, 64, 128]), abs=1e-5) == expected_line0
     assert float(pmap[0, 4, 200, 128]) < 1e-4
 
-    # Sample 1: nose missing -> channel 0 is zero, torso line falls back to ear midpoint.
+    # Sample 1: p0 missing -> channel 0 is zero, the line starts at the p1-p2 midpoint.
     assert float(pmap[1, 0].abs().max()) == 0.0
     expected_line1 = float(np.sqrt(min(0.64, 0.81) * 0.25))
     assert pytest.approx(float(pmap[1, 4, 64, 136]), abs=1e-5) == expected_line1
 
-    # Sample 2: tail_base missing -> channel 3 and torso line channel 4 are zero.
+    # Sample 2: p3 missing -> channel 3 and the line channel 4 are zero.
     assert float(pmap[2, 3].abs().max()) == 0.0
     assert float(pmap[2, 4].abs().max()) == 0.0
 
     # Empty batch works without error.
     empty = render_spatial_prompt(
-        torch.zeros((0, 4, 2)), torch.zeros((0, 4)), (256, 256)
+        torch.zeros((0, 4, 2)), torch.zeros((0, 4)), (256, 256), edges=EDGES
     )
     assert empty.shape == (0, 5, 256, 256)
 
@@ -335,7 +346,7 @@ def test_prompt_augmentation_dropout_jitter_and_neighbor_swap():
 
 
 def test_warp_dataset_emits_flipped_prompts_and_schema_merge(tmp_path: Path):
-    """WarpCenteredInstanceDataset emits prompt_kpts/prompt_vis and swaps L/R ears on flip."""
+    """WarpCenteredInstanceDataset emits prompt points and swaps mirror partners on flip."""
     import cv2
 
     # Synthetic 2-instance RGB frame and labels.
@@ -344,8 +355,8 @@ def test_warp_dataset_emits_flipped_prompts_and_schema_merge(tmp_path: Path):
     cv2.imwrite(str(img_path), img)
 
     sk = sio.Skeleton(
-        nodes=["skel-x/nose", "skel-x/ear_l", "skel-x/ear_r", "skel-x/tb"],
-        symmetries=[("skel-x/ear_l", "skel-x/ear_r")],
+        nodes=["view/p0", "view/p1", "view/p2", "view/p3"],
+        symmetries=[("view/p1", "view/p2")],
     )
     inst_a = sio.Instance.from_numpy(
         np.array(
@@ -377,13 +388,8 @@ def test_warp_dataset_emits_flipped_prompts_and_schema_merge(tmp_path: Path):
     )
     labels = sio.Labels(labeled_frames=[lf], videos=[vid], skeletons=[sk])
 
-    role_nodes = {
-        "nose": ["skel-x/nose"],
-        "left_ear": ["skel-x/ear_l"],
-        "right_ear": ["skel-x/ear_r"],
-        "tail_base": ["skel-x/tb"],
-    }
-    assert resolve_prompt_indices(sk.node_names, role_nodes).tolist() == [0, 1, 2, 3]
+    # Prompt names match a skeleton's "view/<name>" nodes by their short name.
+    assert SPEC.node_index(sk.node_names).tolist() == [0, 1, 2, 3]
 
     head_cfg = OmegaConf.structured(
         CenteredInstanceConfMapsConfig(
@@ -405,8 +411,7 @@ def test_warp_dataset_emits_flipped_prompts_and_schema_merge(tmp_path: Path):
         apply_aug=True,
         gpu_confmaps=True,
         return_flip=True,
-        prompt_mode="kpt4",
-        prompt_role_nodes=role_nodes,
+        prompt_spec=SPEC,
         prompt_aug=PromptAugConfig(
             dropout_p=0.0,
             kpt_drop_p=0.0,
@@ -432,11 +437,10 @@ def test_warp_dataset_emits_flipped_prompts_and_schema_merge(tmp_path: Path):
         {
             "data_config": {
                 "preprocessing": {
-                    "prompt_mode": "kpt4",
+                    **PROMPT_PRE,
                     "prompt_sigma": 16.0,
                     "prompt_dropout_p": 0.30,
                     "prompt_vis_power": 2.0,
-                    "prompt_role_nodes": role_nodes,
                 }
             },
             "model_config": {
@@ -450,7 +454,8 @@ def test_warp_dataset_emits_flipped_prompts_and_schema_merge(tmp_path: Path):
             },
         },
     )
-    assert merged.data_config.preprocessing.prompt_mode == "kpt4"
+    assert merged.data_config.preprocessing.prompt_mode == "keypoints"
+    assert PromptSpec.from_preprocessing(merged.data_config.preprocessing) == SPEC
     assert merged.data_config.preprocessing.prompt_vis_power == pytest.approx(2.0)
     assert merged.model_config.backbone_config.pretrained.prompt_channels == 5
     assert (
@@ -460,7 +465,7 @@ def test_warp_dataset_emits_flipped_prompts_and_schema_merge(tmp_path: Path):
 
 
 class _FakeBBoxStage1:
-    """Stub Stage-1 box detector emitting optional 4-keypoint prompts."""
+    """Stub stage-1 box detector emitting optional keypoints."""
 
     use_gt_centroids = False
     use_gt_boxes = False
@@ -507,7 +512,7 @@ class _FakeBBoxStage1:
 
 
 def test_topdown_layer_stage1_to_stage2_prompt_wiring(tmp_path: Path):
-    """End-to-end Stage-1 -> Stage-2 wiring in TopDownLayer passes 4-kpt prompts into Stage 2."""
+    """End-to-end stage-1 -> stage-2 wiring in TopDownLayer passes prompts into stage 2."""
     torch.manual_seed(7)
     lm = _make_prompted_lm(_tiny_dinov3_dir(tmp_path), prompt_channels=5).eval()
 
@@ -534,12 +539,14 @@ def test_topdown_layer_stage1_to_stage2_prompt_wiring(tmp_path: Path):
         centered_instance_layer=ci_layer,
         crop_size=(128, 128),
         bbox_crop=BBoxCropSpec(aspect="square", padding=0.0),
+        prompt_spec=SPEC,
     )
     td_prompt_a = TopDownLayer(
         centroid_layer=_FakeBBoxStage1(kpts_a, vis_ok),
         centered_instance_layer=ci_layer,
         crop_size=(128, 128),
         bbox_crop=BBoxCropSpec(aspect="square", padding=0.0),
+        prompt_spec=SPEC,
     )
     out_box = td_box_only.predict(img)
     out_pa_zero = td_prompt_a.predict(img)
@@ -557,6 +564,7 @@ def test_topdown_layer_stage1_to_stage2_prompt_wiring(tmp_path: Path):
         centered_instance_layer=ci_layer,
         crop_size=(128, 128),
         bbox_crop=BBoxCropSpec(aspect="square", padding=0.0),
+        prompt_spec=SPEC,
     )
     out_pa = td_prompt_a.predict(img)
     out_pb = td_prompt_b.predict(img)
@@ -578,9 +586,9 @@ def test_prompt_vis_power_train_eval_parity(tmp_path: Path):
     batch = {"prompt_kpts": kpts, "prompt_vis": vis}
 
     expected_p2 = render_spatial_prompt(
-        kpts, vis.clamp(0.0, 1.0).pow(2.0), (128, 128), sigma=16.0
+        kpts, vis.clamp(0.0, 1.0).pow(2.0), (128, 128), sigma=16.0, edges=EDGES
     )
-    expected_p1 = render_spatial_prompt(kpts, vis, (128, 128), sigma=16.0)
+    expected_p1 = render_spatial_prompt(kpts, vis, (128, 128), sigma=16.0, edges=EDGES)
     assert float((expected_p2 - expected_p1).abs().max()) > 0.1
 
     for source_where in ("preprocessing", "backbone"):
@@ -594,12 +602,13 @@ def test_prompt_vis_power_train_eval_parity(tmp_path: Path):
         )
         cfg.model_config.head_configs.centered_instance = CenteredInstanceConfig(
             confmaps=CenteredInstanceConfMapsConfig(
-                part_names=["nose", "left_ear", "right_ear", "tail_base"],
+                part_names=PART_NAMES,
                 sigma=2.0,
                 output_stride=4,
             )
         )
-        cfg.data_config.preprocessing.prompt_mode = "kpt4"
+        for k, v in PROMPT_PRE.items():
+            cfg.data_config.preprocessing[k] = v
         cfg.data_config.preprocessing.prompt_vis_power = (
             2.0 if source_where == "preprocessing" else 1.0
         )
@@ -637,7 +646,7 @@ def test_export_metadata_prompt_fields_roundtrip(tmp_path: Path):
         backbone="pretrained",
         n_nodes=4,
         n_edges=0,
-        node_names=["nose", "left_ear", "right_ear", "tail_base"],
+        node_names=PART_NAMES,
         edge_inds=[],
         input_scale=1.0,
         input_channels=3,
@@ -722,7 +731,7 @@ def test_onnx_2input_export_and_ort_parity_prompted_and_box_only(tmp_path: Path)
         backbone="pretrained",
         n_nodes=4,
         n_edges=0,
-        node_names=["nose", "left_ear", "right_ear", "tail_base"],
+        node_names=PART_NAMES,
         edge_inds=[],
         input_scale=1.0,
         input_channels=3,
@@ -810,12 +819,14 @@ def test_onnx_2input_export_and_ort_parity_prompted_and_box_only(tmp_path: Path)
             centered_instance_layer=ci_eager,
             crop_size=(128, 128),
             bbox_crop=BBoxCropSpec(aspect="square", padding=0.0),
+            prompt_spec=SPEC,
         )
         td_exp = TopDownLayer(
             centroid_layer=stage1,
             centered_instance_layer=ci_exp,
             crop_size=(128, 128),
             bbox_crop=BBoxCropSpec(aspect="square", padding=0.0),
+            prompt_spec=SPEC,
         )
         out_e = td_eager.predict(img)
         out_x = td_exp.predict(img)
@@ -841,7 +852,10 @@ def test_cli_network_only_export_prompted_2input(tmp_path: Path):
     cfg = OmegaConf.structured(TrainingJobConfig())
     cfg.data_config.preprocessing.crop_size = 128
     cfg.data_config.preprocessing.ensure_rgb = True
-    cfg.data_config.preprocessing.prompt_mode = "kpt4"
+    for k, v in PROMPT_PRE.items():
+        cfg.data_config.preprocessing[k] = v
+    cfg.data_config.preprocessing.crop_pipeline = "warp"
+    cfg.data_config.preprocessing.crop_mode = "bbox"
     cfg.data_config.preprocessing.prompt_sigma = 16.0
     cfg.data_config.preprocessing.prompt_vis_power = 2.0
     cfg.model_config.backbone_config.unet = None
@@ -850,7 +864,7 @@ def test_cli_network_only_export_prompted_2input(tmp_path: Path):
     )
     cfg.model_config.head_configs.centered_instance = CenteredInstanceConfig(
         confmaps=CenteredInstanceConfMapsConfig(
-            part_names=["nose", "left_ear", "right_ear", "tail_base"],
+            part_names=PART_NAMES,
             sigma=2.0,
             output_stride=4,
         )
@@ -1016,17 +1030,123 @@ def test_gpu_prompt_overhead_minimal():
     vis = torch.rand(B, 4, device=device)
     with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
         for _ in range(10):
-            p = render_spatial_prompt(kpts, vis, (256, 256), sigma=16.0)
+            p = render_spatial_prompt(kpts, vis, (256, 256), sigma=16.0, edges=EDGES)
             _ = adapter(p)
     torch.cuda.synchronize()
     iters = 100
     t0 = time.perf_counter()
     with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
         for _ in range(iters):
-            p = render_spatial_prompt(kpts, vis, (256, 256), sigma=16.0)
+            p = render_spatial_prompt(kpts, vis, (256, 256), sigma=16.0, edges=EDGES)
             _ = adapter(p)
     torch.cuda.synchronize()
     ms_per_crop = (time.perf_counter() - t0) * 1000.0 / (iters * B)
     assert (
         ms_per_crop < 0.15
     ), f"Prompt render + adapter too slow: {ms_per_crop:.4f} ms/crop"
+
+
+def _tiny_hf_vit_dir(tmp_path: Path, family: str) -> str:
+    """A tiny randomly initialised Hugging Face ViT config (no download)."""
+    transformers = pytest.importorskip("transformers")
+    kw = dict(
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        intermediate_size=64,
+        patch_size=16,
+        image_size=224,
+    )
+    if family == "clip":
+        cfg = transformers.CLIPVisionConfig(**kw)
+    elif family == "siglip":
+        cfg = transformers.SiglipVisionConfig(**kw)
+    else:
+        cfg = transformers.ViTConfig(**kw)
+    out_dir = tmp_path / f"tiny_{family}"
+    cfg.save_pretrained(out_dir)
+    return out_dir.as_posix()
+
+
+@pytest.mark.parametrize("family", ["vit", "clip", "siglip"])
+def test_prompt_reaches_hf_vit_families(tmp_path: Path, family: str):
+    """The prompt changes the output and trains the adapter on every HF family.
+
+    CLIP and SigLIP name the module `embeddings.patch_embedding` (ViT, DINOv2:
+    `embeddings.patch_embeddings`); the prompt used to be dropped there.
+    """
+    torch.manual_seed(0)
+    model = _make_prompted_model(_tiny_hf_vit_dir(tmp_path, family))
+    adapter = model.backbone.prompt_adapter
+    with torch.no_grad():
+        for p in adapter.parameters():
+            p.normal_(0.0, 0.1)
+    x = torch.rand(2, 3, 64, 64)
+    prompt = torch.rand(2, 5, 64, 64)
+    plain = model(x)["CenteredInstanceConfmapsHead"]
+    prompted = model(x, prompt=prompt)["CenteredInstanceConfmapsHead"]
+    assert (prompted - plain).abs().max() > 1e-4
+    prompted.pow(2).mean().backward()
+    for p in adapter.parameters():
+        assert p.grad is not None and p.grad.abs().sum() > 0
+
+
+def test_prompt_channels_refused_without_a_patch_embedding_module(
+    tmp_path: Path, monkeypatch
+):
+    """An HF encoder the prompt cannot be added to is an error, not a no-op."""
+    from sleap_nn.architectures.pretrained import PretrainedBackbone
+
+    monkeypatch.setattr(PretrainedBackbone, "_hf_patch_embedding", lambda self: None)
+    with pytest.raises(ValueError, match="no embeddings.patch_embeddings"):
+        _make_prompted_model(_tiny_hf_vit_dir(tmp_path, "vit"))
+
+
+@pytest.mark.parametrize("family", ["clip", "siglip"])
+def test_prompted_onnx_export_keeps_the_prompt_input_on_hf_vit_families(
+    tmp_path: Path, family: str
+):
+    """The two-input export of a CLIP / SigLIP prompted model uses `prompt_maps`.
+
+    With the prompt dropped (the former patch-embedding lookup) the exporter
+    pruned the unused input although the metadata asks for it.
+    """
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+
+    from sleap_nn.export.exporters.onnx_exporter import export_to_onnx
+    from sleap_nn.export.wrappers.network import PromptedNetworkONNXWrapper
+
+    torch.manual_seed(3)
+    model = _make_prompted_model(_tiny_hf_vit_dir(tmp_path, family)).eval()
+    with torch.no_grad():
+        for p in model.backbone.prompt_adapter.parameters():
+            p.normal_(0.0, 0.1)
+    wrapper = PromptedNetworkONNXWrapper(
+        model, head_names=["CenteredInstanceConfmapsHead"]
+    ).eval()
+    path = export_to_onnx(
+        wrapper,
+        tmp_path / "model.onnx",
+        input_shape=(1, 3, 64, 64),
+        input_dtype=torch.float32,
+        output_names=["CenteredInstanceConfmapsHead"],
+        extra_inputs={"prompt_maps": ((1, 5, 64, 64), torch.float32)},
+        verify=True,
+    )
+    proto = onnx.load(path.as_posix())
+    assert [i.name for i in proto.graph.input] == ["image", "prompt_maps"]
+    sess = ort.InferenceSession(path.as_posix(), providers=["CPUExecutionProvider"])
+    image = np.random.default_rng(0).random((2, 3, 64, 64)).astype(np.float32)
+    zeros = np.zeros((2, 5, 64, 64), np.float32)
+    prompt = np.random.default_rng(1).random((2, 5, 64, 64)).astype(np.float32)
+    plain = sess.run(None, {"image": image, "prompt_maps": zeros})[0]
+    prompted = sess.run(None, {"image": image, "prompt_maps": prompt})[0]
+    assert np.abs(prompted - plain).max() > 1e-4
+    with torch.no_grad():
+        eager = wrapper(torch.from_numpy(image), torch.from_numpy(prompt))
+    if isinstance(eager, dict):
+        eager = eager["CenteredInstanceConfmapsHead"]
+    elif isinstance(eager, (tuple, list)):
+        eager = eager[0]
+    np.testing.assert_allclose(prompted, eager.numpy(), atol=1e-4, rtol=1e-4)

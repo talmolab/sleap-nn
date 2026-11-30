@@ -8402,14 +8402,13 @@ def _get_warp_centered_instance_datasets(
         ValueError: If the config cannot use the warp pipeline (it needs
             ``crop_mode="bbox"``, a resolved ``crop_size`` and ``scale=1.0``).
     """
-    from sleap_nn.architectures.prompt_adapter import PromptAugConfig
+    from sleap_nn.architectures.prompt_adapter import PromptAugConfig, PromptSpec
+    from sleap_nn.data.oriented_crop import OrientedCropSpec
     from sleap_nn.data.topdown_warp import InstanceFilter, WarpCenteredInstanceDataset
 
     pre = config.data_config.preprocessing
-    prompt_mode = pre.get("prompt_mode", None)
-    prompt_role_nodes = pre.get("prompt_role_nodes", None)
-    if prompt_role_nodes is not None:
-        prompt_role_nodes = OmegaConf.to_container(prompt_role_nodes, resolve=True)
+    prompt_spec = PromptSpec.from_preprocessing(pre)
+    oriented_crop = OrientedCropSpec.from_config(config)
     prompt_aug = (
         PromptAugConfig(
             dropout_p=float(pre.get("prompt_dropout_p", 0.30)),
@@ -8418,8 +8417,10 @@ def _get_warp_centered_instance_datasets(
             jitter_tail_sigma=float(pre.get("prompt_jitter_tail_sigma", 0.14)),
             jitter_tail_p=float(pre.get("prompt_jitter_tail_p", 0.25)),
             single_corrupt_p=float(pre.get("prompt_single_corrupt_p", 0.15)),
+            neighbor_dropout_p=float(pre.get("prompt_neighbor_dropout_p", 0.50)),
+            max_neighbors=int(pre.get("prompt_max_neighbors", 8)),
         )
-        if prompt_mode is not None
+        if prompt_spec is not None
         else None
     )
     bbox_crop = BBoxCropSpec.from_config(config)
@@ -8469,9 +8470,20 @@ def _get_warp_centered_instance_datasets(
         ensure_rgb=pre.ensure_rgb,
         ensure_grayscale=pre.ensure_grayscale,
         user_instances_only=config.data_config.user_instances_only,
-        prompt_mode=prompt_mode,
-        prompt_role_nodes=prompt_role_nodes,
+        prompt_spec=prompt_spec,
         prompt_aug=prompt_aug,
+        oriented_crop=oriented_crop,
+        emit_probpose=bool(
+            OmegaConf.select(
+                config,
+                "model_config.head_configs.centered_instance.confmaps.probpose_head",
+                default=False,
+            )
+        ),
+        crop_truncate_p=_opt(pre, "crop_truncate_p", 0.0),
+        crop_truncate_scale_min=_opt(pre, "crop_truncate_scale_min", 0.55),
+        crop_truncate_scale_max=_opt(pre, "crop_truncate_scale_max", 0.85),
+        crop_truncate_shift=_opt(pre, "crop_truncate_shift", 0.25),
         **node_weight_kwargs,
     )
     train_dataset = WarpCenteredInstanceDataset(

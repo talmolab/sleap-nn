@@ -663,7 +663,63 @@ def _attach_bbox_stage(
             layer.prompt_vis_power = float(
                 getattr(layer.centered_instance_layer, "prompt_vis_power", 1.0) or 1.0
             )
+        _attach_keypoint_crop_options(layer, cfg, detector)
     return layer
+
+
+def _attach_keypoint_crop_options(layer: TopDownLayer, cfg: Any, detector: Any) -> None:
+    """Oriented crops and spatial prompts of the crop model, if it uses them.
+
+    Both read stage 1's keypoints, matched to the configured node names through
+    the detector's skeleton (a node the detector does not predict is missing).
+    """
+    from omegaconf import OmegaConf
+
+    from sleap_nn.architectures.prompt_adapter import PromptSpec
+    from sleap_nn.data.oriented_crop import OrientedCropSpec
+
+    part_names = OmegaConf.select(
+        cfg, "model_config.head_configs.centered_instance.confmaps.part_names"
+    )
+    part_names = list(part_names) if part_names is not None else None
+    oriented = OrientedCropSpec.from_config(cfg)
+    prompts = PromptSpec.from_preprocessing(
+        OmegaConf.select(cfg, "data_config.preprocessing", default=None), part_names
+    )
+    layer.oriented_crop = oriented
+    layer.prompt_spec = prompts
+    if oriented is None and prompts is None:
+        return
+    skeletons = getattr(detector, "skeletons", None) if detector is not None else None
+    names = list(skeletons[0].node_names) if skeletons else None
+    if names is None:
+        # No keypoint detector: every crop falls back / is drawn without a prompt.
+        effects = []
+        if oriented is not None:
+            effects.append("every crop uses the axis-aligned fallback")
+        if prompts is not None:
+            effects.append("every spatial prompt is empty")
+        logger.warning(
+            "Stage 1 predicts no keypoints (ground-truth boxes or a box detector "
+            f"without keypoints), so {' and '.join(effects)}."
+        )
+        return
+    if oriented is not None:
+        idx = oriented.node_index(names)
+        if (idx < 0).all():
+            logger.warning(
+                "The detector predicts none of the oriented-crop nodes "
+                f"{list(oriented.nodes)}: every crop uses the axis-aligned fallback."
+            )
+        layer.oriented_point_idx = torch.as_tensor(idx)
+    if prompts is not None:
+        idx = prompts.node_index(names)
+        if (idx < 0).all():
+            logger.warning(
+                f"The detector predicts none of the prompt nodes "
+                f"{[list(a) for a in prompts.nodes]}: prompts will be empty."
+            )
+        layer.prompt_point_idx = torch.as_tensor(idx)
 
 
 def _seed_from_boxes(
@@ -1178,6 +1234,23 @@ def _refuse_network_only_export_dir(export_dir: Path, metadata_path: Path) -> No
             "directory: `Predictor.from_model_paths([...])`, "
             "`predict(model_paths=[...])`, or `sleap-nn predict -m`."
         )
+
+
+def _refuse_refined_peaks_export(export_dir: Path, metadata: Any) -> None:
+    """Refuse a refined-peaks graph (``sleap-nn export --peak-refinement``).
+
+    Its outputs (``peaks_px``, ``peak_vals``, ProbPose) and inputs (``float32``
+    images, ``prompt_maps``) differ from the standard graph the export layers
+    read, and it applies no thresholds; the runtime does not consume it yet.
+    """
+    if getattr(metadata, "peak_graph", None) is None:
+        return
+    raise ValueError(
+        f"{export_dir} holds a refined-peaks graph (`sleap-nn export "
+        "--peak-refinement`), which `sleap-nn predict` / `track` and the "
+        "Predictor API do not run yet: use it from your own runtime. To predict "
+        "with sleap-nn, export the model again without --peak-refinement."
+    )
 
 
 def _build_export_backend(runtime: str, model_path: Path, device: str):
@@ -2119,6 +2192,7 @@ class Predictor:
             )
         _refuse_network_only_export_dir(export_dir, metadata_path)
         metadata = ExportMetadata.load(metadata_path)
+        _refuse_refined_peaks_export(export_dir, metadata)
 
         runtime, model_path = _resolve_export_runtime(export_dir, runtime, device)
         backend = _build_export_backend(runtime, model_path, device)

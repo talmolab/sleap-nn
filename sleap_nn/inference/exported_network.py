@@ -335,5 +335,11 @@ class ExportedNetwork(nn.Module):
         }
         if self.model_type == "centered_instance":
             name = (self.head_names or ["CenteredInstanceConfmapsHead"])[0]
+            if "ProbPoseHead" in out:
+                # The layer decodes the confidence maps and reads ProbPose.
+                return {
+                    "CenteredInstanceConfmapsHead": out[name],
+                    **{k: v for k, v in out.items() if k.startswith("ProbPose")},
+                }
             return out[name]
         return out

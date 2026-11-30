@@ -4810,7 +4810,8 @@ def _common_inference_options(f):
             # Mirrors sleap_nn.inference.ops.peaks.REFINEMENT_METHODS (not
             # imported here to keep CLI startup torch-free).
             type=click.Choice(
-                ["auto", "dark", "integral", "local", "none"], case_sensitive=False
+                ["auto", "dark", "integral", "local", "window_soft_argmax", "none"],
+                case_sensitive=False,
             ),
             default="auto",
             help=(
@@ -4819,8 +4820,11 @@ def _common_inference_options(f):
                 "the head's training sigma), integral regression for every other "
                 "model. 'dark' and 'local' (quarter-pixel offset) need one peak "
                 "per channel: the centroid stage uses 'integral' for them and "
-                "bottom-up models reject them. 'integral' restores the pre-0.4 "
-                "top-down decoding; 'none' returns grid-aligned peaks. Exported "
+                "bottom-up models reject them. 'window_soft_argmax' "
+                "(experimental, one peak per channel like 'dark') moves each peak "
+                "to the soft-argmax of a 5x5 window around it. 'integral' restores "
+                "the pre-0.4 top-down decoding; 'none' returns grid-aligned peaks. "
+                "Exported "
                 "(ONNX/TensorRT) models do no sub-pixel refinement."
             ),
         ),

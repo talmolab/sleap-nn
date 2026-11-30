@@ -170,6 +170,25 @@ def slice_head_conv(model: nn.Module, head_name: str, idx: Sequence[int]) -> nn.
             continue
         block = getattr(layer, head_name)
         conv = block[0]
+        from sleap_nn.architectures.heads import CosineConv2d
+
+        if isinstance(conv, CosineConv2d):
+            sel = torch.as_tensor(
+                list(idx), dtype=torch.long, device=conv.weight.device
+            )
+            new = CosineConv2d(
+                in_channels=conv.in_channels,
+                out_channels=len(idx),
+                kernel_size=conv.kernel_size[0],
+                eps=conv.eps,
+            ).to(device=conv.weight.device, dtype=conv.weight.dtype)
+            with torch.no_grad():
+                new.weight.copy_(conv.weight.index_select(0, sel))
+                new.bias.copy_(conv.bias.index_select(0, sel))
+                new.scale.copy_(conv.scale.index_select(0, sel))
+            new.train(conv.training)
+            block[0] = new
+            return new
         if not isinstance(conv, nn.Conv2d):
             raise ValueError(f"{head_name} does not end in a Conv2d: {block}.")
         sel = torch.as_tensor(list(idx), dtype=torch.long, device=conv.weight.device)
@@ -194,6 +213,23 @@ def slice_head_conv(model: nn.Module, head_name: str, idx: Sequence[int]) -> nn.
         block[0] = new
         return new
     raise ValueError(f"The model has no {head_name}.")
+
+
+def slice_model_nodes(model: nn.Module, model_type: str, idx: Sequence[int]) -> None:
+    """Keep only the ``idx`` nodes of a model's confidence-map head, in place.
+
+    Slices the head's output convolution (:func:`slice_head_conv`; a
+    :class:`~sleap_nn.architectures.heads.CosineConv2d` keeps its weight, bias and
+    scale rows) and, for a ``centered_instance`` model with a ProbPose head, that
+    head's per-node parameters, so both keep the same nodes. A ProbPose
+    expected-OKS output aggregates over the kept nodes, so it changes slightly;
+    the confidence maps and per-node ProbPose outputs of the kept nodes do not.
+    """
+    from sleap_nn.architectures.model import Model
+
+    slice_head_conv(model, NODE_FILTER_HEADS[model_type], idx)
+    if isinstance(model, Model) and model.probpose_head is not None:
+        model.probpose_head.slice_nodes(idx)
 
 
 def _head_target(assets, model_types: Sequence[str]) -> Tuple[str, nn.Module, object]:
@@ -258,7 +294,7 @@ def apply_node_filter(
     if flip:
         check_flip_partners(skeleton, keep)
 
-    slice_head_conv(module.model, NODE_FILTER_HEADS[model_type], idx)
+    slice_model_nodes(module.model, model_type, idx)
     for head in module.model.heads:
         if head.name == NODE_FILTER_HEADS[model_type]:
             head.part_names = list(out_names)
@@ -281,6 +317,50 @@ def apply_node_filter(
     return keep
 
 
+#: ``data_config.preprocessing`` keys whose entries may be indices into the
+#: model's ``part_names`` (nested lists: alternatives, groups, midpoints).
+INDEXED_NODE_LIST_KEYS = (
+    "prompt_nodes",
+    "prompt_edges",
+    "oriented_crop_anterior_indices",
+    "oriented_crop_posterior_indices",
+)
+
+
+def _node_lists_by_name(cfg, part_names: Sequence[str]) -> None:
+    """Replace node indices in :data:`INDEXED_NODE_LIST_KEYS` by their names.
+
+    Raises:
+        ValueError: If an index is out of range for ``part_names``.
+    """
+    pre = cfg.data_config.get("preprocessing", None)
+    if pre is None:
+        return
+
+    def to_names(value, key):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            if not 0 <= value < len(part_names):
+                raise ValueError(
+                    f"data_config.preprocessing.{key}: node index {value} is out of "
+                    f"range for the model's {len(part_names)} part_names."
+                )
+            return str(part_names[value])
+        if isinstance(value, (list, tuple)):
+            return [to_names(v, key) for v in value]
+        return value
+
+    from omegaconf import OmegaConf
+
+    for key in INDEXED_NODE_LIST_KEYS:
+        value = pre.get(key, None)
+        if value is None:
+            continue
+        plain = OmegaConf.to_container(value) if OmegaConf.is_config(value) else value
+        pre[key] = to_names(plain, key)
+
+
 def filter_training_config(
     cfg, model_type: str, node_filter: NodeFilter, strip_prefix=None
 ):
@@ -291,6 +371,13 @@ def filter_training_config(
     head, so the export metadata and the exported ``training_config`` agree with
     the network. Load the checkpoint with the ORIGINAL config (the checkpoint
     holds every channel), then :func:`slice_head_conv` with the returned indices.
+
+    Node lists that may give nodes by index into ``part_names``
+    (``prompt_nodes``, ``prompt_edges``, ``oriented_crop_anterior_indices``,
+    ``oriented_crop_posterior_indices``) are rewritten with the names those
+    indices had in the original ``part_names``, so they keep naming the same
+    nodes. These nodes are model inputs (stage 1's keypoints, matched by name),
+    so they stay valid when the filter drops their output channels.
 
     Returns:
         ``(filtered_cfg, channel_indices)``.
@@ -314,6 +401,7 @@ def filter_training_config(
     skeleton = get_skeleton_from_config(cfg.data_config.skeletons)[0]
     head_cfg = cfg.model_config.head_configs[model_type].confmaps
     channels = list(head_cfg.part_names or skeleton.node_names)
+    _node_lists_by_name(cfg, channels)
     idx = resolve_node_filter(channels, node_filter)
     keep = [channels[i] for i in idx]
     out_names = output_names(keep, node_filter, strip_prefix)

@@ -21,7 +21,7 @@ to the output stride as in ViTPose.
 """
 
 import math
-from typing import List, Sequence
+from typing import List, Optional, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -195,6 +195,145 @@ class DetailStem(nn.Module):
 
 # Decoders that read a plain ViT's last token map directly (no pyramid, no UNet).
 VIT_DIRECT_DECODERS = ("classic", "simple")
+VIT_DECODER_NORMS = ("batch", "group")
+VIT_DECODER_UPSAMPLES = ("deconv", "pixelshuffle")
+
+
+def _group_norm_groups(channels: int, target_groups: int = 16) -> int:
+    """Largest divisor of ``channels`` that is ``<= target_groups``."""
+    g = min(int(target_groups), int(channels))
+    while g > 1 and (int(channels) % g) != 0:
+        g -= 1
+    return max(g, 1)
+
+
+def _make_norm2d(
+    channels: int, norm_type: str = "batch", num_groups: int = 16
+) -> nn.Module:
+    """Build BatchNorm2d or GroupNorm(16, C) for ViT decoder / detail skip."""
+    if norm_type == "batch":
+        return nn.BatchNorm2d(channels)
+    if norm_type == "group":
+        return nn.GroupNorm(_group_norm_groups(channels, num_groups), channels)
+    raise ValueError(
+        f"Unknown norm_type {norm_type!r}; use one of {VIT_DECODER_NORMS}."
+    )
+
+
+class PEPATCSUUpsample(nn.Module):
+    """Target-conditioned "snake" refinement of a 2x upsampling stage.
+
+    Refines the last 2x upsampling stage of :class:`ViTPoseDecoder` (typically
+    stride 8 -> 4): orthogonal 1x5 + 5x1 strip convolutions on the coarser map
+    predict sub-pixel resampling offsets (up to ``max_disp`` cells, through
+    ``tanh``) and a spatial gate; the coarser map is resampled at the offset
+    grid (``grid_sample``), its difference from plain bilinear upsampling is
+    refined by a small bottleneck, and added to the upsampled map through the
+    gate. Thin, curved structures can follow their own direction instead of the
+    pixel grid.
+
+    The offset head starts at zero and the gate bias at -2, so at step 0 the
+    correction is ``sigmoid(-2) * refine(0)``, a small, constant contribution.
+    Static shapes only (exports to ONNX). ~0.21M parameters at 256 channels.
+    """
+
+    def __init__(
+        self,
+        channels: int = 256,
+        norm_type: str = "group",
+        mid_channels: int = 64,
+        max_disp: float = 1.5,
+    ) -> None:
+        """Build the strip context, offset / gate heads and the refinement."""
+        super().__init__()
+        c = int(channels)
+        cm = int(mid_channels)
+        self.channels = c
+        self.mid_channels = cm
+        self.max_disp = float(max_disp)
+
+        self.reduce = nn.Sequential(
+            nn.Conv2d(c, cm, kernel_size=1, bias=False),
+            _make_norm2d(cm, norm_type),
+            nn.GELU(),
+        )
+        # Orthogonal 1-D strip context for thin, curved 1-3 px structures.
+        self.snake_h = nn.Sequential(
+            nn.Conv2d(cm, cm, kernel_size=(1, 5), padding=(0, 2), groups=4, bias=False),
+            _make_norm2d(cm, norm_type),
+            nn.GELU(),
+        )
+        self.snake_v = nn.Sequential(
+            nn.Conv2d(cm, cm, kernel_size=(5, 1), padding=(2, 0), groups=4, bias=False),
+            _make_norm2d(cm, norm_type),
+            nn.GELU(),
+        )
+        # Sub-pixel (2x2) offset prediction: 8 channels -> PixelShuffle(2) -> (dx, dy).
+        self.offset_head = nn.Conv2d(cm, 8, kernel_size=3, padding=1, bias=True)
+        # Target-conditioned spatial fusion gate: 4 channels -> PixelShuffle(2) -> (1, 2H, 2W).
+        self.gate_head = nn.Conv2d(cm, 4, kernel_size=3, padding=1, bias=True)
+        # Lightweight bottleneck refinement (~0.18M params at C=256, cm=64).
+        self.refine = nn.Sequential(
+            nn.Conv2d(c, cm, kernel_size=1, bias=False),
+            _make_norm2d(cm, norm_type),
+            nn.GELU(),
+            nn.Conv2d(cm, c, kernel_size=3, padding=1, bias=False),
+            _make_norm2d(c, norm_type),
+        )
+        self.reset_identity_init()
+
+    def reset_identity_init(self) -> None:
+        """Zero-init snake offsets and set conservative gate bias for stable startup."""
+        nn.init.zeros_(self.offset_head.weight)
+        if self.offset_head.bias is not None:
+            nn.init.zeros_(self.offset_head.bias)
+        nn.init.zeros_(self.gate_head.weight)
+        if self.gate_head.bias is not None:
+            nn.init.constant_(self.gate_head.bias, -2.0)
+
+    def forward(self, x_low: torch.Tensor, x_up: torch.Tensor) -> torch.Tensor:
+        """Fuse snake-resampled stride-8 features ``x_low`` into 2x map ``x_up``.
+
+        Args:
+            x_low: ``(B, C, H, W)`` stride-8 feature map.
+            x_up: ``(B, C, 2H, 2W)`` base 2x upsampled stride-4 feature map.
+        """
+        B, _, H, W = x_low.shape
+        H2, W2 = H * 2, W * 2
+
+        h = self.reduce(x_low)
+        h = h + self.snake_h(h) + self.snake_v(h)
+
+        raw_off = F.pixel_shuffle(self.offset_head(h), 2)  # (B, 2, 2H, 2W)
+        off = torch.tanh(raw_off) * self.max_disp
+        # Normalize cell displacements to [-1, 1] grid_sample coordinates.
+        dx = off[:, 0] * (2.0 / float(W))
+        dy = off[:, 1] * (2.0 / float(H))
+
+        # Base grid aligned with F.interpolate(..., scale_factor=2, align_corners=False).
+        xs = (torch.arange(W2, device=x_low.device, dtype=x_low.dtype) + 0.5) * (
+            2.0 / float(W2)
+        ) - 1.0
+        ys = (torch.arange(H2, device=x_low.device, dtype=x_low.dtype) + 0.5) * (
+            2.0 / float(H2)
+        ) - 1.0
+        base_x = xs.view(1, 1, W2).expand(B, H2, W2)
+        base_y = ys.view(1, H2, 1).expand(B, H2, W2)
+        grid = torch.stack([base_x + dx, base_y + dy], dim=-1)  # (B, 2H, 2W, 2)
+
+        f_snake = F.grid_sample(
+            x_low,
+            grid,
+            mode="bilinear",
+            padding_mode="border",
+            align_corners=False,
+        )
+        f_bilin = F.interpolate(
+            x_low, scale_factor=2.0, mode="bilinear", align_corners=False
+        )
+        gate = torch.sigmoid(F.pixel_shuffle(self.gate_head(h), 2))  # (B, 1, 2H, 2W)
+        delta = self.refine(f_snake - f_bilin)
+        return x_up + gate * delta
 
 
 class ViTPoseDecoder(nn.Module):
@@ -204,10 +343,13 @@ class ViTPoseDecoder(nn.Module):
     (stride ``s``) and upsamples it to the output stride, as in ViTPose (Xu et al.
     2022):
 
-    * ``"classic"`` -- ``log2(s / output_stride)`` blocks of
-      ``ConvTranspose2d(4x4, stride 2) -> BatchNorm -> ReLU`` at ``channels``
-      channels (2 blocks, 256 channels for stride 16 -> 4: SimpleBaseline's head),
-      followed by the sleap-nn head's usual 1x1 conv, as in ViTPose.
+    * ``"classic"`` -- ``log2(s / output_stride)`` upsampling stages at
+      ``channels`` channels (2 stages, 256 channels for stride 16 -> 4):
+      - ``upsample_type="deconv"`` (default): ``ConvTranspose2d(4x4, s2) -> Norm -> ReLU``
+      - ``upsample_type="pixelshuffle"``: ``Conv2d(3x3, C -> 4C) -> PixelShuffle(2) -> Norm -> GELU``
+      with ``norm_type="batch"`` (default ``BatchNorm2d``) or ``"group"``
+      (``GroupNorm(16, C)``), plus optional ``use_pepa_tcsu=True``
+      (:class:`PEPATCSUUpsample` refining the final stride 8 -> 4 stage).
     * ``"simple"`` -- ReLU, then bilinear upsampling by ``s / output_stride``,
       with no parameters. ViTPose follows it with a 3x3 conv to the heatmaps, so
       this decoder asks for a 3x3 head conv (``head_kernel_size``).
@@ -223,7 +365,11 @@ class ViTPoseDecoder(nn.Module):
         kind: ``"classic"`` or ``"simple"``.
         upsample: Total upsampling factor ``s / output_stride`` (a power of two;
             ``"classic"`` needs at least 2).
-        channels: Channels of the ``"classic"`` deconvolution blocks.
+        channels: Channels of the ``"classic"`` upsampling blocks.
+        norm_type: ``"batch"`` (default) or ``"group"`` (``GroupNorm(16, C)``).
+        upsample_type: ``"deconv"`` (default) or ``"pixelshuffle"``.
+        use_pepa_tcsu: If ``True``, attach :class:`PEPATCSUUpsample` at the final
+            2x upsampling stage (stride 8 -> 4).
     """
 
     def __init__(
@@ -232,6 +378,9 @@ class ViTPoseDecoder(nn.Module):
         kind: str = "classic",
         upsample: int = 4,
         channels: int = 256,
+        norm_type: str = "batch",
+        upsample_type: str = "deconv",
+        use_pepa_tcsu: bool = False,
     ) -> None:
         """Initialize the decoder."""
         super().__init__()
@@ -239,29 +388,91 @@ class ViTPoseDecoder(nn.Module):
             raise ValueError(
                 f"Unknown ViT decoder {kind!r}; use one of {VIT_DIRECT_DECODERS}."
             )
+        if norm_type not in VIT_DECODER_NORMS:
+            raise ValueError(
+                f"Unknown norm_type {norm_type!r}; use one of {VIT_DECODER_NORMS}."
+            )
+        if upsample_type not in VIT_DECODER_UPSAMPLES:
+            raise ValueError(
+                f"Unknown upsample_type {upsample_type!r}; use one of {VIT_DECODER_UPSAMPLES}."
+            )
         upsample = int(upsample)
         if upsample < 1 or upsample & (upsample - 1):
             raise ValueError(f"upsample must be a power of two, got {upsample}.")
         if kind == "classic" and upsample < 2:
             raise ValueError(
-                "The 'classic' ViT decoder upsamples with stride-2 deconvolutions, "
+                "The 'classic' ViT decoder upsamples with stride-2 blocks, "
                 f"so it needs an upsampling factor >= 2 (got {upsample})."
             )
         self.kind = kind
         self.upsample = upsample
+        self.norm_type = norm_type
+        self.upsample_type = upsample_type
+        self.use_pepa_tcsu = bool(use_pepa_tcsu)
+        self.pepa_tcsu: Optional[PEPATCSUUpsample] = None
+        self.stages: Optional[nn.ModuleList] = None
+
         if kind == "classic":
-            layers = []
-            c_in = in_channels
-            for _ in range(int(math.log2(upsample))):
-                layers += [
-                    nn.ConvTranspose2d(
-                        c_in, channels, kernel_size=4, stride=2, padding=1, bias=False
-                    ),
-                    nn.BatchNorm2d(channels),
-                    nn.ReLU(inplace=True),
-                ]
-                c_in = channels
-            self.layers = nn.Sequential(*layers)
+            n_stages = int(math.log2(upsample))
+            if upsample_type == "deconv" and not self.use_pepa_tcsu:
+                # Preserve exact Sequential state_dict layout (`layers.0`, `layers.1`, ...)
+                # for full checkpoint compatibility with existing ViTPose runs.
+                layers = []
+                c_in = in_channels
+                for _ in range(n_stages):
+                    layers += [
+                        nn.ConvTranspose2d(
+                            c_in,
+                            channels,
+                            kernel_size=4,
+                            stride=2,
+                            padding=1,
+                            bias=False,
+                        ),
+                        _make_norm2d(channels, norm_type),
+                        nn.ReLU(inplace=True),
+                    ]
+                    c_in = channels
+                self.layers = nn.Sequential(*layers)
+            else:
+                self.layers = None
+                self.stages = nn.ModuleList()
+                c_in = in_channels
+                for _ in range(n_stages):
+                    if upsample_type == "pixelshuffle":
+                        stage = nn.Sequential(
+                            nn.Conv2d(
+                                c_in,
+                                channels * 4,
+                                kernel_size=3,
+                                stride=1,
+                                padding=1,
+                                bias=False,
+                            ),
+                            nn.PixelShuffle(2),
+                            _make_norm2d(channels, norm_type),
+                            nn.GELU(),
+                        )
+                    else:
+                        stage = nn.Sequential(
+                            nn.ConvTranspose2d(
+                                c_in,
+                                channels,
+                                kernel_size=4,
+                                stride=2,
+                                padding=1,
+                                bias=False,
+                            ),
+                            _make_norm2d(channels, norm_type),
+                            nn.ReLU(inplace=True),
+                        )
+                    self.stages.append(stage)
+                    c_in = channels
+                if self.use_pepa_tcsu:
+                    self.pepa_tcsu = PEPATCSUUpsample(
+                        channels=channels,
+                        norm_type=norm_type,
+                    )
             self.out_channels = int(channels)
             self.head_kernel_size = 1
         else:
@@ -269,10 +480,27 @@ class ViTPoseDecoder(nn.Module):
             self.out_channels = int(in_channels)
             self.head_kernel_size = 3
 
+    def reset_identity_init(self) -> None:
+        """Restore zero-init offsets on optional PEPA TCSU block."""
+        if self.pepa_tcsu is not None:
+            self.pepa_tcsu.reset_identity_init()
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Upsample a ``(B, C, h, w)`` token map by ``self.upsample``."""
         if self.layers is not None:
             return self.layers(x)
+        if self.stages is not None:
+            n_stages = len(self.stages)
+            for idx, stage in enumerate(self.stages):
+                x_prev = x
+                x = stage(x)
+                if (
+                    self.pepa_tcsu is not None
+                    and idx == n_stages - 1
+                    and x_prev.shape[1] == x.shape[1]
+                ):
+                    x = self.pepa_tcsu(x_prev, x)
+            return x
         # ViTPose's order: ReLU on the token map, then upsample.
         x = F.relu(x)
         if self.upsample > 1:
@@ -280,3 +508,120 @@ class ViTPoseDecoder(nn.Module):
                 x, scale_factor=self.upsample, mode="bilinear", align_corners=False
             )
         return x
+
+
+class ViTDetailSkip(nn.Module):
+    """Lightweight stride-4 detail skip fused laterally into ``ViTPoseDecoder``.
+
+    A small convolutional stem on the input image (two stride-2 convolutions)
+    gives a stride-4 map whose 1x1 projection is added to the decoder's output,
+    so thin 1-3 px structures that a stride-16 ViT token grid blurs out can still
+    be localized, without a UNet pyramid.
+
+    Options:
+      * ``norm_type="group"``: ``GroupNorm(16, C)`` instead of BatchNorm2d.
+      * ``use_strip_conv=True``: orthogonal ``1x7 + 7x1`` depthwise strip
+        convolution branches at stride 4, for thin elongated structures at any
+        orientation.
+      * ``anchor_gate=True``: fuse through a learned scalar gate,
+        ``F_out = F_vit + sigmoid(gamma) * (F_skip - F_vit)``, with ``gamma``
+        initialized to ``-4.0`` (``sigmoid(-4.0) ~= 0.018``). When ``False``,
+        the fusion is ``F_vit + F_skip`` with a zero-initialized projection, so
+        the decoder starts unchanged.
+
+    Args:
+        in_channels: Input image channels (typically 3).
+        out_channels: Output channels matching ``ViTPoseDecoder.out_channels``
+            (typically 256).
+        mid_channels: Hidden channels at stride 4 (default 64; stride-2 conv
+            uses ``mid_channels // 2`` = 32).
+        norm_type: ``"batch"`` (default) or ``"group"``.
+        use_strip_conv: Enable the orthogonal ``1x7 + 7x1`` strip convolutions.
+        anchor_gate: Fuse through the scalar gate (see above).
+        anchor_gamma_init: Initial value of ``anchor_gamma`` (default ``-4.0``).
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        out_channels: int = 256,
+        mid_channels: int = 64,
+        norm_type: str = "batch",
+        use_strip_conv: bool = False,
+        anchor_gate: bool = False,
+        anchor_gamma_init: float = -4.0,
+    ) -> None:
+        """Build the stride-4 stem, the optional strips and the projection."""
+        super().__init__()
+        c1 = max(int(mid_channels) // 2, 8)
+        c2 = max(int(mid_channels), 16)
+        self.in_channels = int(in_channels)
+        self.out_channels = int(out_channels)
+        self.mid_channels = c2
+        self.norm_type = norm_type
+        self.use_strip_conv = bool(use_strip_conv)
+        self.anchor_gate = bool(anchor_gate)
+        self.anchor_gamma_init = float(anchor_gamma_init)
+        act_cls = nn.GELU if norm_type == "group" else lambda: nn.ReLU(inplace=True)
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels, c1, kernel_size=3, stride=2, padding=1, bias=False),
+            _make_norm2d(c1, norm_type),
+            act_cls(),
+            nn.Conv2d(c1, c2, kernel_size=3, stride=2, padding=1, bias=False),
+            _make_norm2d(c2, norm_type),
+            act_cls(),
+        )
+        if self.use_strip_conv:
+            # Orthogonal 1x7 + 7x1 depthwise strip convolutions.
+            self.strip_h = nn.Sequential(
+                nn.Conv2d(
+                    c2, c2, kernel_size=(1, 7), padding=(0, 3), groups=c2, bias=False
+                ),
+                nn.Conv2d(c2, c2, kernel_size=1, bias=False),
+                _make_norm2d(c2, norm_type),
+                nn.GELU(),
+            )
+            self.strip_v = nn.Sequential(
+                nn.Conv2d(
+                    c2, c2, kernel_size=(7, 1), padding=(3, 0), groups=c2, bias=False
+                ),
+                nn.Conv2d(c2, c2, kernel_size=1, bias=False),
+                _make_norm2d(c2, norm_type),
+                nn.GELU(),
+            )
+        else:
+            self.strip_h = None
+            self.strip_v = None
+        self.proj = nn.Conv2d(c2, out_channels, kernel_size=1, stride=1, padding=0)
+        if self.anchor_gate:
+            self.anchor_gamma = nn.Parameter(
+                torch.full((1,), self.anchor_gamma_init, dtype=torch.float32)
+            )
+        else:
+            self.register_parameter("anchor_gamma", None)
+        self.reset_zero_init()
+
+    def reset_zero_init(self) -> None:
+        """Restore identity-safe initialization after global weight init."""
+        if self.anchor_gate:
+            if self.anchor_gamma is not None:
+                nn.init.constant_(self.anchor_gamma, self.anchor_gamma_init)
+        else:
+            nn.init.zeros_(self.proj.weight)
+            if self.proj.bias is not None:
+                nn.init.zeros_(self.proj.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Return stride-4 detail map ``(B, out_channels, H/4, W/4)``."""
+        h = self.stem(x)
+        if self.strip_h is not None and self.strip_v is not None:
+            h = h + self.strip_h(h) + self.strip_v(h)
+        return self.proj(h)
+
+    def fuse(self, f_vit: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """Fuse detail skip extracted from ``x`` with ``f_vit``."""
+        f_skip = self.forward(x)
+        if self.anchor_gate and self.anchor_gamma is not None:
+            gate = torch.sigmoid(self.anchor_gamma.to(dtype=f_vit.dtype))
+            return f_vit + gate * (f_skip - f_vit)
+        return f_vit + f_skip

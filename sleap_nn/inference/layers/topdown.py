@@ -25,7 +25,7 @@ trained with (:class:`~sleap_nn.data.instance_cropping.BBoxCropSpec`).
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import attrs
 import torch
@@ -38,6 +38,12 @@ from sleap_nn.data.instance_cropping import (
     points_from_crop,
     points_to_crop,
     window_corners,
+)
+from sleap_nn.data.oriented_crop import (
+    OrientedCropSpec,
+    apply_affine_points,
+    crop_oriented_windows,
+    oriented_crop_affines_torch,
 )
 from sleap_nn.inference.layers.backends.torch_backend import TorchBackend
 from sleap_nn.inference.layers.base import ImageInput, InferenceLayer
@@ -91,6 +97,8 @@ class TopDownLayer:
         bbox_crop: Optional[BBoxCropSpec] = None,
         crop_max_hw: Optional[Tuple[Optional[int], Optional[int]]] = None,
         prompt_vis_power: Optional[float] = None,
+        oriented_crop: Optional[OrientedCropSpec] = None,
+        prompt_spec: Optional[Any] = None,
     ) -> None:
         """Stash the inner layers and crop knobs."""
         self.centroid_layer = centroid_layer
@@ -106,12 +114,22 @@ class TopDownLayer:
                 getattr(centered_instance_layer, "prompt_vis_power", 1.0) or 1.0
             )
         self.prompt_vis_power = float(prompt_vis_power)
+        self.oriented_crop = oriented_crop
+        self.prompt_spec = prompt_spec
 
     # Defaults for subclasses whose __init__ does not take the box-stage knobs (the
     # predictor sets them on the instance when stage 1 is a box detector).
     bbox_crop: Optional[BBoxCropSpec] = None
     crop_max_hw: Optional[Tuple[Optional[int], Optional[int]]] = None
     prompt_vis_power: float = 1.0
+    # Experimental, set by the predictor from the crop model's config when stage 1
+    # is a keypoint detector: oriented crops (`OrientedCropSpec`) and the spatial
+    # prompt channels (`PromptSpec`), each with the index of every node it uses in
+    # the detector's keypoints (-1 = the detector has no such node).
+    oriented_crop: Optional[OrientedCropSpec] = None
+    oriented_point_idx: Optional[torch.Tensor] = None
+    prompt_spec: Optional[Any] = None
+    prompt_point_idx: Optional[torch.Tensor] = None
 
     def predict(
         self,
@@ -215,10 +233,20 @@ class TopDownLayer:
                     "boxes: a bbox_centernet / bbox_ssd detector, or GT boxes."
                 )
             stage_2_kwargs["boxes"] = boxes * eff_scale.view(-1, 1, 1).to(boxes.device)
-        if (
-            getattr(self.centered_instance_layer, "prompt_channels", 0) > 0
-            and centroid_out.pred_bbox_keypoints is not None
+        if self.oriented_crop is not None or (
+            self.prompt_spec is not None and self.prompt_spec.neighbors
         ):
+            if boxes is None:
+                raise ValueError(
+                    "Oriented crops and neighbour prompts need a stage 1 that "
+                    "reports boxes (and keypoints): a bbox_detr detector with "
+                    "keypoints."
+                )
+            stage_2_kwargs["boxes"] = boxes * eff_scale.view(-1, 1, 1).to(boxes.device)
+        if (
+            self.oriented_crop is not None
+            or getattr(self.centered_instance_layer, "prompt_channels", 0) > 0
+        ) and centroid_out.pred_bbox_keypoints is not None:
             stage_2_kwargs["bbox_keypoints"] = (
                 centroid_out.pred_bbox_keypoints
                 * eff_scale.view(-1, 1, 1, 1).to(
@@ -390,9 +418,39 @@ class TopDownLayer:
         # Per-crop eff_scale, for converting final keypoints to image space.
         per_crop_eff_scale = eff_scale[sample_inds]  # (n_valid,)
 
+        # Stage-1 keypoints of the crops (box detectors with a keypoint head).
+        valid_kpts = valid_vis = None
+        if bbox_keypoints is not None:
+            valid_kpts = bbox_keypoints[valid_idx[:, 0], valid_idx[:, 1]].to(
+                device=image_4d.device, dtype=torch.float32
+            )
+            if bbox_keypoint_vis is not None:
+                valid_vis = bbox_keypoint_vis[valid_idx[:, 0], valid_idx[:, 1]].to(
+                    device=image_4d.device, dtype=torch.float32
+                )
+
         # Build bboxes (n_valid, 4, 2) and crop the source image.
         windows = scales = None
-        if self.bbox_crop is not None:
+        ori_M = ori_M_inv = is_fallback = valid_boxes = None
+        if self.oriented_crop is not None:
+            valid_boxes = boxes[valid_idx[:, 0], valid_idx[:, 1]].to(
+                device=image_4d.device, dtype=torch.float32
+            )
+            o_kpts = o_vis = None
+            if valid_kpts is not None:
+                o_kpts, o_vis = _gather_points(
+                    valid_kpts, valid_vis, self.oriented_point_idx
+                )
+            ori_M, ori_M_inv, is_fallback, bboxes = oriented_crop_affines_torch(
+                valid_boxes, o_kpts, o_vis, (crop_h, crop_w), self.oriented_crop
+            )
+            crops = crop_oriented_windows(
+                image_4d, ori_M_inv, sample_inds, (crop_h, crop_w)
+            )
+            if not torch.is_floating_point(image_4d):
+                # Quantize like the (uint8) training crops.
+                crops = crops.round().clamp(0, 255).to(image_4d.dtype)
+        elif self.bbox_crop is not None:
             valid_boxes = boxes[valid_idx[:, 0], valid_idx[:, 1]].float()
             # Non-square crops (`crop_size: [h, w]`) use the same window rule as
             # training (`bbox_crop_windows`), so pass both sides.
@@ -413,41 +471,24 @@ class TopDownLayer:
                 image_4d, bboxes, sample_inds, crop_size=(crop_h, crop_w)
             )
 
-        # Optional spatial prompt rendering from Stage-1 canonical keypoints.
+        # Optional spatial prompts drawn from the stage-1 keypoints.
         prompts = None
         if (
-            bbox_keypoints is not None
+            valid_kpts is not None
             and getattr(self.centered_instance_layer, "prompt_channels", 0) > 0
         ):
-            from sleap_nn.architectures.prompt_adapter import render_spatial_prompt
-
-            valid_kpts = bbox_keypoints[valid_idx[:, 0], valid_idx[:, 1]].to(
-                device=crops.device, dtype=torch.float32
-            )
-            if bbox_keypoint_vis is not None:
-                valid_vis = bbox_keypoint_vis[valid_idx[:, 0], valid_idx[:, 1]].to(
-                    device=crops.device, dtype=torch.float32
-                )
-            else:
-                valid_vis = None
-            if windows is not None:
-                crop_kpts = points_to_crop(
-                    valid_kpts,
-                    windows.to(device=crops.device, dtype=torch.float32),
-                    scales.to(device=crops.device, dtype=torch.float32),
-                )
-            else:
-                crop_kpts = valid_kpts - bboxes[:, 0:1, :].to(
-                    device=crops.device, dtype=torch.float32
-                )
-            vis_power = float(getattr(self, "prompt_vis_power", 1.0) or 1.0)
-            if valid_vis is not None and vis_power != 1.0:
-                valid_vis = valid_vis.clamp(0.0, 1.0).pow(vis_power)
-            prompts = render_spatial_prompt(
-                crop_kpts,
+            prompts = self._render_prompts(
+                valid_kpts,
                 valid_vis,
+                crops.device,
                 (crop_h, crop_w),
-                sigma=self.centered_instance_layer.prompt_sigma,
+                ori_M=ori_M,
+                is_fallback=is_fallback,
+                windows=windows,
+                scales=scales,
+                bboxes=bboxes,
+                valid_boxes=valid_boxes,
+                sample_inds=sample_inds,
             )
 
         # Run centered-instance model on the crops.
@@ -470,7 +511,11 @@ class TopDownLayer:
         # squeeze the ``I=1`` instance dim so ``add_crop_offset`` (which is
         # written for ``(N, n_nodes, 2)``) broadcasts cleanly.
         stage2_kpts_3d = stage2_out.pred_keypoints.squeeze(1)  # (n_valid, n_nodes, 2)
-        if windows is not None:
+        if ori_M_inv is not None:
+            stage2_kpts_sized = apply_affine_points(
+                stage2_kpts_3d, ori_M_inv.to(device)
+            )
+        elif windows is not None:
             stage2_kpts_sized = points_from_crop(
                 stage2_kpts_3d, windows.to(device), scales.to(device)
             )
@@ -498,6 +543,15 @@ class TopDownLayer:
         full_vals[valid_idx[:, 0], valid_idx[:, 1]] = (
             stage2_out.pred_peak_values.squeeze(1)
         )
+        full_probpose = None
+        if stage2_out.pred_probpose is not None:
+            # Experimental ProbPose probabilities, per instance slot.
+            full_probpose = torch.full(
+                (B, max_inst, n_nodes, 3), float("nan"), device=device
+            )
+            full_probpose[valid_idx[:, 0], valid_idx[:, 1]] = (
+                stage2_out.pred_probpose.squeeze(1).to(device)
+            )
 
         # Reshape bboxes back to (B, max_inst, 4, 2) for downstream debug.
         full_bboxes = torch.full((B, max_inst, 4, 2), float("nan"), device=device)
@@ -594,6 +648,7 @@ class TopDownLayer:
             pred_keypoints=full_kpts,
             pred_crop_keypoints=full_crop_kpts,
             pred_peak_values=full_vals,
+            pred_probpose=full_probpose,
             pred_centroids=centroids_in_image_space,
             pred_centroid_values=centroid_vals,
             instance_scores=full_instance_scores,
@@ -603,6 +658,97 @@ class TopDownLayer:
             pred_class_vectors=full_class_vectors,
             crops=full_crops,
         )
+
+    def _render_prompts(
+        self,
+        kpts: torch.Tensor,
+        vis: Optional[torch.Tensor],
+        device: torch.device,
+        crop_hw: Tuple[int, int],
+        *,
+        ori_M: Optional[torch.Tensor],
+        is_fallback: Optional[torch.Tensor],
+        windows: Optional[torch.Tensor],
+        scales: Optional[torch.Tensor],
+        bboxes: torch.Tensor,
+        valid_boxes: Optional[torch.Tensor],
+        sample_inds: torch.Tensor,
+    ) -> torch.Tensor:
+        """Draw the crops' spatial prompts from their stage-1 keypoints.
+
+        The keypoints are first put in ``prompt_nodes`` order by name
+        (``prompt_point_idx``). With neighbour channels, the neighbours are the
+        other crops of the same frame (detections that passed stage 1's score
+        threshold, as the crops did). Where an oriented crop fell back to the
+        axis-aligned crop, the whole prompt is zeroed: the keypoints were not
+        usable, and training never pairs an empty target with neighbours.
+        """
+        from sleap_nn.architectures.prompt_adapter import (
+            render_frame_neighbor_prompts,
+            render_spatial_prompt,
+        )
+
+        spec = self.prompt_spec
+        if spec is None:
+            raise ValueError(
+                "This crop model takes spatial prompts but the layer has no prompt "
+                "settings (`prompt_spec`; the predictor sets them from the model's "
+                "data_config.preprocessing.prompt_nodes / prompt_edges)."
+            )
+        pk, pv = _gather_points(kpts, vis, self.prompt_point_idx)
+        pk = pk.to(device=device, dtype=torch.float32)
+        if pv is not None:
+            pv = pv.to(device=device, dtype=torch.float32)
+            vis_power = float(getattr(self, "prompt_vis_power", 1.0) or 1.0)
+            if vis_power != 1.0:
+                pv = pv.clamp(0.0, 1.0).pow(vis_power)
+        sigma = self.centered_instance_layer.prompt_sigma
+        if spec.neighbors:
+            if ori_M is not None:
+                M = ori_M.to(device=device, dtype=torch.float32)
+            elif windows is not None:
+                M = _window_affines(
+                    windows.to(device=device, dtype=torch.float32),
+                    scales.to(device=device, dtype=torch.float32),
+                )
+            else:
+                M = _translation_affines(bboxes[:, 0].to(device, torch.float32))
+            if valid_boxes is None:
+                raise ValueError("Neighbour prompts need a stage 1 that reports boxes.")
+            prompts = render_frame_neighbor_prompts(
+                valid_boxes.to(device=device, dtype=torch.float32),
+                pk,
+                pv,
+                M,
+                crop_hw,
+                sigma=sigma,
+                iou_thr=0.05,
+                sample_inds=sample_inds.to(device=device),
+                edges=spec.edges,
+            )
+        else:
+            if ori_M is not None:
+                crop_kpts = apply_affine_points(
+                    pk, ori_M.to(device=device, dtype=torch.float32)
+                )
+            elif windows is not None:
+                crop_kpts = points_to_crop(
+                    pk,
+                    windows.to(device=device, dtype=torch.float32),
+                    scales.to(device=device, dtype=torch.float32),
+                )
+            else:
+                crop_kpts = pk - bboxes[:, 0:1, :].to(
+                    device=device, dtype=torch.float32
+                )
+            prompts = render_spatial_prompt(
+                crop_kpts, pv, crop_hw, sigma=sigma, edges=spec.edges
+            )
+        if is_fallback is not None:
+            prompts = prompts.masked_fill(
+                is_fallback.to(device)[:, None, None, None], 0.0
+            )
+        return prompts
 
     def _predict_crops(
         self,
@@ -724,3 +870,40 @@ class TopDownLayer:
             frame_boxes=frame_boxes,
             frame_box_scores=frame_box_scores,
         )
+
+
+def _gather_points(
+    kpts: torch.Tensor, vis: Optional[torch.Tensor], index: Optional[torch.Tensor]
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """``(N, P, 2)`` keypoints (and ``(N, P)`` visibilities) at node ``index``.
+
+    ``index`` maps each wanted node to a stage-1 keypoint (``-1``: none, NaN);
+    ``None`` keeps the keypoints as they are.
+    """
+    if index is None:
+        return kpts, vis
+    from sleap_nn.architectures.prompt_adapter import gather_points
+
+    return gather_points(kpts, index, vis)
+
+
+def _window_affines(windows: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """``(N, 2, 3)`` frame -> crop affines of box windows (as ``points_to_crop``)."""
+    n = windows.shape[0]
+    s = scales.reshape(n, 2).to(torch.float32)
+    origin = windows[:, :2].to(torch.float32)
+    M = torch.zeros((n, 2, 3), device=windows.device, dtype=torch.float32)
+    M[:, 0, 0] = s[:, 0]
+    M[:, 1, 1] = s[:, 1]
+    M[:, :, 2] = (0.5 - origin) * s - 0.5
+    return M
+
+
+def _translation_affines(top_left: torch.Tensor) -> torch.Tensor:
+    """``(N, 2, 3)`` frame -> crop affines of fixed-size crops at ``top_left``."""
+    n = top_left.shape[0]
+    M = torch.zeros((n, 2, 3), device=top_left.device, dtype=torch.float32)
+    M[:, 0, 0] = 1.0
+    M[:, 1, 1] = 1.0
+    M[:, :, 2] = -top_left
+    return M

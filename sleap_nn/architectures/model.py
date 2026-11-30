@@ -37,6 +37,7 @@ from sleap_nn.architectures.heads import (
 )
 from sleap_nn.architectures.common import run_encoder
 from sleap_nn.architectures.unet import UNet
+from sleap_nn.architectures.probpose import ProbPoseHead
 from sleap_nn.architectures.convnext import ConvNextWrapper
 from sleap_nn.architectures.swint import SwinTWrapper
 from sleap_nn.architectures.pretrained import PretrainedBackbone
@@ -404,6 +405,24 @@ class Model(nn.Module):
                 head_kwargs = {"kernel_size": head_kernel_size}
             self.head_layers.append(head.make_head(x_in=in_channels, **head_kwargs))
 
+        # Experimental ProbPose head of a centered-instance model (`probpose_head`
+        # on its confmaps head config): built after the heads, so a model
+        # without it draws the same weights as before.
+        self.probpose_head: Optional[ProbPoseHead] = None
+        self._probpose_stride: Optional[int] = None
+        if self.model_type == "centered_instance":
+            for head in self.heads:
+                if getattr(head, "probpose_head", False):
+                    self.probpose_head = ProbPoseHead(
+                        in_channels=int(
+                            self.backbone.decoder_stride_to_filters[head.output_stride]
+                        ),
+                        num_nodes=head.channels,
+                        predict_eoks=bool(getattr(head, "probpose_eoks_head", False)),
+                    )
+                    self._probpose_stride = int(head.output_stride)
+                    break
+
     @classmethod
     def from_config(
         cls,
@@ -527,6 +546,16 @@ class Model(nn.Module):
                     idx = backbone_outputs["strides"].index(head.output_stride)
                     outputs[head.name] = head_layer(backbone_outputs["outputs"][idx])
 
+        if (
+            getattr(self, "probpose_head", None) is not None
+            and "CenteredInstanceConfmapsHead" in outputs
+        ):
+            feat = _feature_at_stride(backbone_outputs, self._probpose_stride)
+            pp_out = self.probpose_head(feat, outputs["CenteredInstanceConfmapsHead"])
+            if isinstance(pp_out, tuple):
+                outputs["ProbPoseHead"], outputs["ProbPoseEOKS"] = pp_out
+            else:
+                outputs["ProbPoseHead"] = pp_out
         return outputs
 
 

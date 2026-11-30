@@ -492,6 +492,18 @@ class FindInstancePeaksGroundTruth(L.LightningModule):
         return output_dict
 
 
+def _instance_confmaps(out):
+    """The confidence maps of a centered-instance forward.
+
+    A model with a ProbPose head returns its head outputs as a dict (the
+    probabilities are read by the inference layers); this pipeline only decodes
+    the confidence maps.
+    """
+    if isinstance(out, dict):
+        return out["CenteredInstanceConfmapsHead"]
+    return out
+
+
 class FindInstancePeaks(L.LightningModule):
     """Lightning Module that predicts instance peaks from images using a trained model.
 
@@ -597,11 +609,13 @@ class FindInstancePeaks(L.LightningModule):
         if self.max_stride != 1:
             input_image = apply_pad_to_stride(input_image, self.max_stride)
 
-        cms = self.torch_model(input_image)
+        cms = _instance_confmaps(self.torch_model(input_image))
         if self.flip_test:
             cms = fuse_flip_confmaps(
                 cms,
-                self.torch_model(torch.flip(input_image, dims=[-1])),
+                _instance_confmaps(
+                    self.torch_model(torch.flip(input_image, dims=[-1]))
+                ),
                 flip_idx=self.flip_idx,
                 output_stride=self.output_stride,
                 input_width=input_image.shape[-1],
