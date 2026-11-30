@@ -975,3 +975,66 @@ def test_unknown_saved_detector_keys_warn_at_inference(tmp_path):
     text = "".join(messages)
     assert "some_future_option" in text and "keypoints.other_option" in text
     assert "IGNORED" in text
+
+
+def test_shipped_detector_options_export_through_the_cli_and_typed_graph(
+    tiny_backbone, tmp_path
+):
+    """A bbox_detr model with iter_box_refine, dca_gate and pose_lqe exports through
+    `sleap-nn export`, and its fp16 typed graph (what a strongly typed TensorRT
+    build compiles) is valid and agrees with fp32 on the matched detections."""
+    ort = pytest.importorskip("onnxruntime")
+    onnx = pytest.importorskip("onnx")
+    import lightning as L
+    from click.testing import CliRunner
+
+    from sleap_nn.config.training_job_config import verify_training_cfg
+    from sleap_nn.export.cli import export as export_cmd
+    from sleap_nn.export.exporters.tensorrt_exporter import (
+        BACKBONE_SCOPE,
+        _write_typed_graph,
+    )
+    from sleap_nn.training.lightning_modules import LightningModel
+
+    saved = _shipped_like_config()
+    saved.data_config.preprocessing.max_height = 64
+    saved.data_config.preprocessing.max_width = 64
+    cfg = verify_training_cfg(saved)
+    torch.manual_seed(0)
+    module = LightningModel.get_lightning_model_from_config(cfg).eval()
+    with torch.no_grad():
+        for p in module.parameters():
+            p.normal_(0, 0.1)
+    run = tmp_path / "run"
+    run.mkdir()
+    OmegaConf.save(cfg, run / "training_config.yaml")
+    torch.save(
+        {"state_dict": module.state_dict(), "pytorch-lightning_version": L.__version__},
+        run / "best.ckpt",
+    )
+    res = CliRunner().invoke(
+        export_cmd, [str(run), "-o", str(tmp_path / "out"), "--format", "onnx"]
+    )
+    assert res.exit_code == 0, res.output
+    path = tmp_path / "out" / "model.onnx"
+    typed, info = _write_typed_graph(
+        path, "fp16", scope=BACKBONE_SCOPE, fp32_islands="attention_logits"
+    )
+    assert info["graph_validity"] == "valid ONNX (full check)"
+    fp32 = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    half = ort.InferenceSession(str(typed), providers=["CPUExecutionProvider"])
+    inp = fp32.get_inputs()[0]
+    x = np.random.default_rng(0).integers(0, 256, (2, 1, 64, 64))
+    x = x.astype(np.float32 if "float" in inp.type else np.uint8)
+    names = [o.name for o in fp32.get_outputs()]
+    a = dict(zip(names, fp32.run(None, {inp.name: x})))
+    b = dict(zip(names, half.run(None, {inp.name: x})))
+    assert not any(np.isnan(v).any() for v in b.values())
+    # Compare the confident detections, matched by box (raw query slots can
+    # permute between precisions).
+    for i in range(x.shape[0]):
+        score = a["pred_logits"][i].max(-1)
+        top = np.argsort(-score)[:3]
+        for q in top:
+            d = np.abs(b["pred_boxes"][i] - a["pred_boxes"][i][q]).sum(-1)
+            assert d.min() < 0.05
