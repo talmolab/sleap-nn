@@ -1044,3 +1044,59 @@ def test_gpu_prompt_overhead_minimal():
     assert (
         ms_per_crop < 0.15
     ), f"Prompt render + adapter too slow: {ms_per_crop:.4f} ms/crop"
+
+
+def _tiny_hf_vit_dir(tmp_path: Path, family: str) -> str:
+    """A tiny randomly initialised Hugging Face ViT config (no download)."""
+    transformers = pytest.importorskip("transformers")
+    kw = dict(
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        intermediate_size=64,
+        patch_size=16,
+        image_size=224,
+    )
+    if family == "clip":
+        cfg = transformers.CLIPVisionConfig(**kw)
+    elif family == "siglip":
+        cfg = transformers.SiglipVisionConfig(**kw)
+    else:
+        cfg = transformers.ViTConfig(**kw)
+    out_dir = tmp_path / f"tiny_{family}"
+    cfg.save_pretrained(out_dir)
+    return out_dir.as_posix()
+
+
+@pytest.mark.parametrize("family", ["vit", "clip", "siglip"])
+def test_prompt_reaches_hf_vit_families(tmp_path: Path, family: str):
+    """The prompt changes the output and trains the adapter on every HF family.
+
+    CLIP and SigLIP name the module `embeddings.patch_embedding` (ViT, DINOv2:
+    `embeddings.patch_embeddings`); the prompt used to be dropped there.
+    """
+    torch.manual_seed(0)
+    model = _make_prompted_model(_tiny_hf_vit_dir(tmp_path, family))
+    adapter = model.backbone.prompt_adapter
+    with torch.no_grad():
+        for p in adapter.parameters():
+            p.normal_(0.0, 0.1)
+    x = torch.rand(2, 3, 64, 64)
+    prompt = torch.rand(2, 5, 64, 64)
+    plain = model(x)["CenteredInstanceConfmapsHead"]
+    prompted = model(x, prompt=prompt)["CenteredInstanceConfmapsHead"]
+    assert (prompted - plain).abs().max() > 1e-4
+    prompted.pow(2).mean().backward()
+    for p in adapter.parameters():
+        assert p.grad is not None and p.grad.abs().sum() > 0
+
+
+def test_prompt_channels_refused_without_a_patch_embedding_module(
+    tmp_path: Path, monkeypatch
+):
+    """An HF encoder the prompt cannot be added to is an error, not a no-op."""
+    from sleap_nn.architectures.pretrained import PretrainedBackbone
+
+    monkeypatch.setattr(PretrainedBackbone, "_hf_patch_embedding", lambda self: None)
+    with pytest.raises(ValueError, match="no embeddings.patch_embeddings"):
+        _make_prompted_model(_tiny_hf_vit_dir(tmp_path, "vit"))

@@ -868,6 +868,15 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                     channels = [by_stride[st] for st in strides]
                 self._build_decoder(strides, channels, max_stride)
             if self.prompt_channels > 0:
+                if not self.is_timm and self._hf_patch_embedding() is None:
+                    message = (
+                        "pretrained.prompt_channels: the prompt is added to the "
+                        "patch embeddings, but this encoder has no "
+                        "embeddings.patch_embeddings / embeddings.patch_embedding "
+                        f"module ({type(self.enc).__name__})."
+                    )
+                    logger.error(message)
+                    raise ValueError(message)
                 self.prompt_adapter = SpatialPromptAdapter(
                     in_channels=self.prompt_channels,
                     embed_dim=self.hidden_size,
@@ -1959,6 +1968,19 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             for norm, final in zip(self.tap_norms, final_taps)
         ]
 
+    def _hf_patch_embedding(self) -> Optional[nn.Module]:
+        """The patch-embedding module of a Hugging Face ViT, or ``None``.
+
+        ``embeddings.patch_embeddings`` (ViT, DINOv2, MAE, ...) or
+        ``embeddings.patch_embedding`` (CLIP, SigLIP).
+        """
+        embeddings = getattr(self.enc, "embeddings", None)
+        for name in ("patch_embeddings", "patch_embedding"):
+            module = getattr(embeddings, name, None)
+            if isinstance(module, nn.Module):
+                return module
+        return None
+
     def _tap_tokens(
         self, x: torch.Tensor, prompt: Optional[torch.Tensor] = None
     ) -> List[torch.Tensor]:
@@ -2011,21 +2033,16 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             noise = torch.arange(gh * gw, device=x.device, dtype=x.dtype)
             kwargs["noise"] = noise.unsqueeze(0).expand(b, -1)
         if prompt_delta is not None:
-            patch_mod = getattr(
-                getattr(self.enc, "embeddings", None), "patch_embeddings", None
-            )
-            if patch_mod is not None:
-                handle = patch_mod.register_forward_hook(
-                    lambda _m, _inp, out: SpatialPromptAdapter.add_to_patch_embeddings(
-                        out, prompt_delta
-                    )
+            # The constructor checked that the module exists.
+            handle = self._hf_patch_embedding().register_forward_hook(
+                lambda _m, _inp, out: SpatialPromptAdapter.add_to_patch_embeddings(
+                    out, prompt_delta
                 )
-                try:
-                    hidden_states = self.enc(pixel_values=x, **kwargs).hidden_states
-                finally:
-                    handle.remove()
-            else:
+            )
+            try:
                 hidden_states = self.enc(pixel_values=x, **kwargs).hidden_states
+            finally:
+                handle.remove()
         else:
             hidden_states = self.enc(pixel_values=x, **kwargs).hidden_states
 
