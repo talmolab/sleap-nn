@@ -31,7 +31,7 @@ from omegaconf import DictConfig, OmegaConf
 import sleap_nn
 import json
 from sleap_nn.config.data_config import DataConfig
-from sleap_nn.config.data_config import data_mapper
+from sleap_nn.config.data_config import check_spatial_crop_options, data_mapper
 from sleap_nn.config.model_config import ModelConfig
 from sleap_nn.config.model_config import (
     UNSUPPORTED_SAVED_KEYS,
@@ -40,7 +40,11 @@ from sleap_nn.config.model_config import (
     model_mapper,
     normalize_anchor_part,
 )
-from sleap_nn.config.trainer_config import TrainerConfig
+from sleap_nn.config.trainer_config import (
+    TrainerConfig,
+    apply_legacy_trainer_sections,
+    LEGACY_TRAINER_SECTIONS,
+)
 from sleap_nn.config.trainer_config import trainer_mapper
 from sleap_nn.config.utils import get_output_strides_from_heads
 
@@ -166,6 +170,10 @@ def verify_training_cfg(cfg: DictConfig) -> DictConfig:
     if OmegaConf.select(cfg, leaf_path, default=None) is not None:
         cfg = copy.deepcopy(cfg)
         drop_removed_embedding_keys(OmegaConf.select(cfg, leaf_path))
+    trainer = OmegaConf.select(cfg, "trainer_config", default=None)
+    if trainer is not None and any(old in trainer for old in LEGACY_TRAINER_SECTIONS):
+        cfg = copy.deepcopy(cfg)
+        apply_legacy_trainer_sections(cfg)
     if any(
         key in node
         for where, keys in UNSUPPORTED_SAVED_KEYS.items()
@@ -189,6 +197,9 @@ def verify_training_cfg(cfg: DictConfig) -> DictConfig:
 
     # Verify configs with @oneof class is valid
     _ = OmegaConf.to_object(config)
+
+    # Prompt / oriented-crop options need their node lists.
+    check_spatial_crop_options(config)
 
     # Verify required fields are set
     check_must_be_set(config)

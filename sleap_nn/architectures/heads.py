@@ -241,6 +241,53 @@ class CentroidConfmapsHead(Head):
         )
 
 
+class CosineConv2d(nn.Module):
+    """Cosine-similarity heatmap projection (L2-normalized features and weights).
+
+    Computes ``scale * conv(normalize(F), normalize(W)) + bias``, with the
+    features normalized over channels per pixel and each output channel's
+    kernel normalized; ``scale`` is per channel and clamped to ``[0.1, 10]``.
+    The output range is bounded, so peak heights stay comparable across nodes.
+
+    Exposes ``.weight`` ``(out_channels, in_channels, k, k)``, ``.bias`` and
+    ``.scale`` ``(out_channels,)``, so per-node channel remapping (``init_from``)
+    and node filtering (``apply_node_filter``) treat it like a ``Conv2d``.
+    Exports to ONNX (plain ops).
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int = 1,
+        init_scale: float = 1.5,
+        eps: float = 1e-6,
+    ) -> None:
+        """Initialize ``weight`` (Kaiming uniform), ``bias`` (0) and ``scale``."""
+        super().__init__()
+        k = int(kernel_size)
+        self.in_channels = int(in_channels)
+        self.out_channels = int(out_channels)
+        self.kernel_size = (k, k)
+        self.stride = (1, 1)
+        self.padding = k // 2
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.empty(out_channels, in_channels, k, k))
+        self.bias = nn.Parameter(torch.zeros(out_channels))
+        self.scale = nn.Parameter(torch.full((out_channels,), float(init_scale)))
+        nn.init.kaiming_uniform_(self.weight, a=5**0.5)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply L2-normalized cosine 1x1 conv with bounded positive per-channel scale."""
+        x_norm = F.normalize(x, p=2, dim=1, eps=self.eps)
+        w_flat = self.weight.reshape(self.out_channels, -1)
+        w_norm = F.normalize(w_flat, p=2, dim=1, eps=self.eps).reshape_as(self.weight)
+        cos_map = F.conv2d(x_norm, w_norm, bias=None, stride=1, padding=self.padding)
+        s = self.scale.clamp(min=0.1, max=10.0).view(1, self.out_channels, 1, 1)
+        b = self.bias.view(1, self.out_channels, 1, 1)
+        return cos_map * s + b
+
+
 class CenteredInstanceConfmapsHead(Head):
     """Head for specifying centered instance confidence maps.
 
@@ -260,6 +307,13 @@ class CenteredInstanceConfmapsHead(Head):
         output_stride: Stride of the output head tensor. The input tensor is expected to
             be at the same stride.
         loss_weight: Weight of the loss term for this head during optimization.
+        probpose_head: Attach a ProbPose head (per-node in-crop / visible /
+            out-of-crop probabilities; built by ``Model`` as ``probpose_head``).
+        probpose_loss_weight: Loss weight of the ProbPose BCE.
+        probpose_eoks_head: Also predict one expected-OKS score per crop.
+        probpose_eoks_loss_weight: Loss weight of the expected-OKS regression.
+        cosine_head: Use a :class:`CosineConv2d` instead of a ``Conv2d``.
+        cosine_scale: Initial scale of the :class:`CosineConv2d`.
     """
 
     def __init__(
@@ -271,6 +325,12 @@ class CenteredInstanceConfmapsHead(Head):
         sigma: float = 5.0,
         output_stride: int = 1,
         loss_weight: float = 1.0,
+        probpose_head: bool = False,
+        probpose_loss_weight: float = 0.002,
+        probpose_eoks_head: bool = False,
+        probpose_eoks_loss_weight: float = 0.002,
+        cosine_head: bool = False,
+        cosine_scale: float = 1.5,
     ) -> None:
         """Initialize the object with the specified attributes."""
         super().__init__(output_stride, loss_weight)
@@ -281,11 +341,33 @@ class CenteredInstanceConfmapsHead(Head):
         self.centroid_method = centroid_method
         self.centroid_fallback = centroid_fallback
         self.sigma = sigma
+        self.probpose_head = bool(probpose_head)
+        self.probpose_loss_weight = float(probpose_loss_weight)
+        self.probpose_eoks_head = bool(probpose_eoks_head)
+        self.probpose_eoks_loss_weight = float(probpose_eoks_loss_weight)
+        self.cosine_head = bool(cosine_head)
+        self.cosine_scale = float(cosine_scale)
 
     @property
     def channels(self) -> int:
         """Return the number of channels in the tensor output by this head."""
         return len(self.part_names)
+
+    def make_head(self, x_in: int, kernel_size: int = 1) -> nn.Sequential:
+        """Build the standard ``Conv2d`` head or, with ``cosine_head``, a cosine one."""
+        if not self.cosine_head:
+            return super().make_head(x_in=x_in, kernel_size=kernel_size)
+        module_dict = OrderedDict()
+        module_dict[self.name] = nn.Sequential(
+            CosineConv2d(
+                in_channels=x_in,
+                out_channels=self.channels,
+                kernel_size=kernel_size,
+                init_scale=self.cosine_scale,
+            ),
+            get_act_fn(self.activation),
+        )
+        return nn.Sequential(module_dict)
 
     @classmethod
     def from_config(
@@ -320,6 +402,14 @@ class CenteredInstanceConfmapsHead(Head):
             sigma=config.sigma,
             output_stride=config.output_stride,
             loss_weight=config.loss_weight,
+            probpose_head=bool(config.get("probpose_head", False)),
+            probpose_loss_weight=float(config.get("probpose_loss_weight", 0.002)),
+            probpose_eoks_head=bool(config.get("probpose_eoks_head", False)),
+            probpose_eoks_loss_weight=float(
+                config.get("probpose_eoks_loss_weight", 0.002)
+            ),
+            cosine_head=bool(config.get("cosine_head", False)),
+            cosine_scale=float(config.get("cosine_scale", 1.5)),
         )
 
 

@@ -178,7 +178,7 @@ Unset values come from the model's training config.
 
 | Option | Applies to | Description | Values | Default |
 |--------|-----------|-------------|--------|---------|
-| `--integral_refinement` | Keypoint models | Sub-pixel peak refinement. `auto` = `dark` for top-down keypoints, `integral` otherwise. `dark`/`local` need one peak per channel: the centroid stage keeps `integral`, bottom-up rejects them | `auto`, `dark`, `integral`, `local`, `none` | `auto` |
+| `--integral_refinement` | Keypoint models | Sub-pixel peak refinement. `auto` = `dark` for top-down keypoints, `integral` otherwise. `dark`/`local` need one peak per channel: the centroid stage keeps `integral`, bottom-up rejects them | `auto`, `dark`, `integral`, `local`, `window_soft_argmax`, `none` | `auto` |
 | `--integral_patch_size` | Keypoint models | Patch size for `integral` refinement | `INT` | `5` |
 | `--flip_test` | Top-down | Top-down `centered_instance` only: average the confidence maps of the crops and their mirror (left/right nodes swapped from the skeleton symmetries) | Flag | `false` |
 | `--nodes` | Keypoint models | `single_instance` / `centered_instance` only: predict only these nodes (repeat or comma-separate). The confmap head is sliced to their channels | `TEXT` | all nodes |

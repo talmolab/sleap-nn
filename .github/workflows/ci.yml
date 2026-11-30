@@ -341,7 +341,9 @@ jobs:
               tests/test_checkpoints_safetensors.py \
               tests/test_bbox_detr_training.py \
               tests/test_bbox_detr_data.py \
-              tests/training/test_gram_anchoring.py -v --durations=10 \
+              tests/training/test_gram_anchoring.py \
+              tests/training/test_pose_spd_gram.py \
+              tests/training/test_pose_options.py -v --durations=10 \
               --cov=sleap_nn --cov-report=xml
 
       - name: Upload coverage
@@ -407,6 +409,8 @@ jobs:
           uv run --frozen --no-group gpu --extra torch-cpu --extra export --extra backbones \
             pytest tests/export \
               tests/test_bbox_detr_training_options.py \
+              tests/architectures/test_spatial_prompt_adapter.py \
+              tests/architectures/test_prompt_spec.py \
               tests/inference/layers/backends/test_onnx_backend.py \
               tests/inference/test_factory_export.py \
               tests/inference/ops/test_onnx_export.py \

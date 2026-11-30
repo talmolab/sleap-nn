@@ -7,7 +7,7 @@ import jsonpickle
 import numpy as np
 import torch
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Sequence, Union
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 from lightning.pytorch.callbacks import Callback, EarlyStopping, ModelCheckpoint
 from lightning.pytorch.callbacks.progress import TQDMProgressBar
 from loguru import logger
@@ -4142,6 +4142,133 @@ class BalancedSamplerResume(Callback):
             return
         for dl, state in zip(loaders, states):
             dl.load_state_dict(state)
+
+
+class DynamicImportanceSamplingCallback(Callback):
+    """Dynamic importance sampling: per-file sampling weights from validation loss.
+
+    Experimental (``trainer_config.balanced_sampler.dynamic_importance_*``).
+    After each validation (not the sanity check), reads every training file's
+    ``val/<name>/loss``, updates an exponential moving average per file, and sets
+    the ``BalancedBatchSampler`` weights to
+    ``normalize(base_weights * clip((L_g / median(L)) ** gamma, min_mult,
+    max_mult))``. The metrics are synced across ranks, so every rank sets the
+    same weights.
+
+    Args:
+        train_names: The ``val/<name>/loss`` name of each training file, in the
+            sampler's file order.
+        base_weights: The configured per-file weights (default: uniform).
+        gamma: Exponent of the loss ratio (``0``: no change).
+        min_mult: Smallest multiplier.
+        max_mult: Largest multiplier.
+        ema: Weight of the newest loss in the moving average.
+    """
+
+    def __init__(
+        self,
+        train_names: Sequence[str],
+        base_weights: Optional[Sequence[float]] = None,
+        gamma: float = 0.5,
+        min_mult: float = 0.5,
+        max_mult: float = 3.0,
+        ema: float = 0.7,
+    ) -> None:
+        """Store the options and the normalized base weights."""
+        super().__init__()
+        self.train_names = list(train_names)
+        n = len(self.train_names)
+        if base_weights is not None and len(base_weights) == n:
+            w = np.asarray(base_weights, dtype=np.float64)
+            w = w / max(float(w.sum()), 1e-12)
+        else:
+            w = np.full(n, 1.0 / max(n, 1), dtype=np.float64)
+        self.base_weights = w
+        self.gamma = float(gamma)
+        self.min_mult = float(min_mult)
+        self.max_mult = float(max_mult)
+        self.ema = float(ema)
+        self._running_loss: Dict[str, float] = {}
+        self.last_multipliers: Optional[np.ndarray] = None
+
+    def compute_updated_weights(
+        self, val_losses: Dict[str, float]
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Update running val losses and return ``(new_weights, multipliers)``."""
+        for name, val in val_losses.items():
+            if val is None or not np.isfinite(val) or val <= 0.0:
+                continue
+            prev = self._running_loss.get(name)
+            if prev is None:
+                self._running_loss[name] = float(val)
+            else:
+                self._running_loss[name] = (
+                    self.ema * float(val) + (1.0 - self.ema) * prev
+                )
+
+        known = [
+            self._running_loss[n]
+            for n in self.train_names
+            if n in self._running_loss and self._running_loss[n] > 0.0
+        ]
+        if not known:
+            mults = np.ones(len(self.train_names), dtype=np.float64)
+            return self.base_weights.copy(), mults
+
+        ref = float(np.median(known))
+        mults = np.ones(len(self.train_names), dtype=np.float64)
+        for i, name in enumerate(self.train_names):
+            loss_i = self._running_loss.get(name)
+            if loss_i is not None and loss_i > 0.0:
+                raw_m = (loss_i / max(ref, 1e-12)) ** self.gamma
+                mults[i] = float(np.clip(raw_m, self.min_mult, self.max_mult))
+
+        w_new = self.base_weights * mults
+        w_sum = float(w_new.sum())
+        if w_sum > 0.0:
+            w_new = w_new / w_sum
+        else:
+            w_new = self.base_weights.copy()
+        self.last_multipliers = mults
+        return w_new, mults
+
+    def on_validation_end(self, trainer, pl_module) -> None:
+        """Update ``BalancedBatchSampler.weights`` from per-dataset val losses.
+
+        Uses ``on_validation_end`` (not ``on_validation_epoch_end``) because
+        Lightning runs callback ``on_validation_epoch_end`` hooks *before*
+        ``pl_module.on_validation_epoch_end()`` logs ``val/{name}/loss`` and
+        flushes them into ``trainer.callback_metrics``.
+        """
+        if trainer.sanity_checking or self.gamma <= 0.0:
+            return
+        from sleap_nn.data.topdown_warp import BalancedDataLoader
+
+        metrics = trainer.callback_metrics
+        val_losses: Dict[str, float] = {}
+        for name in self.train_names:
+            v = metrics.get(f"val/{name}/loss", None)
+            if v is not None:
+                val_losses[name] = float(v.item() if hasattr(v, "item") else v)
+        if not val_losses:
+            return
+
+        w_new, mults = self.compute_updated_weights(val_losses)
+        loaders = [
+            dl
+            for dl in TilingEpochCallback._iter_dataloaders(trainer.train_dataloader)
+            if isinstance(dl, BalancedDataLoader)
+        ]
+        for dl in loaders:
+            sampler = getattr(dl, "batch_sampler", None)
+            if sampler is not None and getattr(sampler, "weights", None) is not None:
+                if len(sampler.weights) == len(w_new):
+                    sampler.weights = w_new.copy()
+        if trainer.is_global_zero:
+            logger.info(
+                f"Dynamic importance sampling: updated {len(w_new)} file weights from {len(val_losses)} val datasets "
+                f"(gamma={self.gamma}, mult range=[{mults.min():.2f}x, {mults.max():.2f}x])."
+            )
 
 
 class ResumeReseed(Callback):

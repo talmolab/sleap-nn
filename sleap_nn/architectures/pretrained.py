@@ -79,6 +79,7 @@ from sleap_nn.architectures.vit_neck import (
     PYRAMID_SCALES,
     VIT_DIRECT_DECODERS,
     DetailStem,
+    ViTDetailSkip,
     ViTPoseDecoder,
     ViTPyramidNeck,
 )
@@ -568,6 +569,20 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             ``None`` turns it on for the direct decoders (as ViTPose does) and
             off for ``"unet"`` (unchanged behavior). In ``mode="tokens"`` it
             applies to EVERY tap (RF-DETR's convention) and defaults to on.
+        vit_decoder_norm: ``"classic"`` decoder (and detail skip) norm:
+            ``"batch"`` (default) or ``"group"`` (``GroupNorm(16, C)``).
+        vit_decoder_upsample: ``"classic"`` decoder upsampling:
+            ``"deconv"`` (default) or ``"pixelshuffle"``.
+        vit_decoder_pepa_tcsu: Refine the ``"classic"`` decoder's last 2x stage
+            with :class:`~sleap_nn.architectures.vit_neck.PEPATCSUUpsample`.
+        vit_detail_skip: Add a stride-4 detail skip from the image
+            (:class:`~sleap_nn.architectures.vit_neck.ViTDetailSkip`, module
+            ``vit_detail_skip_net``) to a direct decoder's output; needs
+            ``output_stride`` 4.
+        vit_detail_skip_channels: Hidden channels of the detail skip.
+        vit_detail_skip_strip: Detail skip strip convolutions.
+        vit_detail_skip_anchor_gate: Fuse the detail skip through a learned
+            scalar gate instead of a zero-initialized sum.
         spatial_heads: Whether the model has a spatial head; decides what
             ``mode="auto"`` means for a plain ViT (see ``_resolve_mode``). Set by
             `Model`, not by the config.
@@ -611,6 +626,13 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         vit_decoder: str = "unet",
         vit_decoder_channels: int = 256,
         vit_final_norm: Optional[bool] = None,
+        vit_decoder_norm: str = "batch",
+        vit_decoder_upsample: str = "deconv",
+        vit_decoder_pepa_tcsu: bool = False,
+        vit_detail_skip: bool = False,
+        vit_detail_skip_channels: int = 64,
+        vit_detail_skip_strip: bool = False,
+        vit_detail_skip_anchor_gate: bool = False,
         spatial_heads: bool = False,
         drop_path_rate: Optional[float] = None,
         prompt_channels: int = 0,
@@ -656,6 +678,14 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             raise ValueError(message)
         self.vit_decoder = vit_decoder
         self.vit_decoder_channels = int(vit_decoder_channels)
+        self.vit_decoder_norm = str(vit_decoder_norm or "batch")
+        self.vit_decoder_upsample = str(vit_decoder_upsample or "deconv")
+        self.vit_decoder_pepa_tcsu = bool(vit_decoder_pepa_tcsu)
+        self.vit_detail_skip = bool(vit_detail_skip)
+        self.vit_detail_skip_channels = int(vit_detail_skip_channels)
+        self.vit_detail_skip_strip = bool(vit_detail_skip_strip)
+        self.vit_detail_skip_anchor_gate = bool(vit_detail_skip_anchor_gate)
+        self.vit_detail_skip_net: Optional[ViTDetailSkip] = None
         self.prompt_channels = int(prompt_channels or 0)
         self.prompt_sigma = float(prompt_sigma)
         self.prompt_vis_power = float(prompt_vis_power or 1.0)
@@ -727,6 +757,21 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         self.direct_decoder = (
             self.token_path and self.mode == "decoder" and vit_decoder != "unet"
         )
+        ignored = [
+            name
+            for name, value, default in (
+                ("vit_decoder_norm", self.vit_decoder_norm, "batch"),
+                ("vit_decoder_upsample", self.vit_decoder_upsample, "deconv"),
+                ("vit_decoder_pepa_tcsu", self.vit_decoder_pepa_tcsu, False),
+                ("vit_detail_skip", self.vit_detail_skip, False),
+            )
+            if value != default
+        ]
+        if ignored and not self.direct_decoder:
+            logger.warning(
+                f"{ignored} apply to the direct ViT decoders (vit_decoder "
+                "'classic' / 'simple') only; ignored here."
+            )
         # Unset: the pretrained final norm for the direct decoders (as ViTPose),
         # a fresh tap LayerNorm otherwise (unchanged behavior).
         self.vit_final_norm = (
@@ -1562,12 +1607,31 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                 kind=self.vit_decoder,
                 upsample=self.token_stride // self.output_stride,
                 channels=self.vit_decoder_channels,
+                norm_type=self.vit_decoder_norm,
+                upsample_type=self.vit_decoder_upsample,
+                use_pepa_tcsu=self.vit_decoder_pepa_tcsu,
             )
         except ValueError as e:
             logger.error(str(e))
             raise
         self.max_stride = self.token_stride
         self.decoder_stride_to_filters = {self.output_stride: self.vit_dec.out_channels}
+        if self.vit_detail_skip:
+            if self.output_stride != 4:
+                message = (
+                    "vit_detail_skip needs output_stride 4 "
+                    f"(got {self.output_stride})."
+                )
+                logger.error(message)
+                raise ValueError(message)
+            self.vit_detail_skip_net = ViTDetailSkip(
+                in_channels=self.in_channels,
+                out_channels=self.vit_dec.out_channels,
+                mid_channels=self.vit_detail_skip_channels,
+                norm_type=self.vit_decoder_norm,
+                use_strip_conv=self.vit_detail_skip_strip,
+                anchor_gate=self.vit_detail_skip_anchor_gate,
+            )
         # `simple` ends in ViTPose's 3x3 conv, which is the head's (see `Model`).
         self.head_kernel_size = self.vit_dec.head_kernel_size
         # Class-vectors head reads middle_blocks[-1].filters (the token map).
@@ -1594,6 +1658,12 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         """
         if getattr(self, "prompt_adapter", None) is not None:
             self.prompt_adapter.reset_zero_init()
+        if getattr(self, "vit_detail_skip_net", None) is not None:
+            self.vit_detail_skip_net.reset_zero_init()
+        if getattr(self, "vit_dec", None) is not None and hasattr(
+            self.vit_dec, "reset_identity_init"
+        ):
+            self.vit_dec.reset_identity_init()
         if self._pretrained_sd is None:
             return
         self.enc.load_state_dict(self._pretrained_sd)
@@ -1714,6 +1784,13 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             vit_decoder=get("vit_decoder", "unet"),
             vit_decoder_channels=get("vit_decoder_channels", 256),
             vit_final_norm=get("vit_final_norm", None),
+            vit_decoder_norm=get("vit_decoder_norm", "batch"),
+            vit_decoder_upsample=get("vit_decoder_upsample", "deconv"),
+            vit_decoder_pepa_tcsu=get("vit_decoder_pepa_tcsu", False),
+            vit_detail_skip=get("vit_detail_skip", False),
+            vit_detail_skip_channels=get("vit_detail_skip_channels", 64),
+            vit_detail_skip_strip=get("vit_detail_skip_strip", False),
+            vit_detail_skip_anchor_gate=get("vit_detail_skip_anchor_gate", False),
             spatial_heads=spatial_heads,
             drop_path_rate=get("drop_path_rate", None),
             prompt_channels=get("prompt_channels", 0),
@@ -2019,8 +2096,11 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
 
         if self.direct_decoder:
             tokens = feats[-1]
+            dec_out = self.vit_dec(tokens)
+            if self.vit_detail_skip_net is not None:
+                dec_out = self.vit_detail_skip_net.fuse(dec_out, x)
             return {
-                "outputs": [self.vit_dec(tokens)],
+                "outputs": [dec_out],
                 "strides": [self.output_stride],
                 "middle_output": tokens,
                 "intermediate_feat": tokens,

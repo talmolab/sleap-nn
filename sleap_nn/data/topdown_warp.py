@@ -48,10 +48,11 @@ from loguru import logger
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from sleap_nn.architectures.prompt_adapter import (
-    PROMPT_MODES,
     PromptAugConfig,
+    PromptSpec,
+    augment_neighbor_prompt_keypoints,
     augment_prompt_keypoints,
-    resolve_prompt_indices,
+    resolve_named_points,
 )
 
 from sleap_nn.data.bboxes import (
@@ -66,6 +67,7 @@ from sleap_nn.data.instance_cropping import (
     crop_hw,
     window_corners,
 )
+from sleap_nn.data.oriented_crop import OrientedCropSpec, oriented_crop_affine_np
 from sleap_nn.data.node_weights import (
     UNLABELED_POINTS_MODES,
     check_some_node_weighted,
@@ -136,13 +138,16 @@ class InstanceTable:
     filtered: Dict[str, int] = field(default_factory=dict)
     # Crop box origin counts: "gt" and, with detector boxes, "detector".
     box_sources: Dict[str, int] = field(default_factory=dict)
-    # Optional 4-keypoint spatial prompt data (`prompt_mode="kpt4"`):
-    # - prompt_kpts: (n, 4, 2) float32 in frame pixels [nose, left_ear, right_ear, tail_base]
-    # - frame_prompt_kpts: (n_frame_insts, 4, 2) float32 for all instances in each frame
+    # Spatial prompt points (with `prompt_nodes`), visible points only:
+    # - prompt_kpts: (n, P, 2) float32 frame pixels, in `prompt_nodes` order
+    # - frame_prompt_kpts: (n_frame_insts, P, 2) float32, every instance of each frame
     # - frame_prompt_range: (n, 3) int32 [start, end, self_idx] into frame_prompt_kpts
     prompt_kpts: Optional[np.ndarray] = None
     frame_prompt_kpts: Optional[np.ndarray] = None
     frame_prompt_range: Optional[np.ndarray] = None
+    # Oriented-crop points (with `oriented_nodes`): (n, Q, 2) float32 frame pixels,
+    # visible points only, in `OrientedCropSpec.nodes` order.
+    oriented_kpts: Optional[np.ndarray] = None
 
     def __len__(self) -> int:
         """Number of samples (or batches)."""
@@ -208,8 +213,8 @@ def build_instance_table(
     crop_bbox_detector: Optional[str] = None,
     crop_bbox_min_score: float = 0.0,
     crop_bbox_fallback: str = "gt",
-    prompt_mode: Optional[str] = None,
-    prompt_role_nodes: Optional[Mapping[str, Sequence[str]]] = None,
+    prompt_nodes: Optional[Sequence[Sequence[str]]] = None,
+    oriented_nodes: Optional[Sequence[str]] = None,
 ) -> InstanceTable:
     """Flatten labels into an :class:`InstanceTable` on the model's node list.
 
@@ -230,6 +235,12 @@ def build_instance_table(
     instance without one falls back to the box above (``crop_bbox_fallback="gt"``)
     or is dropped (``"drop"``).
 
+    ``prompt_nodes`` (entries of alternative names, see
+    :class:`~sleap_nn.architectures.prompt_adapter.PromptSpec`) adds the spatial
+    prompt points of every instance (and of the other instances of its frame);
+    ``oriented_nodes`` adds the points an oriented crop is computed from. Both
+    are matched by name in each file and hold visible points only.
+
     Raises:
         ValueError: If ``bbox_source`` resolves to ``masks`` (not supported here),
             ``crop_bbox_source`` / ``crop_bbox_fallback`` is unknown, or no instance
@@ -243,12 +254,10 @@ def build_instance_table(
         raise ValueError(
             f"crop_bbox_fallback must be 'gt' or 'drop', got {crop_bbox_fallback!r}."
         )
-    if prompt_mode is not None and prompt_mode not in PROMPT_MODES:
-        raise ValueError(
-            f"prompt_mode must be None or one of {PROMPT_MODES}, got {prompt_mode!r}."
-        )
     use_det = crop_bbox_source == "detector"
-    use_prompt = prompt_mode == "kpt4"
+    use_prompt = prompt_nodes is not None
+    use_orient = oriented_nodes is not None
+    n_prompt = len(prompt_nodes) if use_prompt else 0
     K = len(node_names)
     count_idx = None
     if instance_filter is not None and instance_filter.count_nodes:
@@ -279,6 +288,7 @@ def build_instance_table(
     prompt_kpts_col: List[np.ndarray] = []
     frame_prompt_kpts_all: List[np.ndarray] = []
     frame_prompt_range_col: List[Tuple[int, int, int]] = []
+    oriented_kpts_col: List[np.ndarray] = []
     n_small = n_few = n_empty = n_no_det = 0
     box_sources = {"gt": 0, "detector": 0} if use_det else {"gt": 0}
     # Per-file node masks (skeleton order), computed once; a mask that leaves no
@@ -302,10 +312,13 @@ def build_instance_table(
         sk_names = labels.skeletons[0].node_names
         src = np.array([sk_names.index(n) if n in sk_names else -1 for n in node_names])
         has = src >= 0
-        p_idx = (
-            resolve_prompt_indices(sk_names, prompt_role_nodes) if use_prompt else None
-        )
+        p_idx = resolve_named_points(sk_names, prompt_nodes) if use_prompt else None
         p_has = (p_idx >= 0) if p_idx is not None else None
+        o_idx = (
+            resolve_named_points(sk_names, [(n,) for n in oriented_nodes])
+            if use_orient
+            else None
+        )
         w_sk = file_sk_weights[li]
         source = resolve_bbox_source(labels, bbox_source)
         if source == "masks":
@@ -324,10 +337,10 @@ def build_instance_table(
                 frame_pk_list = []
                 for inst_f in insts:
                     pts_vis = inst_f.numpy(invisible_as_nan=True)
-                    pk4 = np.full((4, 2), np.nan, dtype=np.float32)
+                    pk = np.full((n_prompt, 2), np.nan, dtype=np.float32)
                     if p_has is not None and p_has.any():
-                        pk4[p_has] = pts_vis[p_idx[p_has]]
-                    frame_pk_list.append(pk4)
+                        pk[p_has] = pts_vis[p_idx[p_has]]
+                    frame_pk_list.append(pk)
                 frame_p_start = len(frame_prompt_kpts_all)
                 frame_prompt_kpts_all.extend(frame_pk_list)
                 frame_p_end = len(frame_prompt_kpts_all)
@@ -403,6 +416,12 @@ def build_instance_table(
                     frame_prompt_range_col.append(
                         (frame_p_start, frame_p_end, frame_p_start + inst_pos)
                     )
+                if use_orient:
+                    ok_ = np.full((len(oriented_nodes), 2), np.nan, dtype=np.float32)
+                    o_has = o_idx >= 0
+                    if o_has.any():
+                        ok_[o_has] = inst.numpy(invisible_as_nan=True)[o_idx[o_has]]
+                    oriented_kpts_col.append(ok_)
     if not cols["labels_idx"]:
         raise ValueError("No training instances left after filtering.")
     table = InstanceTable(
@@ -434,6 +453,9 @@ def build_instance_table(
         ),
         frame_prompt_range=(
             np.asarray(frame_prompt_range_col, dtype=np.int32) if use_prompt else None
+        ),
+        oriented_kpts=(
+            np.stack(oriented_kpts_col).astype(np.float32) if use_orient else None
         ),
     )
     return table
@@ -763,6 +785,8 @@ class WarpAug:
         crop_h: int,
         crop_w: int,
         box_wh: Optional[Sequence[float]] = None,
+        flip_axis: str = "x",
+        rotation_override: Optional[Tuple[float, float]] = None,
     ):
         """Return ``(A, flipped)``: a 3x3 crop -> crop affine and the flip flag.
 
@@ -772,12 +796,18 @@ class WarpAug:
             crop_w: Crop width.
             box_wh: The padded box's ``(width, height)`` in crop pixels, the unit of
                 the translation; ``None`` uses the crop size.
+            flip_axis: ``"x"`` mirrors left-right; ``"y"`` mirrors top-bottom
+                (the left-right mirror of an oriented crop whose front points
+                along ``+x``).
+            rotation_override: ``(min_deg, max_deg)`` used instead of
+                ``rotation`` (oriented-crop fallbacks rotate a full circle).
         """
         cx, cy = (crop_w - 1) / 2.0, (crop_h - 1) / 2.0
         theta, s, tx, ty = 0.0, 1.0, 0.0, 0.0
         mm = self.affine_sampling == "mmpose"
+        rot_range = self.rotation if rotation_override is None else rotation_override
         if self.rotation_p > 0 and rng.random() < self.rotation_p:
-            theta = math.radians(self._draw(rng, *self.rotation))
+            theta = math.radians(self._draw(rng, *rot_range))
         if self.scale_p > 0 and rng.random() < self.scale_p:
             s = self._draw(rng, *self.scale)
             if mm:  # mmpose scales the box: content scale is its inverse.
@@ -795,7 +825,16 @@ class WarpAug:
             A = _translate(cx + tx, cy + ty) @ rs @ _translate(-cx, -cy)
         flipped = self.flip_p > 0 and rng.random() < self.flip_p
         if flipped:
-            A = np.array([[-1.0, 0.0, crop_w - 1.0], [0.0, 1.0, 0.0], [0, 0, 1.0]]) @ A
+            if flip_axis == "y":
+                A = (
+                    np.array([[1.0, 0.0, 0.0], [0.0, -1.0, crop_h - 1.0], [0, 0, 1.0]])
+                    @ A
+                )
+            else:
+                A = (
+                    np.array([[-1.0, 0.0, crop_w - 1.0], [0.0, 1.0, 0.0], [0, 0, 1.0]])
+                    @ A
+                )
         return A, flipped
 
     def half_body_nodes(
@@ -1159,6 +1198,32 @@ class WarpCenteredInstanceDataset(Dataset):
             the crop's pixel grid, and the same photometric draw
             (:meth:`WarpAug.intensity` with ``teacher``). ``None`` (default): no
             second crop, samples unchanged.
+        emit_probpose: Experimental. Also return ``probpose_targets`` ``(3, K)``
+            (per node: inside the crop, labelled with a location, outside the
+            crop) and ``probpose_mask`` ``(K,)`` (the node weights) for a ProbPose
+            head.
+        crop_truncate_p: Experimental, training only. Probability of a
+            border-truncating crop (:meth:`_truncated`): zoomed in by
+            ``1 / U(crop_truncate_scale_min, crop_truncate_scale_max)`` and shifted
+            by up to ``crop_truncate_shift`` x the crop size, kept only when 2+
+            labelled points stay inside.
+        crop_truncate_scale_min: Smallest crop scale. Default ``0.55``.
+        crop_truncate_scale_max: Largest crop scale. Default ``0.85``.
+        crop_truncate_shift: Largest shift, as a fraction of the crop size.
+            Default ``0.25``.
+        prompt_spec: Experimental. Spatial prompt channels
+            (:class:`~sleap_nn.architectures.prompt_adapter.PromptSpec`): samples
+            get ``prompt_kpts`` ``(P, 2)`` / ``prompt_vis`` ``(P,)`` in crop
+            coordinates (augmented by ``prompt_aug`` in training) and, with
+            neighbours, ``neighbor_prompt_kpts`` ``(M, P, 2)`` /
+            ``neighbor_prompt_vis`` ``(M, P)``.
+        prompt_aug: :class:`~sleap_nn.architectures.prompt_adapter.PromptAugConfig`.
+        oriented_crop: Experimental. Cut oriented crops
+            (:class:`~sleap_nn.data.oriented_crop.OrientedCropSpec`) instead of
+            box windows: the crop is rotated by the instance's front-back axis
+            (from its GT points, jittered and sometimes forced to the axis-aligned
+            fallback in training), flips mirror across that axis, and validation
+            samples carry ``crop_affine_inv`` ``(1, 2, 3)`` (crop -> frame).
     """
 
     def __init__(
@@ -1193,9 +1258,14 @@ class WarpCenteredInstanceDataset(Dataset):
         crop_bbox_jitter_tail_p: float = 0.0,
         crop_bbox_jitter_min_cover: float = 0.0,
         teacher_crop_size=None,
-        prompt_mode: Optional[str] = None,
-        prompt_role_nodes: Optional[Mapping[str, Sequence[str]]] = None,
+        prompt_spec: Optional[PromptSpec] = None,
         prompt_aug: Optional[PromptAugConfig] = None,
+        oriented_crop: Optional[OrientedCropSpec] = None,
+        emit_probpose: bool = False,
+        crop_truncate_p: float = 0.0,
+        crop_truncate_scale_min: float = 0.55,
+        crop_truncate_scale_max: float = 0.85,
+        crop_truncate_shift: float = 0.25,
     ):
         """Initialize."""
         if cv2 is None:  # pragma: no cover
@@ -1268,8 +1338,26 @@ class WarpCenteredInstanceDataset(Dataset):
             logger.warning(
                 "flip_p > 0 but no symmetric node pairs: flips swap nothing."
             )
-        self.prompt_mode = prompt_mode
+        # Nodes given by index refer to the model's nodes.
+        if prompt_spec is not None:
+            prompt_spec = prompt_spec.bind(self.node_names)
+        if oriented_crop is not None:
+            oriented_crop = oriented_crop.bind(self.node_names)
+        self.prompt_spec = prompt_spec
         self.prompt_aug = prompt_aug or PromptAugConfig()
+        # Mirror partner of each prompt node (left/right swaps on flips).
+        self.prompt_flip_idx = (
+            prompt_spec.flip_idx(skeleton_symmetry_names(labels))
+            if prompt_spec is not None
+            else None
+        )
+        self.oriented_crop = oriented_crop
+        # Experimental: ProbPose targets per sample, and border-truncating crops.
+        self.emit_probpose = bool(emit_probpose)
+        self.crop_truncate_p = float(crop_truncate_p) if apply_aug else 0.0
+        self.crop_truncate_scale_min = float(crop_truncate_scale_min)
+        self.crop_truncate_scale_max = float(crop_truncate_scale_max)
+        self.crop_truncate_shift = float(crop_truncate_shift)
         self.table = build_instance_table(
             labels,
             self.node_names,
@@ -1283,8 +1371,8 @@ class WarpCenteredInstanceDataset(Dataset):
             crop_bbox_detector=crop_bbox_detector,
             crop_bbox_min_score=crop_bbox_min_score,
             crop_bbox_fallback=crop_bbox_fallback,
-            prompt_mode=prompt_mode,
-            prompt_role_nodes=prompt_role_nodes,
+            prompt_nodes=prompt_spec.nodes if prompt_spec is not None else None,
+            oriented_nodes=oriented_crop.nodes if oriented_crop is not None else None,
         )
         if crop_bbox_jitter < 0:
             raise ValueError(f"crop_bbox_jitter must be >= 0, got {crop_bbox_jitter}.")
@@ -1483,36 +1571,199 @@ class WarpCenteredInstanceDataset(Dataset):
             crop = np.repeat(crop, 3, axis=-1)
         return crop
 
+    def _truncated(
+        self, M: np.ndarray, i: int, rng, toward_back: bool = False
+    ) -> np.ndarray:
+        """``M`` zoomed in and shifted so the crop border cuts the instance.
+
+        Border-truncating crop augmentation (experimental, ``crop_truncate_*``):
+        zoom in by ``1 / U(scale_min, scale_max)`` around the crop center and shift
+        by ``U(-shift, shift)`` x the crop size per axis, so some labelled points
+        fall outside the crop (ProbPose's out-of-crop targets). Kept only when at
+        least 2 labelled points stay inside; otherwise ``M`` is returned.
+        ``toward_back`` (an oriented crop) shifts along the axis so the back of
+        the instance (``-x``, or ``+y`` in a portrait crop) leaves the crop.
+        """
+        H, W = self.crop_h, self.crop_w
+        lo = min(self.crop_truncate_scale_min, self.crop_truncate_scale_max)
+        hi = max(self.crop_truncate_scale_min, self.crop_truncate_scale_max)
+        zoom = 1.0 / max(float(rng.uniform(lo, hi)), 1e-3)
+        cx, cy = 0.5 * (W - 1.0), 0.5 * (H - 1.0)
+        sh = self.crop_truncate_shift
+        if toward_back and H > W:
+            tx = float(rng.uniform(-0.5 * sh, 0.5 * sh)) * W
+            ty = float(rng.uniform(0.2 * sh, sh)) * H
+        elif toward_back:
+            tx = float(rng.uniform(-sh, -0.2 * sh)) * W
+            ty = float(rng.uniform(-0.5 * sh, 0.5 * sh)) * H
+        else:
+            tx = float(rng.uniform(-sh, sh)) * W
+            ty = float(rng.uniform(-sh, sh)) * H
+        A = (
+            _translate(cx + tx, cy + ty)
+            @ np.diag([zoom, zoom, 1.0])
+            @ _translate(-cx, -cy)
+        )
+        cand = A @ M
+        t = self.table
+        k = t.kpts[i].astype(np.float64) @ cand[:2, :2].T + cand[:2, 2]
+        inside = (
+            np.isfinite(k).all(axis=-1)
+            & (t.weight[i] > 0)
+            & (k[:, 0] >= 0.0)
+            & (k[:, 0] <= W - 1.0)
+            & (k[:, 1] >= 0.0)
+            & (k[:, 1] <= H - 1.0)
+        )
+        return cand if int(inside.sum()) >= 2 else M
+
+    def _oriented_affine(self, i: int, rng, aug: "WarpAug"):
+        """``(M, M_inv, is_fallback, flipped)`` of sample ``i``'s oriented crop.
+
+        ``M`` includes the augmentation draw (training); ``M_inv`` inverts the
+        un-augmented crop (what inference cuts). Training jitters the box (as
+        ``crop_bbox_jitter`` does for windows) and the points, sometimes forces
+        the fallback crop (``fallback_p``, then rotated a full circle), and
+        flips across the crop's axis.
+        """
+        spec = self.oriented_crop
+        t = self.table
+        H, W = self.crop_h, self.crop_w
+        box = t.box[i].astype(np.float64)
+        if rng is not None and (
+            self.crop_bbox_jitter > 0 or self.crop_bbox_jitter_tail_p > 0
+        ):
+            jb = self._jitter_box(box, rng)
+            x1, x2 = min(jb[0], jb[2]), max(jb[0], jb[2], min(jb[0], jb[2]) + 1.0)
+            y1, y2 = min(jb[1], jb[3]), max(jb[1], jb[3], min(jb[1], jb[3]) + 1.0)
+            box = np.array([x1, y1, x2, y2], dtype=np.float64)
+        pts = t.oriented_kpts[i].astype(np.float64).copy()
+        if rng is not None and spec.kpt_jitter > 0:
+            long_s = max(float(box[2] - box[0]), float(box[3] - box[1]), 1.0)
+            fin = np.isfinite(pts).all(axis=-1)
+            if fin.any():
+                pts[fin] += rng.normal(
+                    0.0, spec.kpt_jitter * long_s, size=(int(fin.sum()), 2)
+                )
+        force_fb = bool(
+            rng is not None and spec.fallback_p > 0 and rng.random() < spec.fallback_p
+        )
+        M, M_inv, is_fallback, box_wh = oriented_crop_affine_np(
+            box, pts, None, (H, W), spec, force_fallback=force_fb
+        )
+        flipped = False
+        if rng is not None:
+            if is_fallback:
+                A, flipped = aug.sample(
+                    rng, H, W, box_wh, flip_axis="x", rotation_override=(-180.0, 180.0)
+                )
+            else:
+                # The axis runs along y in a portrait crop (mirror x), else along
+                # x (mirror y).
+                A, flipped = aug.sample(
+                    rng, H, W, box_wh, flip_axis="x" if H > W else "y"
+                )
+            M = A @ M
+        return M, M_inv, is_fallback, flipped
+
+    def _prompt_sample(self, i: int, M: np.ndarray, flipped: bool, rng) -> Dict:
+        """Prompt points (and neighbours') of sample ``i`` in crop coordinates."""
+        t = self.table
+        spec = self.prompt_spec
+        H, W = self.crop_h, self.crop_w
+        pk = (t.prompt_kpts[i].astype(np.float64) @ M[:2, :2].T + M[:2, 2]).astype(
+            np.float32
+        )
+        if flipped:
+            pk = pk[self.prompt_flip_idx]
+        nbr_pk = None
+        if (
+            (spec.neighbors or self.apply_aug)
+            and t.frame_prompt_kpts is not None
+            and t.frame_prompt_range is not None
+        ):
+            f_start, f_end, self_pos = (int(v) for v in t.frame_prompt_range[i])
+            if f_end - f_start > 1:
+                rows = [r for r in range(f_start, f_end) if r != self_pos]
+                raw = t.frame_prompt_kpts[rows].astype(np.float64)
+                nbr_pk = (raw @ M[:2, :2].T + M[:2, 2]).astype(np.float32)
+                if flipped:
+                    nbr_pk = nbr_pk[:, self.prompt_flip_idx, :]
+        aug_pk, aug_vis = augment_prompt_keypoints(
+            pk,
+            (H, W),
+            rng,
+            apply_aug=self.apply_aug,
+            aug_cfg=self.prompt_aug,
+            neighbor_kpts_crop=nbr_pk,
+            flip_idx=self.prompt_flip_idx,
+        )
+        out = {
+            "prompt_kpts": torch.from_numpy(np.ascontiguousarray(aug_pk)),
+            "prompt_vis": torch.from_numpy(np.ascontiguousarray(aug_vis)),
+        }
+        if spec.neighbors:
+            # An empty target prompt empties the neighbours too, so the whole
+            # prompt is zero exactly as in prompt-free inference.
+            nk, nv = augment_neighbor_prompt_keypoints(
+                nbr_pk,
+                len(spec.nodes),
+                (H, W),
+                rng,
+                apply_aug=self.apply_aug,
+                aug_cfg=self.prompt_aug,
+                drop_all=bool(self.apply_aug and not (aug_vis > 0).any()),
+            )
+            out["neighbor_prompt_kpts"] = torch.from_numpy(np.ascontiguousarray(nk))
+            out["neighbor_prompt_vis"] = torch.from_numpy(np.ascontiguousarray(nv))
+        return out
+
     def __getitem__(self, i: int) -> Dict:
         """Return the sample at index ``i``."""
         t = self.table
         i = int(i)
         H, W = self.crop_h, self.crop_w
         window, scale, box_wh = self.windows[i], self.scales[i], self.box_wh[i]
-        flipped = half_body = False
+        flipped = half_body = is_fallback = False
+        M_inv = None
         rng = None
         stage = int(self.aug_stage)
         aug = self.augs[min(stage, len(self.augs) - 1)]
         if self.apply_aug:
             rng = self._rng_for_process()
-            if self.crop_bbox_jitter > 0 or self.crop_bbox_jitter_tail_p > 0:
-                window, scale, box_wh = self._jittered_window(i, rng)
-            if aug.half_body_p > 0:
-                vis = np.isfinite(t.kpts[i]).all(-1) & (t.weight[i] > 0)
-                hb = aug.half_body_window(
-                    rng,
-                    t.kpts[i],
-                    vis,
-                    (H, W),
-                    "stretch" if self.bbox_crop.aspect == "stretch" else "square",
-                    self.bbox_crop.min_size,
-                )
-                if hb is not None:
-                    (window, scale, box_wh), half_body = hb, True
-        M = window_affine(window, scale)
-        if self.apply_aug:
-            A, flipped = aug.sample(rng, H, W, box_wh)
-            M = A @ M
+        if self.oriented_crop is not None:
+            M, M_inv, is_fallback, flipped = self._oriented_affine(i, rng, aug)
+        else:
+            if self.apply_aug:
+                if self.crop_bbox_jitter > 0 or self.crop_bbox_jitter_tail_p > 0:
+                    window, scale, box_wh = self._jittered_window(i, rng)
+                if aug.half_body_p > 0:
+                    vis = np.isfinite(t.kpts[i]).all(-1) & (t.weight[i] > 0)
+                    hb = aug.half_body_window(
+                        rng,
+                        t.kpts[i],
+                        vis,
+                        (H, W),
+                        "stretch" if self.bbox_crop.aspect == "stretch" else "square",
+                        self.bbox_crop.min_size,
+                    )
+                    if hb is not None:
+                        (window, scale, box_wh), half_body = hb, True
+            M = window_affine(window, scale)
+            if self.apply_aug:
+                A, flipped = aug.sample(rng, H, W, box_wh)
+                M = A @ M
+        if (
+            self.apply_aug
+            and self.crop_truncate_p > 0.0
+            and rng.random() < self.crop_truncate_p
+        ):
+            M = self._truncated(
+                M,
+                i,
+                rng,
+                toward_back=self.oriented_crop is not None and not is_fallback,
+            )
         img = self._read(i)
         orig_hw = img.shape[:2]
         crop = self._warp(img, M, (H, W))
@@ -1530,10 +1781,19 @@ class WarpCenteredInstanceDataset(Dataset):
         k = t.kpts[i].astype(np.float64) @ M[:2, :2].T + M[:2, 2]
         k = k.astype(np.float32)
         w = t.weight[i]
+        in_frame = np.isfinite(t.kpts[i]).all(axis=-1)
         if flipped:
             k, w = k[self.flip_idx], w[self.flip_idx]
+            in_frame = in_frame[self.flip_idx]
         # Points pushed out of the crop get an empty map (like `filter_oob_points`).
         oob = (k[:, 0] < 0) | (k[:, 1] < 0) | (k[:, 0] > W - 1) | (k[:, 1] > H - 1)
+        probpose = None
+        if self.emit_probpose:
+            # [in crop, labelled with a location, outside the crop], per node.
+            probpose = np.stack(
+                [in_frame & ~oob, in_frame, in_frame & oob], axis=0
+            ).astype(np.float32)
+            probpose_mask = np.asarray(w, dtype=np.float32)
         k[oob] = np.nan
         if self.unlabeled_points == "ignore":
             # ViTPose/mmpose `target_weight`: points that are not labeled visible
@@ -1552,6 +1812,9 @@ class WarpCenteredInstanceDataset(Dataset):
             "video_idx": int(t.video_idx[i]),
             "frame_idx": int(t.frame_idx[i]),
         }
+        if probpose is not None:
+            sample["probpose_targets"] = torch.from_numpy(probpose)  # (3, K)
+            sample["probpose_mask"] = torch.from_numpy(probpose_mask)  # (K,)
         if teacher is not None:
             sample[TEACHER_IMAGE_KEY] = torch.from_numpy(
                 np.ascontiguousarray(teacher.transpose(2, 0, 1))
@@ -1563,34 +1826,8 @@ class WarpCenteredInstanceDataset(Dataset):
             sample["node_weights"] = torch.from_numpy(
                 np.ascontiguousarray(w, dtype=np.float32)
             ).unsqueeze(0)
-        if self.prompt_mode == "kpt4" and t.prompt_kpts is not None:
-            pk = t.prompt_kpts[i].astype(np.float64) @ M[:2, :2].T + M[:2, 2]
-            pk = pk.astype(np.float32)
-            if flipped:
-                pk = pk[[0, 2, 1, 3]]
-            nbr_pk = None
-            if (
-                self.apply_aug
-                and t.frame_prompt_kpts is not None
-                and t.frame_prompt_range is not None
-            ):
-                f_start, f_end, self_pos = (int(v) for v in t.frame_prompt_range[i])
-                if f_end - f_start > 1:
-                    nbr_rows = [r for r in range(f_start, f_end) if r != self_pos]
-                    raw_nbr = t.frame_prompt_kpts[nbr_rows].astype(np.float64)
-                    nbr_pk = (raw_nbr @ M[:2, :2].T + M[:2, 2]).astype(np.float32)
-                    if flipped:
-                        nbr_pk = nbr_pk[:, [0, 2, 1, 3], :]
-            aug_pk, aug_vis = augment_prompt_keypoints(
-                pk,
-                (H, W),
-                rng,
-                apply_aug=self.apply_aug,
-                aug_cfg=self.prompt_aug,
-                neighbor_kpts_crop=nbr_pk,
-            )
-            sample["prompt_kpts"] = torch.from_numpy(np.ascontiguousarray(aug_pk))
-            sample["prompt_vis"] = torch.from_numpy(np.ascontiguousarray(aug_vis))
+        if self.prompt_spec is not None and t.prompt_kpts is not None:
+            sample.update(self._prompt_sample(i, M, flipped, rng))
         if self.return_geometry:
             # Frame -> crop geometry of the un-augmented crop, for mapping
             # validation predictions back to the frame. Left out of training
@@ -1608,6 +1845,11 @@ class WarpCenteredInstanceDataset(Dataset):
                     "instance_bbox": window_corners(win) - 0.5,
                 }
             )
+            if M_inv is not None:
+                # An oriented crop maps back through its inverse affine.
+                sample["crop_affine_inv"] = torch.from_numpy(
+                    M_inv[:2].astype(np.float32)
+                ).unsqueeze(0)
         if self.return_flip:
             sample["flipped"] = flipped
             sample["half_body"] = half_body

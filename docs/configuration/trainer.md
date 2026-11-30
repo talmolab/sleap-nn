@@ -683,8 +683,9 @@ trainer_config:
 | `reseed_on_resume` | bool | `false` | On resume, seed with `seed + epoch` so the resumed epochs do not repeat the first epochs' order and augmentation draws ([Resume & Fine-Tune](../guides/resume-finetune.md)) |
 | `freeze_schedule` | FreezeScheduleConfig | `null` | Freeze `targets` (selectors, default `[encoder]`) until `unfreeze_at_step` (`null` = whole run) |
 | `distillation` | DistillationConfig | `null` | **Experimental.** Teacher → student (`stage: 1`) or head self-distillation (`stage: 2`); box detectors: stage 1 from a box-detector teacher; see [Distillation](../guides/distillation.md) |
+| `chain_losses` | ChainLossesConfig | `null` | **Experimental**, `centered_instance`: S2HAND / BLAPose / TRACE / RSPose losses on named node chains (`keypoint_chains`, `scale_pairs`), each off by default; `tail_losses` is read as this. See [Chain losses](../guides/topdown-pose-options.md#chain-losses) |
 | `coordinate_losses` | CoordinateLossesConfig | `null` | **Experimental.** Coordinate losses through a frozen linear keypoint autoencoder (`centered_instance` only); see [CoordinateLossesConfig](#coordinatelossesconfig). Left out of the saved `training_config.yaml` when unset |
-| `optimizer_name` | str | `Adam` | Optimizer: `Adam` or `AdamW` |
+| `optimizer_name` | str | `Adam` | Optimizer: `Adam`, `AdamW` or (**experimental**, `bbox_detr` and pretrained-ViT `centered_instance`) `SPDAdamW` (see [Top-down pose options](../guides/topdown-pose-options.md#spdadamw-and-gram-anchoring)) |
 | `precision` | str | `"32"` | Lightning precision: `"32"`, `"bf16-mixed"`, `"16-mixed"` |
 | `float32_matmul_precision` | str | `null` | `torch.set_float32_matmul_precision` during training on CUDA, restored afterwards (`high` = TF32; `highest` = strict fp32; `null` = leave unchanged) |
 | `compile` | bool/str | `false` | `torch.compile` the model in place (`true` or a mode such as `max-autotune`) |
@@ -719,6 +720,9 @@ trainer_config:
 | `per_sample` | bool | `false` | Draw each sample's file with probability `weights` instead of fixed per-batch counts |
 | `overlap_weight` | float | `1.0` | **Experimental**, `bbox_*` with `per_sample`: frames whose labelled boxes overlap by at least `overlap_min` of the smaller box are drawn this many times as often within their file |
 | `overlap_min` | float | `0.25` | **Experimental.** Overlap that makes a frame count for `overlap_weight` |
+| `dynamic_importance_gamma` | float | `0.0` | **Experimental**, `per_sample` with one validation file per training file: after each validation, multiply each file's weight by `clip((L_file / median(L)) ** gamma, min_mult, max_mult)` of an EMA of its validation loss. Off at `0`. See [Dynamic importance sampling](../guides/topdown-pose-options.md#dynamic-importance-sampling) |
+| `dynamic_importance_min_mult` / `dynamic_importance_max_mult` | float | `0.5` / `3.0` | Bounds of that multiplier |
+| `dynamic_importance_ema` | float | `0.7` | Weight of the newest validation loss in the moving average |
 | `frame_weight_key` | str | `null` | **Experimental**, `bbox_*` with `per_sample`: each training frame's relative sampling weight within its file, read from `LabeledFrame.metadata[frame_weight_key]` (a number >= 0; frames without the key weigh 1). File shares are unchanged; multiplies with `overlap_weight` |
 
 ### OptimizerConfig

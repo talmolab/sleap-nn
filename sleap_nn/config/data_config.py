@@ -273,6 +273,96 @@ class PreprocessingConfig:
             a frame that is still larger is shrunk to fit. Files not listed keep
             scale 1. Training only: prediction scales every frame by `scale`.
             Written to `training_config.yaml` only when set. *Default*: `None`.
+        crop_truncate_p: (float) **Experimental.** `crop_pipeline: warp` training
+            only: probability of a border-truncating crop, zoomed in by
+            `1 / U(crop_truncate_scale_min, crop_truncate_scale_max)` and shifted
+            by up to `crop_truncate_shift` x the crop size per axis, so the crop
+            border cuts the instance (kept only when 2+ labelled points stay in
+            the crop). Pairs with a ProbPose head, which learns which points
+            are outside the crop. *Default*: `0.0`.
+        crop_truncate_scale_min: (float) Smallest truncated-crop scale.
+            *Default*: `0.55`.
+        crop_truncate_scale_max: (float) Largest truncated-crop scale.
+            *Default*: `0.85`.
+        crop_truncate_shift: (float) Largest truncated-crop shift, as a fraction
+            of the crop size. With `oriented_crop`, the shift is biased toward the
+            back of the instance. *Default*: `0.25`.
+        prompt_mode: (str) **Experimental.** Spatial keypoint prompts for a
+            `centered_instance` model with a pretrained ViT backbone
+            (`backbone_config.pretrained.prompt_channels`; see
+            `docs/guides/topdown-pose-options.md`). `keypoints`: draw the instance's
+            `prompt_nodes` and `prompt_edges` into the crop as extra input maps;
+            `keypoints_neighbors`: also draw the same channels for the other
+            instances overlapping the crop, which doubles the channel count
+            (`kpt4` and `kpt4_nbr` are read as these two). `None` disables
+            prompts. *Default*: `None`.
+        prompt_nodes: (list) The prompted nodes, one channel each, in order. An
+            entry is a node (by name, or by index into the head's `part_names`)
+            or a list of alternatives (the first one a skeleton has is used).
+            Required when `prompt_mode` is set.
+            *Default*: `None`.
+        prompt_edges: (list) Line channels, one per `[start, end]` pair. An
+            endpoint is a prompted node, or a list of alternatives tried in order;
+            an alternative that is a list is the midpoint of those nodes (all
+            must be present). *Default*: `None` (no line channels).
+        prompt_sigma: (float) Gaussian width of the prompt maps in crop pixels.
+            *Default*: `16.0`.
+        prompt_dropout_p: (float) Training: probability of dropping the whole
+            prompt (keeps prompt-free inference working). *Default*: `0.3`.
+        prompt_neighbor_dropout_p: (float) Training: probability of dropping all
+            neighbour channels. *Default*: `0.5`.
+        prompt_max_neighbors: (int) Most neighbours drawn per crop.
+            *Default*: `8`.
+        prompt_kpt_drop_p: (float) Training: per-point prompt dropout.
+            *Default*: `0.1`.
+        prompt_jitter_sigma: (float) Training: prompt point jitter, as a fraction
+            of the crop side. *Default*: `0.06`.
+        prompt_jitter_tail_sigma: (float) Training: heavy-tail jitter, as a
+            fraction of the crop side. *Default*: `0.14`.
+        prompt_jitter_tail_p: (float) Training: probability of the heavy-tail
+            jitter per point. *Default*: `0.25`.
+        prompt_single_corrupt_p: (float) Training: probability of corrupting one
+            prompt point (snapped to a neighbour's, swapped with its mirror
+            partner from the skeleton symmetries, or moved far away).
+            *Default*: `0.15`.
+        prompt_vis_power: (float) Power applied to stage-1 visibilities at
+            inference before drawing. *Default*: `1.0`.
+        prompt_role_nodes: Removed: setting it raises an error that explains the
+            `prompt_nodes` / `prompt_edges` replacement. *Default*: `None`.
+        oriented_crop: (bool) **Experimental.** `crop_pipeline: warp`
+            `centered_instance` only: rotate each crop so the axis from the back
+            point to the front point is fixed (`+x`, or `-y` in a portrait crop),
+            sized by the instance's body length, from GT points in training and
+            from a keypoint detector's points at inference (see
+            `docs/guides/topdown-pose-options.md`). *Default*: `False`.
+        oriented_crop_anterior_indices: (list) Front groups: each entry a node
+            (by name, or by index into the head's `part_names`) or a list of
+            nodes. A group's point is the mean of its present
+            members; the front point is the mean of the present groups.
+            Required with `oriented_crop`. *Default*: `None`.
+        oriented_crop_anterior_scales: (list) One body-length factor per front
+            group; the length is `|front - back|` times the mean factor of the
+            present groups. *Default*: `None` (all `1.0`).
+        oriented_crop_posterior_indices: (list) Nodes (names or indices) whose
+            present mean is the back point. Required with `oriented_crop`. *Default*: `None`.
+        oriented_crop_anterior: (float) Crop reach in front of the back point,
+            in body lengths. *Default*: `1.6`.
+        oriented_crop_posterior: (float) Crop reach behind the back point, in
+            body lengths. *Default*: `2.25`.
+        oriented_crop_min_trunk_ratio: (float) Shortest front-back distance, as a
+            fraction of the box's longer side, that is oriented; shorter (or
+            missing) axes use an axis-aligned fallback crop. *Default*: `0.25`.
+        oriented_crop_min_scale_ratio: (float) Floor of the body length, as a
+            fraction of the box's longer side. *Default*: `0.55`.
+        oriented_crop_fallback_scale: (float) Fallback crop side in units of the
+            box's longer side. *Default*: `2.5`.
+        oriented_crop_vis_threshold: (float) Inference: smallest detector
+            visibility of a usable point. *Default*: `0.25`.
+        oriented_crop_fallback_p: (float) Training: probability of forcing the
+            fallback crop (with full-circle rotation). *Default*: `0.15`.
+        oriented_crop_kpt_jitter: (float) Training: point jitter before the axis
+            is computed, as a fraction of the box's longer side.
+            *Default*: `0.08`.
     """
 
     ensure_rgb: bool = False
@@ -319,12 +409,21 @@ class PreprocessingConfig:
         default=0.0, validator=[validators.ge(0), validators.le(1)]
     )
     prompt_mode: Optional[str] = field(
-        default=None, validator=validators.optional(validators.in_(("kpt4",)))
+        default=None,
+        validator=validators.optional(
+            validators.in_(("keypoints", "keypoints_neighbors", "kpt4", "kpt4_nbr"))
+        ),
     )
+    prompt_nodes: Optional[List[Any]] = None
+    prompt_edges: Optional[List[Any]] = None
     prompt_sigma: float = field(default=16.0, validator=validators.ge(0))
     prompt_dropout_p: float = field(
         default=0.30, validator=[validators.ge(0), validators.le(1)]
     )
+    prompt_neighbor_dropout_p: float = field(
+        default=0.50, validator=[validators.ge(0), validators.le(1)]
+    )
+    prompt_max_neighbors: int = field(default=8, validator=validators.ge(1))
     prompt_kpt_drop_p: float = field(
         default=0.10, validator=[validators.ge(0), validators.le(1)]
     )
@@ -338,6 +437,30 @@ class PreprocessingConfig:
     )
     prompt_vis_power: float = field(default=1.0, validator=validators.gt(0))
     prompt_role_nodes: Optional[Dict[str, List[str]]] = None
+    crop_truncate_p: float = field(default=0.0, validator=validate_proportion)
+    crop_truncate_scale_min: float = field(default=0.55, validator=validators.gt(0))
+    crop_truncate_scale_max: float = field(default=0.85, validator=validators.gt(0))
+    crop_truncate_shift: float = field(default=0.25, validator=validators.ge(0))
+    oriented_crop: bool = False
+    oriented_crop_anterior_indices: Optional[List[Any]] = None
+    oriented_crop_anterior_scales: Optional[List[float]] = None
+    oriented_crop_posterior_indices: Optional[List[Any]] = None
+    oriented_crop_anterior: float = field(default=1.60, validator=validators.gt(0))
+    oriented_crop_posterior: float = field(default=2.25, validator=validators.gt(0))
+    oriented_crop_min_trunk_ratio: float = field(
+        default=0.25, validator=[validators.ge(0), validators.le(1)]
+    )
+    oriented_crop_min_scale_ratio: float = field(
+        default=0.55, validator=[validators.ge(0), validators.le(2)]
+    )
+    oriented_crop_fallback_scale: float = field(default=2.5, validator=validators.gt(0))
+    oriented_crop_vis_threshold: float = field(
+        default=0.25, validator=[validators.ge(0), validators.le(1)]
+    )
+    oriented_crop_fallback_p: float = field(
+        default=0.15, validator=[validators.ge(0), validators.le(1)]
+    )
+    oriented_crop_kpt_jitter: float = field(default=0.08, validator=validators.ge(0))
     tiling: TilingConfig = field(factory=TilingConfig)
     burn_in: bool = False
     background_fill: str = "black"
@@ -1406,3 +1529,67 @@ def data_mapper(legacy_config: dict) -> DataConfig:
     )
 
     return DataConfig(**data_cfg_args)
+
+
+def check_spatial_crop_options(config: Any) -> None:
+    """Refuse prompt / oriented-crop settings that cannot be used as configured.
+
+    Checked when a training config is verified and when a saved model config is
+    loaded for prediction, so a config that relies on node names the options no
+    longer infer (``prompt_mode`` without ``prompt_nodes``, ``oriented_crop``
+    without its node lists, the removed ``prompt_role_nodes``) fails with an
+    error naming the keys to set instead of predicting differently.
+
+    Args:
+        config: A full training config (``DictConfig``).
+
+    Raises:
+        ValueError: On a setting that cannot be used, or when the model's
+            ``backbone_config.pretrained.prompt_channels`` differs from the
+            number of channels the prompt settings draw.
+    """
+    from omegaconf import OmegaConf
+
+    from sleap_nn.architectures.prompt_adapter import PromptSpec
+    from sleap_nn.data.oriented_crop import OrientedCropSpec
+
+    pre = OmegaConf.select(config, "data_config.preprocessing", default=None)
+    part_names = OmegaConf.select(
+        config, "model_config.head_configs.centered_instance.confmaps.part_names"
+    )
+    spec = PromptSpec.from_preprocessing(
+        pre, list(part_names) if part_names is not None else None
+    )
+    oriented = OrientedCropSpec.from_config(config)
+    if spec is not None or oriented is not None:
+        option = "prompt_mode" if spec is not None else "oriented_crop"
+        heads = OmegaConf.select(config, "model_config.head_configs", default=None)
+        if heads is None or heads.get("centered_instance") is None:
+            raise ValueError(
+                f"data_config.preprocessing.{option} is for centered_instance models."
+            )
+        if pre.get("crop_pipeline", "legacy") != "warp":
+            raise ValueError(
+                f"data_config.preprocessing.{option} needs crop_pipeline: warp (and "
+                "crop_mode: bbox)."
+            )
+    channels = OmegaConf.select(
+        config,
+        "model_config.backbone_config.pretrained.prompt_channels",
+        default=None,
+    )
+    channels = int(channels or 0)
+    if spec is not None and channels != spec.channels:
+        raise ValueError(
+            "model_config.backbone_config.pretrained.prompt_channels is "
+            f"{channels}, but the prompt settings draw {spec.channels} channels "
+            f"({len(spec.nodes)} prompt_nodes + {len(spec.edges)} prompt_edges"
+            f"{', x2 for neighbours' if spec.neighbors else ''}). Set "
+            f"prompt_channels: {spec.channels}."
+        )
+    if spec is None and channels > 0:
+        raise ValueError(
+            f"model_config.backbone_config.pretrained.prompt_channels is {channels}, "
+            "but data_config.preprocessing.prompt_mode is not set: set prompt_mode "
+            "and prompt_nodes (and prompt_edges), or prompt_channels: 0."
+        )

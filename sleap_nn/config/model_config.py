@@ -866,6 +866,25 @@ class CenteredInstanceConfMapsConfig:
         loss_weight: (float) Scalar float used to weigh the loss term for this head
             during training. Increase this to encourage the optimization to focus on
             improving this specific output in multi-head models.
+        probpose_head: (bool) Experimental. Add a ProbPose head (Purkrabek &
+            Matas, CVPR 2025; module ``probpose_head``): per node, calibrated
+            probabilities that the point is visible inside the crop, visible at
+            all, and outside the crop, from the decoder features pooled under the
+            (detached) confidence maps. Trained with a masked BCE; at inference
+            ``probpose_threshold`` can drop points it calls absent.
+            *Default*: ``False``.
+        probpose_loss_weight: (float) Weight of the ProbPose BCE.
+            *Default*: ``0.002``.
+        probpose_eoks_head: (bool) Experimental, with ``probpose_head``: also
+            predict one expected-OKS score per crop, regressed (smooth L1) to the
+            OKS of the crop's own argmax peaks. *Default*: ``False``.
+        probpose_eoks_loss_weight: (float) Weight of the expected-OKS loss.
+            *Default*: ``0.002``.
+        cosine_head: (bool) Experimental. Use a cosine-similarity 1x1 head
+            (L2-normalized features and weights, per-node scale and bias) instead
+            of a plain convolution. *Default*: ``False``.
+        cosine_scale: (float) Initial per-node scale of the cosine head.
+            *Default*: ``1.5``.
     """
 
     part_names: Optional[List[str]] = None
@@ -875,6 +894,12 @@ class CenteredInstanceConfMapsConfig:
     sigma: float = 5.0
     output_stride: int = 1
     loss_weight: float = 1.0
+    probpose_head: bool = False
+    probpose_loss_weight: float = field(default=0.002, validator=validators.ge(0))
+    probpose_eoks_head: bool = False
+    probpose_eoks_loss_weight: float = field(default=0.002, validator=validators.ge(0))
+    cosine_head: bool = False
+    cosine_scale: float = field(default=1.5, validator=validators.gt(0))
 
 
 @define
@@ -2458,6 +2483,38 @@ class PretrainedConfig:
             pretrained final norm (as ViTPose does) instead of a fresh LayerNorm.
             ``None`` turns it on for ``vit_decoder: classic|simple`` and off for
             ``"unet"``. *Default*: ``None``.
+        vit_decoder_norm: (str) Experimental. Norm of the ``"classic"`` decoder
+            blocks and the detail skip: ``"batch"`` (BatchNorm2d) or ``"group"``
+            (GroupNorm with up to 16 groups). *Default*: ``"batch"``.
+        vit_decoder_upsample: (str) Experimental. ``"classic"`` decoder 2x
+            stages: ``"deconv"`` (4x4 stride-2 transposed conv) or
+            ``"pixelshuffle"`` (3x3 conv to 4x channels + pixel shuffle).
+            ``"deconv"`` without ``vit_decoder_pepa_tcsu`` keeps the module
+            layout of earlier checkpoints. *Default*: ``"deconv"``.
+        vit_decoder_pepa_tcsu: (bool) Experimental. Refine the ``"classic"``
+            decoder's last 2x stage by resampling the coarser map along predicted
+            offsets (strip context; ``PEPATCSUUpsample``), for thin structures.
+            *Default*: ``False``.
+        vit_detail_skip: (bool) Experimental. Add a stride-4 detail map computed
+            from the image by a small conv stem (module ``vit_detail_skip_net``)
+            to a direct decoder's output, zero-initialized; needs
+            ``output_stride: 4``. *Default*: ``False``.
+        vit_detail_skip_channels: (int) Hidden channels of the detail skip.
+            *Default*: ``64``.
+        vit_detail_skip_strip: (bool) Add orthogonal 1x7 + 7x1 strip
+            convolutions to the detail skip. *Default*: ``False``.
+        vit_detail_skip_anchor_gate: (bool) Fuse the detail skip through a learned
+            scalar gate (``sigmoid(gamma)``, ``gamma`` starts at -4) instead of a
+            zero-initialized sum. *Default*: ``False``.
+        prompt_channels: (int) Input channels of the zero-initialized spatial
+            prompt adapter (plain ViT backbones); must equal the channels the
+            ``data_config.preprocessing`` prompt settings draw. ``0`` disables
+            it. *Default*: ``0``.
+        prompt_sigma: (float) Gaussian width of the prompt maps in crop pixels
+            at inference. *Default*: ``16.0``.
+        prompt_vis_power: (float) Power applied to stage-1 visibilities before
+            drawing them at inference (``1.0``: use the data config's value).
+            *Default*: ``1.0``.
     """
 
     source: str = "hf"
@@ -2490,6 +2547,17 @@ class PretrainedConfig:
     vit_decoder: str = "unet"
     vit_decoder_channels: int = 256
     vit_final_norm: Optional[bool] = None
+    vit_decoder_norm: str = field(
+        default="batch", validator=validators.in_(("batch", "group"))
+    )
+    vit_decoder_upsample: str = field(
+        default="deconv", validator=validators.in_(("deconv", "pixelshuffle"))
+    )
+    vit_decoder_pepa_tcsu: bool = False
+    vit_detail_skip: bool = False
+    vit_detail_skip_channels: int = field(default=64, validator=validators.ge(16))
+    vit_detail_skip_strip: bool = False
+    vit_detail_skip_anchor_gate: bool = False
     prompt_channels: int = 0
     prompt_sigma: float = 16.0
     prompt_vis_power: float = 1.0

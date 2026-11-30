@@ -146,6 +146,7 @@ nav:
       - Supervised ID: guides/supervised-id.md
       - Tiling (High-Res): guides/tiling.md
       - DETR Box Detector: guides/bbox-detr.md
+      - Top-Down Pose Options (experimental): guides/topdown-pose-options.md
     - Inference:
       - Overview: guides/inference/overview.md
       - Running Inference: guides/inference-guide.md

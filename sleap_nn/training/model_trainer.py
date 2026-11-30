@@ -127,6 +127,7 @@ from sleap_nn.training.callbacks import (
     TilingEpochCallback,
     AugmentationStageCallback,
     BalancedSamplerResume,
+    DynamicImportanceSamplingCallback,
     ResumeReseed,
     EncoderFreezeSchedule,
     EmbeddingEvaluationCallback,
@@ -901,6 +902,43 @@ class ModelTrainer:
     # Metric-name segments a val file's display name may not take: they would
     # collide with the pooled (`eval/val/*`) and macro (`*/macro/*`) keys.
     _RESERVED_VAL_NAMES = ("val", "macro")
+
+    def _dynamic_importance_callback(self):
+        """The experimental dynamic importance sampling callback, or ``None``.
+
+        On with ``balanced_sampler.dynamic_importance_gamma > 0`` and
+        ``per_sample``; it needs one validation file per training file, in the
+        same order (each logs ``val/<name>/loss``), and is skipped with a warning
+        otherwise.
+        """
+        bs = OmegaConf.select(self.config, "trainer_config.balanced_sampler")
+        gamma = float(bs.get("dynamic_importance_gamma", 0.0) or 0.0)
+        if gamma <= 0.0:
+            return None
+        if not bool(bs.get("per_sample", False)):
+            logger.warning(
+                "balanced_sampler.dynamic_importance_gamma needs per_sample: true; "
+                "ignored."
+            )
+            return None
+        names = self._val_file_names()
+        n_train = len(self.train_labels)
+        if not names or len(names) != n_train:
+            logger.warning(
+                "balanced_sampler.dynamic_importance_gamma needs one validation "
+                f"file per training file ({n_train}); got "
+                f"{len(names) if names else 1}. Ignored."
+            )
+            return None
+        weights = bs.get("weights", None)
+        return DynamicImportanceSamplingCallback(
+            train_names=names,
+            base_weights=list(weights) if weights is not None else None,
+            gamma=gamma,
+            min_mult=float(bs.get("dynamic_importance_min_mult", 0.5)),
+            max_mult=float(bs.get("dynamic_importance_max_mult", 3.0)),
+            ema=float(bs.get("dynamic_importance_ema", 0.7)),
+        )
 
     def _val_file_names(self) -> Optional[List[str]]:
         """One display name per val labels file, or ``None`` with a single file.
@@ -3590,6 +3628,9 @@ class ModelTrainer:
             # Lightning restores the sampler's position only from a mid-epoch
             # checkpoint; this covers `last.ckpt` / `best.ckpt` too.
             callbacks.append(BalancedSamplerResume())
+            dis = self._dynamic_importance_callback()
+            if dis is not None:
+                callbacks.append(dis)
         resume_seed = OmegaConf.select(self.config, "trainer_config.seed", default=None)
         if (
             OmegaConf.select(

@@ -170,6 +170,25 @@ def slice_head_conv(model: nn.Module, head_name: str, idx: Sequence[int]) -> nn.
             continue
         block = getattr(layer, head_name)
         conv = block[0]
+        from sleap_nn.architectures.heads import CosineConv2d
+
+        if isinstance(conv, CosineConv2d):
+            sel = torch.as_tensor(
+                list(idx), dtype=torch.long, device=conv.weight.device
+            )
+            new = CosineConv2d(
+                in_channels=conv.in_channels,
+                out_channels=len(idx),
+                kernel_size=conv.kernel_size[0],
+                eps=conv.eps,
+            ).to(device=conv.weight.device, dtype=conv.weight.dtype)
+            with torch.no_grad():
+                new.weight.copy_(conv.weight.index_select(0, sel))
+                new.bias.copy_(conv.bias.index_select(0, sel))
+                new.scale.copy_(conv.scale.index_select(0, sel))
+            new.train(conv.training)
+            block[0] = new
+            return new
         if not isinstance(conv, nn.Conv2d):
             raise ValueError(f"{head_name} does not end in a Conv2d: {block}.")
         sel = torch.as_tensor(list(idx), dtype=torch.long, device=conv.weight.device)
@@ -259,6 +278,8 @@ def apply_node_filter(
         check_flip_partners(skeleton, keep)
 
     slice_head_conv(module.model, NODE_FILTER_HEADS[model_type], idx)
+    if getattr(module.model, "probpose_head", None) is not None:
+        module.model.probpose_head.slice_nodes(idx)
     for head in module.model.heads:
         if head.name == NODE_FILTER_HEADS[model_type]:
             head.part_names = list(out_names)

@@ -116,6 +116,7 @@ def _load_training_config(ckpt_dir: str) -> tuple["DictConfig", bool]:
     """
     p = Path(ckpt_dir)
     if (p / "training_config.yaml").exists():
+        from sleap_nn.config.data_config import check_spatial_crop_options
         from sleap_nn.config.model_config import (
             check_unsupported_saved_keys,
             unknown_saved_keys,
@@ -124,6 +125,8 @@ def _load_training_config(ckpt_dir: str) -> tuple["DictConfig", bool]:
         config = load_saved_config(p / "training_config.yaml")
         # Options of other builds: ignored when off, refused when on.
         check_unsupported_saved_keys(config)
+        # Prompt / oriented-crop options need their node lists.
+        check_spatial_crop_options(config)
         unknown = unknown_saved_keys(config)
         if unknown:
             logger.warning(
