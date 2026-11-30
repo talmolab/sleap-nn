@@ -244,5 +244,24 @@ def test_gram_anchoring_is_refused_for_other_model_types(config):
     cfg.trainer_config.gram_anchoring = OmegaConf.structured(
         GramAnchoringConfig(enabled=True)
     )
+    # The fixture is a centered_instance model, which is a supported type: swap
+    # its head for a single_instance one, which is not.
+    heads = cfg.model_config.head_configs
+    confmaps = OmegaConf.to_container(heads.centered_instance.confmaps)
+    confmaps.pop("anchor_part")
+    heads.single_instance = {"confmaps": confmaps}
+    heads.centered_instance = None
     with pytest.raises(ValueError, match="gram_anchoring is supported for"):
+        LightningModel.get_lightning_model_from_config(cfg)
+
+
+def test_gram_anchoring_on_centered_instance_needs_a_timm_vit(config):
+    from sleap_nn.training.lightning_modules import LightningModel
+
+    # centered_instance passes the model-type check; its UNet backbone does not.
+    cfg = config.copy()
+    cfg.trainer_config.gram_anchoring = OmegaConf.structured(
+        GramAnchoringConfig(enabled=True)
+    )
+    with pytest.raises(ValueError, match="built from a timm ViT"):
         LightningModel.get_lightning_model_from_config(cfg)
