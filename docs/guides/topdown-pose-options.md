@@ -4,7 +4,9 @@ Options for the second stage of a top-down pipeline (`centered_instance`): spati
 keypoint prompts from a keypoint detector, crops oriented along each instance, a
 ProbPose head, more ViT decoder choices, sub-pixel refinement, chain losses and
 per-file importance sampling. Every option is **off by default**: a config that sets
-none of them trains and predicts exactly as before.
+none of them trains and predicts exactly as before. Configs saved by this version
+do not load in earlier versions (see
+[Upgrading](#upgrading-configs-written-for-earlier-versions-of-these-options)).
 
 Most of them need the [warp data path](warp-data-path.md)
 (`crop_pipeline: warp`, `crop_mode: bbox`); the prompt adapter and the decoder
@@ -282,7 +284,8 @@ trainer_config:
 Earlier configs that relied on the name lists to find their chains must list
 them now (`keypoint_chains`, `scale_pairs`).
 
-The other direction does not work: a config saved by this version lists every
-option above (at its off value when unused), and earlier versions refuse those
-keys as unknown. Load models trained with this version with this version or
-later.
+The other direction does not work (a forward-compatibility break): a config
+saved by this version lists every option above, at its off value when unused,
+and earlier versions refuse those keys. Models and configs saved by 0.4.0a1 or
+later therefore do not load in 0.4.0a0, even with every option off; load them
+with the version they were trained with, or a later one.
