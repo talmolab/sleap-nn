@@ -114,6 +114,7 @@ class TestExportMetadata:
             "prompt_channels",
             "prompt_sigma",
             "prompt_vis_power",
+            "peak_graph",
             "centroid_method",
             "training_config_embedded",
             "training_config_hash",
