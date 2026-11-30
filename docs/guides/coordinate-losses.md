@@ -154,7 +154,11 @@ trainer_config:
   epoch-end evaluation (`trainer_config.eval.enabled`), prediction plots
   (`visualize_preds_during_training`), and per-file validation-loss checkpoint
   monitors (`model_ckpt.monitor: val/macro/loss` or `val/<file>/loss`; only
-  `val/loss` is logged). Training refuses these combinations.
+  `val/loss` is logged), and the [top-down pose options](topdown-pose-options.md)
+  that add their own training terms or model input (`probpose_head`,
+  `probpose_eoks_head`, `trainer_config.chain_losses`,
+  `trainer_config.gram_anchoring`, spatial prompts). Training refuses these
+  combinations.
 - The data loader still renders confidence maps of the labelled channels, which
   this term does not use (extra loader time and memory for many channels;
   `preprocessing.gpu_confmaps: true` on the fast top-down data path avoids it).

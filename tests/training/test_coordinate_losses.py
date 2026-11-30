@@ -366,6 +366,29 @@ def test_setup_decoded_resolves_the_latent_head(latent_ae, tmp_path):
         cfg.trainer_config[key] = value
         with pytest.raises(ValueError, match=match):
             setup_coordinate_losses(cfg, [skel])
+    # Training terms the decoded step would skip (no loss, no gradient).
+    for key, value in [
+        ("model_config.head_configs.centered_instance.confmaps.probpose_head", True),
+        (
+            "model_config.head_configs.centered_instance.confmaps.probpose_eoks_head",
+            True,
+        ),
+        ("trainer_config.chain_losses", {"rspose_enabled": True}),
+        ("trainer_config.gram_anchoring", {"enabled": True}),
+        ("data_config.preprocessing.prompt_mode", "keypoints"),
+    ]:
+        cfg = _setup_cfg(latent_ae, ["A", "B"], decoded=0.01)
+        OmegaConf.update(cfg, key, value, force_add=True)
+        name = key.rsplit(".", 1)[-1] if "confmaps" in key else key
+        with pytest.raises(ValueError, match=f"cannot be combined with .*{name}"):
+            setup_coordinate_losses(cfg, [skel])
+    # Chain losses with every term off, and Gram anchoring off, are fine.
+    cfg = _setup_cfg(latent_ae, ["A", "B"], decoded=0.01)
+    OmegaConf.update(cfg, "trainer_config.chain_losses", {}, force_add=True)
+    OmegaConf.update(
+        cfg, "trainer_config.gram_anchoring", {"enabled": False}, force_add=True
+    )
+    setup_coordinate_losses(cfg, [skel])
     for monitor in ("val/macro/loss", "val/fileA/loss"):
         cfg = _setup_cfg(latent_ae, ["A", "B"], decoded=0.01)
         cfg.trainer_config.model_ckpt = {"monitor": monitor}
