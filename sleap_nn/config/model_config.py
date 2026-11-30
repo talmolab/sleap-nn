@@ -1828,6 +1828,32 @@ class DetrKeypointsConfig:
             *Default*: ``1.0``.
         visibility_threshold: (float) At prediction, a point whose visibility
             probability is below this is written as missing. *Default*: ``0.5``.
+        set_cost_kpt: (float) Experimental. Matcher weight of a keypoint cost: the
+            mean over the target's labelled, visible points of the L1 distance to
+            the query's point, divided by the target box size (0 for targets with
+            no such point). ``0`` keeps matching on boxes only. *Default*: ``0.0``.
+        kpt_warmup_epochs: (int) Experimental. For this many epochs, the
+            keypoint matching cost (``set_cost_kpt``) and the keypoint-aware
+            class targets (``ksvf_weight``, ``kpt_centerness_weight``) are off.
+            *Default*: ``0``.
+        ksvf_weight: (float) Experimental. Keypoint-similarity varifocal target
+            (KSVF, DETRPose): the class loss's soft target of a matched query with
+            labelled points becomes ``(1 - w) * IoU + w * OKS`` (OKS of its points
+            with a single ``ksvf_oks_sigma``, scaled by the target box area)
+            instead of RF-DETR's IoU-aware target. ``0`` disables it.
+            *Default*: ``0.0``.
+        ksvf_oks_sigma: (float) Per-point sigma of the KSVF OKS. *Default*:
+            ``0.10``.
+        kpt_centerness_weight: (float) Experimental. Like ``ksvf_weight``, with
+            ``exp(-d^2 / 2)`` instead of OKS, ``d`` the distance from the
+            predicted box center to the centroid of the target's labelled points
+            in units of half the box size. When both are on, their weights are
+            scaled down to sum to at most 0.9. ``0`` disables it. *Default*:
+            ``0.0``.
+        pose_lqe: (bool) Experimental. Refine each point's visibility logit from
+            the memory sampled at the predicted point (Pose-LQE, DETRPose; module
+            ``pose_lqe``, zero-initialized). Runs at inference too. *Default*:
+            ``False``.
     """
 
     part_names: Optional[List[str]] = None
@@ -1836,6 +1862,16 @@ class DetrKeypointsConfig:
     visibility_threshold: float = field(
         default=0.5, validator=[validators.ge(0), validators.le(1)]
     )
+    set_cost_kpt: float = field(default=0.0, validator=validators.ge(0))
+    kpt_warmup_epochs: int = field(default=0, validator=validators.ge(0))
+    ksvf_weight: float = field(
+        default=0.0, validator=[validators.ge(0), validators.le(1)]
+    )
+    ksvf_oks_sigma: float = field(default=0.10, validator=validators.gt(0))
+    kpt_centerness_weight: float = field(
+        default=0.0, validator=[validators.ge(0), validators.le(1)]
+    )
+    pose_lqe: bool = False
 
 
 #: Config keys that are left out of a saved config while they are unset, so a
@@ -2028,6 +2064,46 @@ class DetrHeadConfig:
             query, boxes and poses in one pass (see `DetrKeypointsConfig`).
             ``None`` (default): a box detector only. Left out of the saved config
             while unset. *Default*: ``None``.
+        dn_enabled: (bool) Experimental, training only. Denoising queries
+            (DN-DETR / DINO, with keypoint cues and hard negatives as in
+            DETRPose): noised copies of the targets decoded in a separate pass
+            with known matches, plus shifted / merged-neighbour boxes supervised
+            as background. Adds ``dn_label_embed`` (and, with keypoints,
+            ``dn_pose_embed``); no inference cost. *Default*: ``False``.
+        dn_num_groups: (int) Denoising groups per batch. *Default*: ``5``.
+        dn_max_queries: (int) Most denoising queries per image (fewer groups
+            when needed). *Default*: ``100``.
+        dn_box_noise_scale: (float) Box jitter of positive denoising queries, as a
+            fraction of the box size. *Default*: ``0.4``.
+        dn_kpt_noise_scale: (float) Keypoint jitter of positive denoising
+            queries, in box-relative units. *Default*: ``0.25``.
+        dn_label_noise_ratio: (float) Fraction of positive denoising queries with
+            a random label. *Default*: ``0.25``.
+        dn_loss_weight: (float) Multiplies the matching loss weights for the
+            denoising losses (``loss_dn_*``). *Default*: ``1.0``.
+        dca_gate: (bool) Experimental. Fuse each decoder query with its
+            cross-attention output by a learned softmax gate (``DCAGate``,
+            zero-initialized to an equal mix) instead of a residual sum.
+            *Default*: ``False``.
+        repulsion_loss_coef: (float) Experimental. Weight of a repulsion loss
+            between queries matched to different targets in the same image and
+            query group: penalizes predicted centers closer than
+            ``min(r_i + r_j, 0.9 * d_ij)`` (``r = repulsion_margin_scale / 2`` x
+            the box's shorter side, ``d_ij`` the targets' center distance) and
+            predicted IoU above ``max(IoU_targets + 0.1, 0.5)``. ``0`` disables
+            it. *Default*: ``0.0``.
+        repulsion_margin_scale: (float) Scale of the repulsion radius.
+            *Default*: ``0.55``.
+        nwd_loss_coef: (float) Experimental. Weight of a normalized Wasserstein
+            distance box loss (``1 - exp(-W2 / nwd_constant)`` with boxes as 2-D
+            Gaussians), which stays informative for small boxes. ``0`` disables
+            it. *Default*: ``0.0``.
+        nwd_constant: (float) Normalizing constant of the NWD loss, in
+            normalized box units. *Default*: ``0.035``.
+        ugs_box_weight_max: (float) Experimental. Upweight the L1, GIoU (and NWD)
+            box losses of small targets by ``(0.01 / area) ** 0.25`` (area in
+            normalized units), clipped to ``[1, ugs_box_weight_max]``. ``1``
+            disables it. *Default*: ``1.0``.
     """
 
     categories: Optional[List[str]] = None
@@ -2056,6 +2132,21 @@ class DetrHeadConfig:
         default=0.7, validator=[validators.gt(0), validators.le(1)]
     )
     keypoints: Optional[DetrKeypointsConfig] = None
+    dn_enabled: bool = False
+    dn_num_groups: int = field(default=5, validator=validators.ge(1))
+    dn_max_queries: int = field(default=100, validator=validators.ge(2))
+    dn_box_noise_scale: float = field(default=0.4, validator=validators.ge(0))
+    dn_kpt_noise_scale: float = field(default=0.25, validator=validators.ge(0))
+    dn_label_noise_ratio: float = field(
+        default=0.25, validator=[validators.ge(0), validators.le(1)]
+    )
+    dn_loss_weight: float = field(default=1.0, validator=validators.ge(0))
+    dca_gate: bool = False
+    repulsion_loss_coef: float = field(default=0.0, validator=validators.ge(0))
+    repulsion_margin_scale: float = field(default=0.55, validator=validators.gt(0))
+    nwd_loss_coef: float = field(default=0.0, validator=validators.ge(0))
+    nwd_constant: float = field(default=0.035, validator=validators.gt(0))
+    ugs_box_weight_max: float = field(default=1.0, validator=validators.ge(1.0))
 
 
 @define

@@ -23,9 +23,11 @@ the generator it is given:
 * ``downup_p``: downsample by ``f ~ U(downup_min, downup_max)`` (area) and resize
   back (bilinear): an animal filmed with few pixels, upsampled into the crop.
 * ``jpeg_p``: JPEG re-encode at quality ``U[jpeg_quality_min, jpeg_quality_max]``.
+* ``dhf_p`` (with ``dhf_bank``): add a tile of real high-pass sensor noise from a
+  ``.npz`` bank (:class:`DHFNoiseInjection`), e.g. noise of other cameras.
 
 Order: colour (gray, shuffle, gain), tone (gamma, invert; one lookup table),
-then resolution (down-up), then compression (JPEG).
+then sensor noise (DHF), resolution (down-up), then compression (JPEG).
 """
 
 from dataclasses import dataclass
@@ -33,6 +35,136 @@ from typing import Optional, Tuple
 
 import cv2
 import numpy as np
+
+#: Loaded noise banks by path (shared by every injector of a worker).
+_DHF_BANK_CACHE = {}
+
+
+class DHFNoiseInjection:
+    """Add a tile of real high-pass sensor noise to an image.
+
+    Experimental (``intensity.dhf_*``). With probability ``p``, and only for
+    images whose mean is at least ``min_luma``: one noise tile is drawn from the
+    bank, flipped / rotated by a multiple of 90 degrees / circularly shifted at
+    random, tiled to the image size, scaled by ``strength * max(3 * rms,
+    min(noise_scale_px, 32))`` with ``strength ~ U(strength_range)`` (capped at
+    0.25) and ``rms`` the tile's stored RMS (clipped to ``[2, 16]``), and added to
+    the image's non-black pixels (black letterbox padding stays black).
+
+    The bank is a ``.npz`` (loaded with ``allow_pickle=False``) with
+    ``noise_tiles`` (``(N, th, tw, 3)``, unit-RMS high-pass noise residuals, e.g.
+    the difference between frames and their low-pass filtered copies) and ``rms``
+    (``(N,)``, each residual's RMS in 0-255 units before normalization).
+
+    Args:
+        bank_path: Path to the ``.npz`` bank.
+        p: Probability of applying it (one draw for a set of images, see
+            :meth:`draw` / :meth:`apply`).
+        strength_range: ``(min, max)`` strength; ``max`` is capped at 0.25.
+        noise_scale_px: Amplitude reference in 0-255 units.
+        min_luma: Images with a lower mean are left unchanged.
+    """
+
+    def __init__(
+        self,
+        bank_path: str,
+        p: float = 0.25,
+        strength_range: Tuple[float, float] = (0.08, 0.25),
+        noise_scale_px: float = 48.0,
+        min_luma: float = 18.0,
+    ):
+        """Store the options; the bank is loaded on first use."""
+        self.bank_path = str(bank_path)
+        self.p = float(p)
+        lo = max(0.0, float(strength_range[0]))
+        hi = min(0.25, max(lo, float(strength_range[1])))
+        self.strength_range = (lo, hi)
+        self.noise_scale_px = float(noise_scale_px)
+        self.min_luma = float(min_luma)
+        self._bank = None
+
+    def _ensure_loaded(self):
+        if self._bank is not None:
+            return self._bank
+        cached = _DHF_BANK_CACHE.get(self.bank_path)
+        if cached is None:
+            with np.load(self.bank_path, allow_pickle=False) as data:
+                tiles = np.asarray(data["noise_tiles"], dtype=np.float16)
+                rms = np.asarray(data["rms"], dtype=np.float32)
+            cached = {"tiles": tiles, "rms": rms, "n": int(tiles.shape[0])}
+            _DHF_BANK_CACHE[self.bank_path] = cached
+        self._bank = cached
+        return cached
+
+    def draw(self, mean_luma: float, rng: np.random.Generator) -> Optional[dict]:
+        """Draw one application (or ``None``): tile, flips, rotation, shift, strength.
+
+        Args:
+            mean_luma: Mean of the (first) image; below ``min_luma`` nothing is
+                applied.
+            rng: The generator.
+        """
+        if self.p <= 0.0 or float(rng.random()) >= self.p:
+            return None
+        if mean_luma < self.min_luma:
+            return None
+        bank = self._ensure_loaded()
+        if bank["n"] <= 0:
+            return None
+        idx = int(rng.integers(0, bank["n"]))
+        th, tw = bank["tiles"].shape[1:3]
+        params = {
+            "idx": idx,
+            "flip_x": rng.random() < 0.5,
+            "flip_y": rng.random() < 0.5,
+            "turns": int(rng.integers(0, 4)),
+        }
+        if params["turns"] % 2 == 1:
+            th, tw = tw, th
+        # A random circular shift so repeats do not line up across frames.
+        params["shift"] = (int(rng.integers(0, th)), int(rng.integers(0, tw)))
+        params["strength"] = float(
+            rng.uniform(self.strength_range[0], self.strength_range[1])
+        )
+        return params
+
+    def apply(self, img: np.ndarray, params: dict) -> np.ndarray:
+        """``img`` (uint8 ``(H, W[, C])``) with the drawn noise added."""
+        bank = self._ensure_loaded()
+        t = bank["tiles"][params["idx"]].astype(np.float32)
+        if params["flip_x"]:
+            t = t[:, ::-1]
+        if params["flip_y"]:
+            t = t[::-1, :]
+        if params["turns"]:
+            t = np.rot90(t, params["turns"])
+        t = np.roll(np.roll(t, params["shift"][0], axis=0), params["shift"][1], axis=1)
+        th, tw = t.shape[:2]
+        h, w = img.shape[:2]
+        c = img.shape[2] if img.ndim == 3 else 1
+        reps_y = (h + th - 1) // th
+        reps_x = (w + tw - 1) // tw
+        if reps_y > 1 or reps_x > 1:
+            t = np.tile(t, (reps_y, reps_x, 1))
+        t = t[:h, :w]
+        if c == 1:
+            t = t.mean(axis=-1, keepdims=True)
+        elif c != t.shape[-1]:
+            t = t[:, :, :c]
+        real_rms = float(np.clip(bank["rms"][params["idx"]], 2.0, 16.0))
+        amp = params["strength"] * max(real_rms * 3.0, min(self.noise_scale_px, 32.0))
+        im_f = img.astype(np.float32)
+        if im_f.ndim == 2:
+            im_f = im_f[:, :, None]
+        nz = np.any(im_f > 0.5, axis=-1, keepdims=True)
+        out = np.where(nz, np.clip(im_f + amp * t, 0.0, 255.0), im_f)
+        out_u8 = np.rint(out).astype(np.uint8)
+        return out_u8[:, :, 0] if img.ndim == 2 else out_u8
+
+    def __call__(self, img: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        """The noised uint8 ``(H, W[, C])`` image (or ``img`` itself)."""
+        params = self.draw(float(img.mean()), rng)
+        return img if params is None else self.apply(img, params)
 
 
 @dataclass
@@ -51,6 +183,10 @@ class ExtraPhotometric:
     downup_p: float = 0.0
     jpeg_quality: Tuple[int, int] = (95, 95)
     jpeg_p: float = 0.0
+    dhf_bank: Optional[str] = None
+    dhf_p: float = 0.0
+    dhf_strength: Tuple[float, float] = (0.08, 0.25)
+    _dhf_injector: Optional[DHFNoiseInjection] = None
 
     @classmethod
     def from_intensity(cls, intensity) -> "ExtraPhotometric":
@@ -79,6 +215,16 @@ class ExtraPhotometric:
             int(f("jpeg_quality_max", 95)),
         )
         e.jpeg_p = float(f("jpeg_p", 0.0))
+        e.dhf_bank = f("dhf_bank", None)
+        e.dhf_p = float(f("dhf_p", 0.0))
+        e.dhf_strength = (
+            float(f("dhf_strength_min", 0.08)),
+            min(0.25, float(f("dhf_strength_max", 0.25))),
+        )
+        if e.dhf_bank and e.dhf_p > 0.0:
+            e._dhf_injector = DHFNoiseInjection(
+                bank_path=str(e.dhf_bank), p=e.dhf_p, strength_range=e.dhf_strength
+            )
         if min(e.gamma) <= 0:
             raise ValueError(f"gamma_min/gamma_max must be > 0, got {e.gamma}.")
         if min(e.downup) < 1.0:
@@ -99,6 +245,7 @@ class ExtraPhotometric:
                 self.invert_p,
                 self.downup_p,
                 self.jpeg_p,
+                self.dhf_p if self.dhf_bank else 0.0,
             )
         )
 
@@ -163,7 +310,12 @@ class ExtraPhotometric:
         return np.clip(np.rint(x * 255.0), 0, 255).astype(np.uint8)
 
     def degrade(self, imgs, rng: np.random.Generator):
-        """Down-up sampling and JPEG (same draws for every image)."""
+        """Sensor noise, down-up sampling and JPEG (same draws for every image)."""
+        if self._dhf_injector is not None:
+            # One draw (decided on the first image) for every image.
+            params = self._dhf_injector.draw(float(imgs[0].mean()), rng)
+            if params is not None:
+                imgs = [self._dhf_injector.apply(im, params) for im in imgs]
         if self.downup_p > 0 and rng.random() < self.downup_p:
             fct = float(rng.uniform(*self.downup))
             out = []

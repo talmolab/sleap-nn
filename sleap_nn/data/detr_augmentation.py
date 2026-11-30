@@ -661,3 +661,261 @@ def apply_translucent_shelter_or_jacket(
         torch.from_numpy(np.ascontiguousarray(out_np)).permute(2, 0, 1).to(orig_dtype)
     )
     return out_t[None] if squeeze_batch else out_t
+
+
+#: Loaded patch banks by path (shared by every ``HardFixtureCopyPaste`` of a worker).
+_HARD_FIXTURE_CACHE = {}
+
+
+def _soft_fixture_mask(h: int, w: int, feather: float = 0.18):
+    """``(h, w)`` float32 alpha in ``[0, 1]``: a superellipse feathered to 0 at the edge.
+
+    The superellipse (exponent 4) keeps a rectangular patch's inside opaque while
+    its corners and border fade out over ``feather`` of the half-size (cosine
+    ramp, then a small Gaussian blur).
+    """
+    import cv2
+    import numpy as np
+
+    ys = np.linspace(-1.0, 1.0, max(h, 1), dtype=np.float32)[:, None]
+    xs = np.linspace(-1.0, 1.0, max(w, 1), dtype=np.float32)[None, :]
+    r = (np.abs(xs) ** 4 + np.abs(ys) ** 4) ** 0.25
+    edge = max(float(feather), 1e-3)
+    inner = max(0.0, 1.0 - 2.0 * edge)
+    t = np.clip((1.0 - r) / max(1.0 - inner, 1e-3), 0.0, 1.0)
+    mask = 0.5 - 0.5 * np.cos(math.pi * t)
+    if feather > 0.0 and min(h, w) >= 5:
+        k = min(max(3, int(round(0.25 * feather * min(h, w))) | 1), 15)
+        mask = cv2.GaussianBlur(mask, (k, k), 0)
+    return np.clip(mask, 0.0, 1.0).astype(np.float32)
+
+
+class HardFixtureCopyPaste:
+    """Paste hard-negative patches onto the background of a training frame.
+
+    Experimental (``augmentation_config.detr.hard_fixture_*``). Each call (with
+    probability ``p``) pastes ``min_patches..max_patches`` patches drawn from a
+    bank of image patches, typically cut from frames without any target (objects
+    the detector mistakes for targets), into places that do not overlap any
+    target box (padded by ``margin_px``) or an earlier patch. Patches are flipped
+    and rotated by multiples of 90 degrees at random, sized from their stored
+    relative size times a log-uniform ``scale_range`` factor (capped at 0.32 of
+    the frame's shorter side), brightness-matched 30% of the way toward the spot
+    they cover, and blended with a feathered mask. No boxes are added, so the
+    pasted patches are background. Black letterbox padding at the bottom/right is
+    left alone (patches go inside the non-zero content).
+
+    The bank is a ``.npz`` (loaded with ``allow_pickle=False``) with
+    ``patch_data`` (uint8, every RGB patch flattened and concatenated),
+    ``patch_offsets`` (``N + 1`` int64 start offsets into ``patch_data``),
+    ``patch_shapes`` (``(N, 3)`` int32 ``(h, w, 3)``) and ``rel_wh`` (``(N, 2)``
+    float32 patch width and height relative to the frame they came from).
+
+    Args:
+        bank_path: Path to the ``.npz`` bank.
+        p: Probability of pasting on a frame.
+        min_patches: Fewest patches per pasted frame.
+        max_patches: Most patches per pasted frame.
+        scale_range: Log-uniform size factor range.
+        feather: Mask feather (fraction of the half-size).
+        margin_px: Padding of the target boxes the patches must avoid.
+        max_tries: Placement attempts per patch.
+    """
+
+    def __init__(
+        self,
+        bank_path: str,
+        p: float = 0.35,
+        min_patches: int = 1,
+        max_patches: int = 3,
+        scale_range: Tuple[float, float] = (0.6, 1.4),
+        feather: float = 0.18,
+        margin_px: float = 2.0,
+        max_tries: int = 25,
+    ):
+        """Store the options; the bank is loaded on first use."""
+        self.bank_path = str(bank_path)
+        self.p = float(p)
+        self.min_patches = max(1, int(min_patches))
+        self.max_patches = max(self.min_patches, int(max_patches))
+        self.scale_range = (float(scale_range[0]), float(scale_range[1]))
+        self.feather = float(feather)
+        self.margin_px = float(margin_px)
+        self.max_tries = int(max_tries)
+        self._loaded = None
+
+    def _ensure_loaded(self):
+        import numpy as np
+
+        if self._loaded is not None:
+            return self._loaded
+        cached = _HARD_FIXTURE_CACHE.get(self.bank_path)
+        if cached is None:
+            with np.load(self.bank_path, allow_pickle=False) as data:
+                cached = {
+                    "patch_data": np.ascontiguousarray(data["patch_data"]),
+                    "patch_offsets": np.asarray(data["patch_offsets"], dtype=np.int64),
+                    "patch_shapes": np.asarray(data["patch_shapes"], dtype=np.int32),
+                    "rel_wh": np.asarray(data["rel_wh"], dtype=np.float32),
+                }
+            cached["n"] = int(len(cached["patch_shapes"]))
+            _HARD_FIXTURE_CACHE[self.bank_path] = cached
+        self._loaded = cached
+        return cached
+
+    def get_patch(self, idx: int):
+        """Patch ``idx`` as an ``(h, w, 3)`` uint8 array and its ``(rel_w, rel_h)``."""
+        bank = self._ensure_loaded()
+        lo = int(bank["patch_offsets"][idx])
+        hi = int(bank["patch_offsets"][idx + 1])
+        shape = tuple(int(v) for v in bank["patch_shapes"][idx])
+        patch = bank["patch_data"][lo:hi].reshape(shape)
+        return patch, (float(bank["rel_wh"][idx, 0]), float(bank["rel_wh"][idx, 1]))
+
+    def __call__(
+        self,
+        image: torch.Tensor,
+        boxes: Optional[torch.Tensor],
+        rng=None,
+        return_placed_boxes: bool = False,
+    ):
+        """Paste patches into the background of ``image``.
+
+        Args:
+            image: ``(C, H, W)`` or ``(1, C, H, W)`` image, uint8 or float (in
+                ``[0, 255]`` or ``[0, 1]``).
+            boxes: ``(N, 4)`` target boxes, ``xyxy`` pixels (not modified).
+            rng: ``np.random.Generator`` (default: a fresh one).
+            return_placed_boxes: Also return the pasted ``(x1, y1, x2, y2)``.
+
+        Returns:
+            The image (same shape and dtype), or ``(image, placed boxes)``.
+        """
+        import cv2
+        import numpy as np
+
+        if rng is None:
+            rng = np.random.default_rng()
+        if self.p <= 0.0 or float(rng.random()) >= self.p:
+            return (image, []) if return_placed_boxes else image
+        bank = self._ensure_loaded()
+        if bank["n"] <= 0:
+            return (image, []) if return_placed_boxes else image
+
+        squeeze_batch = image.ndim == 4
+        x = image[0] if squeeze_batch else image
+        C = x.shape[0]
+        orig_dtype = x.dtype
+        is_float = orig_dtype.is_floating_point
+        hwc = x.permute(1, 2, 0).contiguous().numpy()
+        scale_255 = 1.0 if (not is_float or float(hwc.max()) > 1.5) else 255.0
+        img_f = hwc.astype(np.float32) * scale_255
+
+        # Paste inside the non-zero content (letterbox padding is bottom/right).
+        nz = np.any(img_f > 0.5, axis=-1)
+        if np.any(nz):
+            Hc = int(np.flatnonzero(nz.any(axis=1))[-1]) + 1
+            Wc = int(np.flatnonzero(nz.any(axis=0))[-1]) + 1
+        else:
+            Hc, Wc = img_f.shape[:2]
+
+        if boxes is not None and boxes.numel() > 0:
+            forbidden = boxes.detach().cpu().numpy().reshape(-1, 4).astype(np.float32)
+            valid = (
+                np.all(np.isfinite(forbidden), axis=-1)
+                & ((forbidden[:, 2] - forbidden[:, 0]) > 0.0)
+                & ((forbidden[:, 3] - forbidden[:, 1]) > 0.0)
+            )
+            forbidden = forbidden[valid]
+        else:
+            forbidden = np.zeros((0, 4), dtype=np.float32)
+        if len(forbidden) > 0 and self.margin_px > 0.0:
+            forbidden[:, :2] -= self.margin_px
+            forbidden[:, 2:] += self.margin_px
+
+        n_paste = int(rng.integers(self.min_patches, self.max_patches + 1))
+        placed: List[Tuple[int, int, int, int]] = []
+        max_side = max(24, int(round(0.32 * min(Hc, Wc))))
+        lo_s, hi_s = math.log(self.scale_range[0]), math.log(self.scale_range[1])
+
+        for _ in range(n_paste):
+            patch, (rel_w, rel_h) = self.get_patch(int(rng.integers(0, bank["n"])))
+            if rng.random() < 0.5:
+                patch = patch[:, ::-1]
+            if rng.random() < 0.5:
+                patch = patch[::-1, :]
+            turns = int(rng.integers(0, 4))
+            if turns:
+                patch = np.rot90(patch, turns)
+                if turns % 2 == 1:
+                    rel_w, rel_h = rel_h, rel_w
+
+            sc = math.exp(lo_s + (hi_s - lo_s) * float(rng.random()))
+            tw = int(round(max(rel_w * Wc, 20.0) * sc))
+            th = int(round(max(rel_h * Hc, 20.0) * sc))
+            if max(th, tw) > max_side:
+                r = max_side / float(max(th, tw))
+                th = max(12, int(round(th * r)))
+                tw = max(12, int(round(tw * r)))
+            th = min(max(th, 12), Hc)
+            tw = min(max(tw, 12), Wc)
+            if th >= Hc or tw >= Wc:
+                continue
+
+            found = None
+            for _try in range(self.max_tries):
+                ox = int(rng.integers(0, Wc - tw + 1))
+                oy = int(rng.integers(0, Hc - th + 1))
+                x2, y2 = ox + tw, oy + th
+                if len(forbidden) > 0:
+                    apart = (
+                        (x2 <= forbidden[:, 0])
+                        | (ox >= forbidden[:, 2])
+                        | (y2 <= forbidden[:, 1])
+                        | (oy >= forbidden[:, 3])
+                    )
+                    if not bool(np.all(apart)):
+                        continue
+                found = (ox, oy, x2, y2)
+                break
+            if found is None:
+                continue
+
+            ox, oy, x2, y2 = found
+            resized = cv2.resize(
+                np.ascontiguousarray(patch), (tw, th), interpolation=cv2.INTER_LINEAR
+            ).astype(np.float32)
+            if C == 1:
+                gray = cv2.cvtColor(
+                    np.clip(resized, 0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY
+                )
+                resized = gray[:, :, None].astype(np.float32)
+            elif C != 3:
+                resized = resized[:, :, :C]
+
+            dst = img_f[oy:y2, ox:x2]
+            src_mean = float(resized.mean())
+            dst_mean = float(dst.mean())
+            if src_mean > 1.0 and dst_mean > 1.0:
+                gain = float(np.clip((dst_mean / src_mean) ** 0.30, 0.70, 1.45))
+                resized = np.clip(resized * gain, 0.0, 255.0)
+
+            alpha = _soft_fixture_mask(th, tw, feather=self.feather)[..., None]
+            img_f[oy:y2, ox:x2] = alpha * resized + (1.0 - alpha) * dst
+            placed.append(found)
+            forbidden = np.concatenate(
+                [forbidden, np.array([found], dtype=np.float32)], axis=0
+            )
+
+        img_f = np.clip(img_f, 0.0, 255.0)
+        if is_float:
+            out_np = (img_f / scale_255).astype(hwc.dtype)
+        else:
+            out_np = np.rint(img_f).astype(np.uint8)
+        out_t = (
+            torch.from_numpy(np.ascontiguousarray(out_np))
+            .permute(2, 0, 1)
+            .to(orig_dtype)
+        )
+        out_t = out_t[None] if squeeze_batch else out_t
+        return (out_t, placed) if return_placed_boxes else out_t

@@ -78,6 +78,7 @@ from sleap_nn.config.trainer_config import (
     StepLRConfig,
 )
 from sleap_nn.training.optim import (
+    SPDAdamW,
     is_embedding_or_token,
     no_weight_decay_names,
     resolve_encoder_lr_options,
@@ -102,6 +103,16 @@ from sleap_nn.training.weight_transfer import (
 )
 from sleap_nn.training.distillation import drop_distiller_keys
 from sleap_nn.training.coordinate_losses import build_coordinate_losses
+
+#: ``trainer_config.optimizer_name`` -> optimizer class.
+OPTIMIZERS = {
+    "Adam": torch.optim.Adam,
+    "AdamW": torch.optim.AdamW,
+    "SPDAdamW": SPDAdamW,
+}
+
+#: Model types whose training step consumes ``trainer_config.gram_anchoring``.
+GRAM_ANCHORING_MODEL_TYPES = ("bbox_detr",)
 
 MODEL_WEIGHTS = {
     "Swin_T_Weights": Swin_T_Weights,
@@ -212,11 +223,20 @@ class LightningModel(L.LightningModule):
         layer_decay: Layer-wise learning-rate decay for a plain-ViT ``pretrained``
             encoder, or ``None`` to keep the backbone's own. Set like
             ``encoder_lr_scale``.
+        spd_lambda: Projection strength of the ``SPDAdamW`` optimizer
+            (``trainer_config.optimizer.spd_lambda``). Set like ``weight_decay``.
+        gram_anchor: The frozen Gram-anchoring teacher
+            (`sleap_nn.training.gram_anchoring.DINOv3GramAnchor`) when
+            ``trainer_config.gram_anchoring`` is enabled, else ``None``. Set by
+            `get_lightning_model_from_config` (training only); not a submodule, so
+            it is never in the ``state_dict``.
     """
 
     weight_decay: Optional[float] = None
     encoder_lr_scale: Optional[float] = None
     layer_decay: Optional[float] = None
+    spd_lambda: float = 0.75
+    gram_anchor: Optional[Any] = None
     # Online hard keypoint mining ranks nodes per sample (over nodes with nonzero
     # `node_weights`) unless set False, which restores the batch-level ranking of
     # `compute_ohkm_loss`. Set from `trainer_config.online_hard_keypoint_mining.
@@ -605,6 +625,10 @@ class LightningModel(L.LightningModule):
         lightning_model.weight_decay = OmegaConf.select(
             config, "trainer_config.optimizer.weight_decay", default=None
         )
+        spd_lambda = OmegaConf.select(
+            config, "trainer_config.optimizer.spd_lambda", default=None
+        )
+        lightning_model.spd_lambda = 0.75 if spd_lambda is None else float(spd_lambda)
         (
             lightning_model.encoder_lr_scale,
             lightning_model.layer_decay,
@@ -633,6 +657,22 @@ class LightningModel(L.LightningModule):
                     "ignore_cover": cover,
                     "ignore_cover_of": "detection",
                 }
+
+        if OmegaConf.select(
+            config, "trainer_config.gram_anchoring.enabled", default=False
+        ):
+            # Training only: the factory is not used by the inference loaders, so
+            # the teacher is never built (or downloaded) at inference.
+            if model_type not in GRAM_ANCHORING_MODEL_TYPES:
+                raise ValueError(
+                    "trainer_config.gram_anchoring is supported for "
+                    f"{list(GRAM_ANCHORING_MODEL_TYPES)} models, not {model_type!r}."
+                )
+            from sleap_nn.training.gram_anchoring import build_gram_anchor
+
+            lightning_model.gram_anchor = build_gram_anchor(
+                config, lightning_model.model.backbone
+            )
 
         return lightning_model
 
@@ -1507,8 +1547,11 @@ class LightningModel(L.LightningModule):
         position embeddings and special tokens), each keeping the group's LR.
         Without it, the optimizer is built exactly as before (torch's default
         decay for the optimizer, on every parameter).
+
+        ``SPDAdamW`` additionally marks the pretrained encoder's weights for
+        Selective Projection Decay (see `_spd_param_groups`).
         """
-        optimizers = {"Adam": torch.optim.Adam, "AdamW": torch.optim.AdamW}
+        optimizers = OPTIMIZERS
         if self.optimizer not in optimizers:
             raise ValueError(
                 f"Unknown optimizer {self.optimizer!r}; expected one of "
@@ -1521,7 +1564,66 @@ class LightningModel(L.LightningModule):
         if self.weight_decay is not None:
             params = split_weight_decay(params, self, self.weight_decay)
             kwargs["weight_decay"] = float(self.weight_decay)
+        if self.optimizer == "SPDAdamW":
+            params = self._spd_param_groups(params, kwargs)
         return optimizers[self.optimizer](params, **kwargs)
+
+    def _spd_param_groups(self, params, kwargs: Dict[str, Any]) -> List[Dict]:
+        """Mark the pretrained encoder's weights for ``SPDAdamW``.
+
+        Every group is split into the parameters of the ``pretrained`` backbone's
+        encoder (``backbone.enc``), marked ``spd=True``, and the rest (heads,
+        decoder, necks, adapters), marked ``spd=False``; both halves keep the
+        group's options. Groups named ``.../no_decay`` are never projected. The
+        anchors are the pretrained weights: the Gram-anchoring teacher's when
+        ``gram_anchoring`` is on, else the backbone's snapshot of its loaded
+        weights, else the weights when the optimizer is built. Adds
+        ``spd_lambda`` and ``spd_anchors`` to ``kwargs``.
+
+        Args:
+            params: Parameters or param groups.
+            kwargs: Optimizer keyword arguments (updated in place).
+
+        Returns:
+            The param groups.
+        """
+        if params and not isinstance(params[0], dict):
+            params = [{"params": list(params), "name": "base"}]
+        backbone = getattr(self.model, "backbone", None)
+        enc = getattr(backbone, "enc", None)
+        enc_ids = {id(p) for p in enc.parameters()} if enc is not None else set()
+        if not enc_ids:
+            logger.warning(
+                "optimizer_name 'SPDAdamW' projects a `pretrained` backbone's "
+                "encoder toward its pretrained weights; this model has none, so it "
+                "trains as AdamW."
+            )
+        groups = []
+        for group in params:
+            rest = {k: v for k, v in group.items() if k != "params"}
+            projectable = not str(rest.get("name", "")).endswith("no_decay")
+            spd = [p for p in group["params"] if projectable and id(p) in enc_ids]
+            other = [
+                p for p in group["params"] if not (projectable and id(p) in enc_ids)
+            ]
+            for half, flag in ((spd, True), (other, False)):
+                if half:
+                    groups.append({**rest, "params": half, "spd": flag})
+
+        anchors: Dict[int, torch.Tensor] = {}
+        if enc is not None:
+            reference = None
+            if self.gram_anchor is not None:
+                reference = self.gram_anchor.pretrained_encoder_state_dict()
+            elif getattr(backbone, "_pretrained_sd", None) is not None:
+                reference = backbone._pretrained_sd
+            if reference is not None:
+                for name, p in enc.named_parameters():
+                    if name in reference and reference[name].shape == p.shape:
+                        anchors[id(p)] = reference[name]
+        kwargs["spd_lambda"] = float(self.spd_lambda)
+        kwargs["spd_anchors"] = anchors
+        return groups
 
     def _optimizer_steps_per_epoch(self) -> int:
         """Optimizer steps per epoch on this rank (for per-step LR schedules).
@@ -5487,6 +5589,12 @@ class _BBoxLightningModel(LightningModel):
         """The normalized training batch as the model sees it (identity by default)."""
         return X
 
+    def _forward_train_for_batch(
+        self, X: torch.Tensor, batch: Dict
+    ) -> Tuple[Dict[str, torch.Tensor], Optional[Any]]:
+        """Training forward of a batch (override when the head reads the targets)."""
+        return self._forward_train(X)
+
     def _step(self, batch, stage: str):
         """``(supervised loss, raw outputs, input, backbone outputs)`` of a batch.
 
@@ -5496,7 +5604,7 @@ class _BBoxLightningModel(LightningModel):
         backbone_outputs = None
         if stage == "train":
             X = self._train_input(X)
-            raw, backbone_outputs = self._forward_train(X)
+            raw, backbone_outputs = self._forward_train_for_batch(X, batch)
         else:
             raw = self.model(X)
         loss, terms = self._compute_losses(raw, batch)
@@ -5724,6 +5832,13 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
       is_embedding_or_token`) or as the module declares them
       (``no_weight_decay()``).
     * ``init_weights: xavier`` is ignored: the detector has its own init.
+    * Experimental, off by default: denoising queries (``detr.dn_enabled``: the
+      batch's targets are passed to the head in training), a keypoint warmup
+      (``detr.keypoints.kpt_warmup_epochs``: the keypoint matching cost and
+      class targets are off for the first epochs; ``train/kpt_warmup_active`` is
+      logged), ``SPDAdamW`` on the pretrained encoder, and Gram anchoring of the
+      encoder (``trainer_config.gram_anchoring``; ``train/gram_loss`` and
+      ``train/gram_raw`` are logged).
 
     EMA, gradient clipping, precision and the LR schedule are the trainer's
     (``trainer_config.ema`` / ``gradient_clip_val`` / ``precision`` /
@@ -5734,6 +5849,7 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
         lr_component_decay: RF-DETR's ``lr_component_decay``.
         multi_scale_sizes: Per-batch training sizes, or ``None`` (set by
             ``get_lightning_model_from_config``).
+        kpt_warmup_epochs: Epochs of keypoint warmup (``0``: none).
     """
 
     multi_scale_sizes: Optional[List[Tuple[int, int]]] = None
@@ -5754,6 +5870,79 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
             if OmegaConf.is_config(detr)
             else getattr(detr, "lr_component_decay", 0.7)
         )
+        keypoints = (
+            OmegaConf.select(detr, "keypoints", default=None)
+            if OmegaConf.is_config(detr)
+            else getattr(detr, "keypoints", None)
+        )
+        warmup = (
+            OmegaConf.select(keypoints, "kpt_warmup_epochs", default=0)
+            if OmegaConf.is_config(keypoints)
+            else getattr(keypoints, "kpt_warmup_epochs", 0)
+        )
+        self.kpt_warmup_epochs = int(warmup or 0)
+        self._sync_kpt_warmup(0)
+
+    def _sync_kpt_warmup(self, epoch: int) -> None:
+        """Turn the keypoint matching cost and class targets off during warmup."""
+        in_warmup = epoch < self.kpt_warmup_epochs
+        self.criterion.kpt_warmup_active = in_warmup
+        self.criterion.matcher.kpt_matching_active = not in_warmup
+
+    def on_train_epoch_start(self):
+        """Base epoch setup, then the keypoint warmup state of this epoch."""
+        super().on_train_epoch_start()
+        if self.kpt_warmup_epochs > 0:
+            self._sync_kpt_warmup(int(self.current_epoch))
+
+    def on_train_epoch_end(self):
+        """Log the keypoint warmup state (when used), then the base epoch logs."""
+        if self.kpt_warmup_epochs > 0:
+            self.log(
+                "train/kpt_warmup_active",
+                float(self.criterion.kpt_warmup_active),
+                on_step=False,
+                on_epoch=True,
+                sync_dist=True,
+            )
+        super().on_train_epoch_end()
+
+    def _forward_train_for_batch(
+        self, X: torch.Tensor, batch: Dict
+    ) -> Tuple[Dict[str, torch.Tensor], Optional[Any]]:
+        """Training forward; passes the targets to the head for denoising queries.
+
+        Returns the backbone outputs too while distilling or Gram anchoring.
+        """
+        dn = bool(getattr(self.model.detr, "dn_enabled", False))
+        if not dn and self.gram_anchor is None:
+            return self._forward_train(X)
+        targets = collate_set_targets(batch) if dn else None
+        if self.distiller is None and self.gram_anchor is None:
+            return self.model(X, detr_targets=targets), None
+        return self.model(X, return_backbone_outputs=True, detr_targets=targets)
+
+    def training_step(self, batch, batch_idx):
+        """Training step, plus the distillation and Gram-anchoring terms when on."""
+        loss, raw, X, backbone_outputs = self._step(batch, "train")
+        total = self._with_distillation(loss, X, raw, backbone_outputs, batch)
+        if self.gram_anchor is not None and backbone_outputs:
+            gram_raw = self.gram_anchor.compute_loss(
+                backbone_outputs[-1],
+                X,
+                normalize_fn=getattr(self.model.backbone, "_normalize", None),
+            )
+            gram_loss = self.gram_anchor.weight * gram_raw
+            total = total + gram_loss
+            for key, value in (("gram_loss", gram_loss), ("gram_raw", gram_raw)):
+                self.log(
+                    f"train/{key}",
+                    value.detach(),
+                    on_step=False,
+                    on_epoch=True,
+                    sync_dist=True,
+                )
+        return total
 
     def _train_input(self, X: torch.Tensor) -> torch.Tensor:
         """Resize the batch to this step's multi-scale size (if on)."""
@@ -5824,7 +6013,7 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
         """The optimizer with RF-DETR's weight-decay rule when ``weight_decay`` is set."""
         if self.weight_decay is None:
             return super()._build_optimizer()
-        optimizers = {"Adam": torch.optim.Adam, "AdamW": torch.optim.AdamW}
+        optimizers = OPTIMIZERS
         if self.optimizer not in optimizers:
             raise ValueError(
                 f"Unknown optimizer {self.optimizer!r}; expected one of "
@@ -5860,9 +6049,10 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
                             "name": f"{name}/{suffix}",
                         }
                     )
-        return optimizers[self.optimizer](
-            params, lr=self.lr, amsgrad=self.amsgrad, weight_decay=wd
-        )
+        kwargs: Dict[str, Any] = dict(lr=self.lr, amsgrad=self.amsgrad, weight_decay=wd)
+        if self.optimizer == "SPDAdamW":
+            params = self._spd_param_groups(params, kwargs)
+        return optimizers[self.optimizer](params, **kwargs)
 
 
 def _float_outputs(outputs):

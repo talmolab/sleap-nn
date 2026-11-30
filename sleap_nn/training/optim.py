@@ -10,6 +10,9 @@ every learning-rate group keeps its learning rate and gets the right decay.
 `resolve_encoder_lr_options` reads the encoder learning-rate knobs
 (``encoder_lr_scale`` / ``layer_decay``) from ``trainer_config.optimizer``, falling
 back to their deprecated location on ``backbone_config.pretrained``.
+
+`SPDAdamW` is AdamW with Selective Projection Decay toward the pretrained weights
+(``optimizer_name: SPDAdamW``).
 """
 
 import re
@@ -215,3 +218,136 @@ def migrate_encoder_lr_options(config: DictConfig) -> DictConfig:
         ):
             OmegaConf.update(config, f"{_PRETRAINED_KEY}.{key}", _ENCODER_LR_KEYS[key])
     return config
+
+
+class SPDAdamW(torch.optim.AdamW):
+    """AdamW with Selective Projection Decay (SPD, Tian et al., arXiv 2411.01713).
+
+    Param groups marked ``spd=True`` (the decayed weights of a pretrained encoder)
+    are not decayed toward zero. Instead, after the AdamW step, each such tensor
+    is pulled back toward its anchor ``theta_0`` (the pretrained weights) when the
+    loss does not support its deviation from the anchor, i.e. when the descent
+    direction points against the deviation: ``-g_t^T (theta_{t-1} - theta_0) <
+    0``. A tensor whose gradient asks to move further from the anchor is left
+    alone. The pull is the fraction
+    ``min(1, spd_lambda * ||step|| / ||theta_t - theta_0||)`` of the current
+    deviation. Groups without ``spd`` (heads, decoders, biases and norms) get the
+    plain AdamW update with their own ``weight_decay``.
+
+    Anchors come from ``spd_anchors`` (``id(param) -> tensor``), else from each SPD
+    parameter's value when the optimizer is built. They are kept on the optimizer,
+    not in its ``state_dict``: a resumed run re-anchors to the weights it resumes
+    from unless anchors are passed again.
+
+    Args:
+        params: Parameters or param groups (a group may set ``spd`` and
+            ``spd_lambda``).
+        lr: Learning rate.
+        betas: Adam betas.
+        eps: Adam epsilon.
+        weight_decay: Decoupled weight decay of non-SPD groups.
+        amsgrad: Use AMSGrad.
+        spd_lambda: Default projection strength in ``[0, 1]``; ``0`` turns the
+            projection off (SPD groups then train as plain AdamW).
+        spd_anchors: Optional anchors by parameter id.
+    """
+
+    def __init__(
+        self,
+        params,
+        lr: float = 1e-4,
+        betas: Tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        amsgrad: bool = False,
+        spd_lambda: float = 0.75,
+        spd_anchors: Optional[Dict[int, torch.Tensor]] = None,
+    ) -> None:
+        """Build the optimizer and snapshot the anchors of the ``spd`` groups."""
+        if not 0.0 <= float(spd_lambda) <= 1.0:
+            raise ValueError(f"spd_lambda must be in [0, 1], got {spd_lambda}.")
+        super().__init__(
+            params,
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            amsgrad=amsgrad,
+        )
+        self.spd_lambda = float(spd_lambda)
+        self._anchors: Dict[int, torch.Tensor] = {}
+        self.set_spd_anchors(spd_anchors)
+
+    def set_spd_anchors(
+        self, spd_anchors: Optional[Dict[int, torch.Tensor]] = None
+    ) -> None:
+        """Bind the anchor ``theta_0`` of every parameter in an ``spd=True`` group.
+
+        Args:
+            spd_anchors: Anchors by ``id(param)``; a parameter without one is
+                anchored to its current value.
+        """
+        provided = spd_anchors or {}
+        for group in self.param_groups:
+            if not group.get("spd", False):
+                continue
+            for p in group["params"]:
+                anchor = provided.get(id(p), p.detach())
+                self._anchors[id(p)] = (
+                    anchor.detach().clone().to(device=p.device, dtype=p.dtype)
+                )
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        """One AdamW step, then the selective projection on ``spd=True`` groups.
+
+        A closure (as Lightning passes) runs first, with gradients enabled, so the
+        projection sees this step's final gradients.
+        """
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        saved: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = []
+        orig_wds: List[Tuple[dict, float]] = []
+        for group in self.param_groups:
+            if not group.get("spd", False):
+                continue
+            lam = float(group.get("spd_lambda", self.spd_lambda))
+            if lam <= 0.0:
+                continue
+            # The projection replaces decay toward zero on these weights.
+            orig_wds.append((group, group["weight_decay"]))
+            group["weight_decay"] = 0.0
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                anchor = self._anchors.get(id(p))
+                if anchor is None:
+                    anchor = p.detach().clone()
+                    self._anchors[id(p)] = anchor
+                elif anchor.device != p.device or anchor.dtype != p.dtype:
+                    anchor = anchor.to(device=p.device, dtype=p.dtype)
+                    self._anchors[id(p)] = anchor
+                saved.append((p, p.detach().clone(), p.grad.detach(), lam))
+
+        try:
+            super().step(closure=None)
+        finally:
+            for group, wd in orig_wds:
+                group["weight_decay"] = wd
+
+        for p, prev, grad, lam in saved:
+            anchor = self._anchors[id(p)]
+            # Project only when -g^T (theta_prev - theta_0) < 0 (the loss does not
+            # support the deviation). Branchless, so no host sync per tensor.
+            inner = torch.sum((-grad.float()) * (prev - anchor).float())
+            step_norm = torch.linalg.vector_norm((p - prev).float())
+            deviation = p - anchor
+            dev_norm = torch.linalg.vector_norm(deviation.float()).clamp_min(1e-8)
+            ratio = (lam * step_norm / dev_norm).clamp(0.0, 1.0)
+            ratio = torch.where(inner < 0.0, ratio, torch.zeros_like(ratio))
+            p.addcmul_(deviation, ratio.to(dtype=p.dtype), value=-1.0)
+
+        return loss

@@ -7122,6 +7122,27 @@ class DetrBBoxDataset(BBoxDataset):
                         ),
                         rng=self._occl_rng,
                     )
+            p_hf = float(aug.get("hard_fixture_p", 0.0) or 0.0)
+            hf_bank = aug.get("hard_fixture_bank", None)
+            if p_hf > 0 and hf_bank:
+                # Experimental hard-negative patches (no boxes added).
+                if getattr(self, "_hf_pid", None) != os.getpid():
+                    from sleap_nn.data.detr_augmentation import HardFixtureCopyPaste
+
+                    self._hf_aug = HardFixtureCopyPaste(
+                        bank_path=str(hf_bank),
+                        p=p_hf,
+                        min_patches=int(aug.get("hard_fixture_min", 1) or 1),
+                        max_patches=int(aug.get("hard_fixture_max", 3) or 3),
+                        scale_range=(
+                            float(aug.get("hard_fixture_scale_min", 0.6) or 0.6),
+                            float(aug.get("hard_fixture_scale_max", 1.4) or 1.4),
+                        ),
+                        feather=float(aug.get("hard_fixture_feather", 0.18) or 0.18),
+                    )
+                    self._hf_rng = np.random.default_rng((53, torch.initial_seed()))
+                    self._hf_pid = os.getpid()
+                sample["image"] = self._hf_aug(sample["image"], boxes, rng=self._hf_rng)
             scale_xy = (self.train_hw[1] / in_hw[1], self.train_hw[0] / in_hw[0])
         else:
             sample["image"], boxes, scale_xy, *pts = resize_frame(

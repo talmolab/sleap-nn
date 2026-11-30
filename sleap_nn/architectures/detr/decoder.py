@@ -9,13 +9,16 @@ Port of HF transformers' ``RfDetrDecoder`` / ``RfDetrDecoderLayer``
   self-attention stays within a group by stacking the groups on the batch axis.
 - Post-norm layers: self-attention -> deformable cross-attention -> FFN, each with a
   residual and a LayerNorm.
+- Optional (off by default): a learned softmax gate in place of the cross-attention
+  residual sum (:class:`DCAGate`, ``dca_gate``), and a self-attention mask
+  (``attn_mask``, used by the training-only denoising queries).
 
 Module and parameter names follow HF's so RF-DETR weights load by renaming
 prefixes only.
 """
 
 import math
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -147,7 +150,11 @@ class GroupSelfAttention(nn.Module):
             nn.init.zeros_(proj.bias)
 
     def forward(
-        self, hidden_states: torch.Tensor, query_pos: torch.Tensor, num_groups: int = 1
+        self,
+        hidden_states: torch.Tensor,
+        query_pos: torch.Tensor,
+        num_groups: int = 1,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Attend within each of ``num_groups`` equal, contiguous query groups.
 
@@ -155,6 +162,9 @@ class GroupSelfAttention(nn.Module):
             hidden_states: ``(B, G * Q, d_model)`` queries.
             query_pos: ``(B, G * Q, d_model)`` position embeddings.
             num_groups: Number of groups ``G``.
+            attn_mask: Optional boolean (``True`` = may attend) or additive float
+                mask for ``scaled_dot_product_attention``, broadcastable to
+                ``(B, heads, G * Q, G * Q)``. Meant for ``num_groups == 1``.
 
         Returns:
             ``(B, G * Q, d_model)`` attention output.
@@ -172,10 +182,15 @@ class GroupSelfAttention(nn.Module):
                 x.shape[0], x.shape[1], self.n_heads, self.head_dim
             ).transpose(1, 2)
 
+        q = heads(self.q_proj(qk_in))
+        mask = attn_mask
+        if mask is not None and mask.is_floating_point() and mask.dtype != q.dtype:
+            mask = mask.to(dtype=q.dtype)
         out = F.scaled_dot_product_attention(
-            heads(self.q_proj(qk_in)),
+            q,
             heads(self.k_proj(qk_in)),
             heads(self.v_proj(v_in)),
+            attn_mask=mask,
             dropout_p=self.dropout if self.training else 0.0,
         )
         out = self.o_proj(out.transpose(1, 2).reshape(out.shape[0], -1, d_model))
@@ -208,6 +223,39 @@ class FeedForward(nn.Module):
         return x + y
 
 
+class DCAGate(nn.Module):
+    """Learned softmax gate fusing a query with its cross-attention output.
+
+    Replaces the residual sum ``h + ca`` before the cross-attention LayerNorm by
+    ``w_q * h + w_c * ca`` with ``(w_q, w_c) = softmax(fc2(GELU(fc1([h, ca]))))``
+    per query (the gated fusion of UDAPose, arXiv 2604.10485). ``fc2`` starts at
+    zero, so both weights start at 0.5 and the layer starts as
+    ``LayerNorm((h + ca) / 2)``. Static shapes only, so it exports to ONNX.
+    """
+
+    def __init__(self, d_model: int):
+        """Initialize ``fc1`` (``2 * d_model -> max(d_model // 2, 32)``) and ``fc2``."""
+        super().__init__()
+        hidden = max(d_model // 2, 32)
+        self.fc1 = nn.Linear(2 * d_model, hidden)
+        self.fc2 = nn.Linear(hidden, 2)
+        self.reset_parameters()
+
+    @torch.no_grad()
+    def reset_parameters(self):
+        """Xavier ``fc1``; zero ``fc2``, so the gate starts at ``(0.5, 0.5)``."""
+        nn.init.xavier_uniform_(self.fc1.weight)
+        nn.init.zeros_(self.fc1.bias)
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, h: torch.Tensor, ca: torch.Tensor) -> torch.Tensor:
+        """Return ``w_q * h + w_c * ca``."""
+        logits = self.fc2(F.gelu(self.fc1(torch.cat([h, ca], dim=-1))))
+        weights = F.softmax(logits, dim=-1)
+        return weights[..., 0:1] * h + weights[..., 1:2] * ca
+
+
 class DecoderLayer(nn.Module):
     """Group self-attention -> deformable cross-attention -> FFN, each post-normed."""
 
@@ -221,6 +269,7 @@ class DecoderLayer(nn.Module):
         dim_feedforward: int = 2048,
         dropout: float = 0.0,
         activation: str = "relu",
+        dca_gate: bool = False,
     ):
         """Initialize the layer.
 
@@ -233,6 +282,8 @@ class DecoderLayer(nn.Module):
             dim_feedforward: FFN hidden width.
             dropout: Dropout after each sub-block (and inside the FFN) in training.
             activation: FFN activation.
+            dca_gate: Fuse the query and its cross-attention output with a
+                :class:`DCAGate` instead of adding them.
         """
         super().__init__()
         self.dropout = dropout
@@ -241,6 +292,7 @@ class DecoderLayer(nn.Module):
         self.cross_attn = MultiScaleDeformableAttention(
             d_model, n_levels, ca_nheads, n_points
         )
+        self.dca_gate = DCAGate(d_model) if dca_gate else None
         self.cross_attn_layer_norm = nn.LayerNorm(d_model)
         self.mlp = FeedForward(d_model, dim_feedforward, dropout, activation)
         self.layer_norm = nn.LayerNorm(d_model)
@@ -253,6 +305,7 @@ class DecoderLayer(nn.Module):
         memory: torch.Tensor,
         spatial_shapes: List[Tuple[int, int]],
         num_groups: int = 1,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run the layer.
 
@@ -263,20 +316,25 @@ class DecoderLayer(nn.Module):
             memory: ``(B, S, d_model)`` flattened feature maps.
             spatial_shapes: ``(h, w)`` of each feature level.
             num_groups: Query groups ``G``.
+            attn_mask: Optional self-attention mask (see
+                :meth:`GroupSelfAttention.forward`).
 
         Returns:
             ``(B, G * Q, d_model)`` updated queries.
         """
-        sa = self.self_attn(hidden_states, query_pos, num_groups)
+        sa = self.self_attn(hidden_states, query_pos, num_groups, attn_mask=attn_mask)
         hidden_states = self.self_attn_layer_norm(
             hidden_states + F.dropout(sa, self.dropout, self.training)
         )
         ca = self.cross_attn(
             hidden_states + query_pos, reference_boxes, memory, spatial_shapes
         )
-        hidden_states = self.cross_attn_layer_norm(
-            hidden_states + F.dropout(ca, self.dropout, self.training)
-        )
+        ca = F.dropout(ca, self.dropout, self.training)
+        if self.dca_gate is not None:
+            fused = self.dca_gate(hidden_states, ca)
+        else:
+            fused = hidden_states + ca
+        hidden_states = self.cross_attn_layer_norm(fused)
         return self.layer_norm(self.mlp(hidden_states))
 
 
@@ -303,6 +361,7 @@ class Decoder(nn.Module):
         dim_feedforward: int = 2048,
         dropout: float = 0.0,
         activation: str = "relu",
+        dca_gate: bool = False,
     ):
         """Initialize ``num_layers`` identical layers (see :class:`DecoderLayer`)."""
         super().__init__()
@@ -317,6 +376,7 @@ class Decoder(nn.Module):
                 dim_feedforward,
                 dropout,
                 activation,
+                dca_gate=dca_gate,
             )
             for _ in range(num_layers)
         )
@@ -330,6 +390,7 @@ class Decoder(nn.Module):
         memory: torch.Tensor,
         spatial_shapes: List[Tuple[int, int]],
         num_groups: int = 1,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Decode the queries.
 
@@ -340,6 +401,7 @@ class Decoder(nn.Module):
             memory: ``(B, S, d_model)`` flattened feature maps.
             spatial_shapes: ``(h, w)`` of each feature level.
             num_groups: Query groups ``G``.
+            attn_mask: Optional self-attention mask passed to every layer.
 
         Returns:
             ``(num_layers, B, G * Q, d_model)`` normed output of every layer.
@@ -357,6 +419,7 @@ class Decoder(nn.Module):
                 memory,
                 spatial_shapes,
                 num_groups,
+                attn_mask=attn_mask,
             )
             intermediate.append(self.layernorm(hidden_states))
         return torch.stack(intermediate)

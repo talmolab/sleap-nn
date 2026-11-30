@@ -1,0 +1,647 @@
+"""Experimental ``bbox_detr`` training options (all off by default).
+
+Gated cross-attention residual (``dca_gate``), keypoint visibility refinement
+(``pose_lqe``), training-only denoising queries (``dn_*``), keypoint-aware class
+targets (``ksvf_weight``, ``kpt_centerness_weight``), the keypoint matching cost
+(``set_cost_kpt``) and its warmup, NWD / small-box weighting / repulsion losses.
+Everything is synthetic and runs on the CPU in seconds.
+"""
+
+import copy
+
+import numpy as np
+import pytest
+import torch
+from omegaconf import OmegaConf
+
+from sleap_nn.architectures.detr.decoder import DCAGate, DecoderLayer
+from sleap_nn.architectures.detr.model import (
+    BBoxDetrHead,
+    PoseLQERefiner,
+    build_bbox_detr_head,
+)
+from sleap_nn.config.get_config import get_head_configs
+from sleap_nn.config.model_config import DetrHeadConfig, DetrKeypointsConfig
+from sleap_nn.training.detr import SetCriterion, build_set_criterion
+from sleap_nn.training.detr.matcher import HungarianMatcher
+
+HEAD = dict(
+    in_channels=8,
+    hidden_dim=16,
+    num_queries=6,
+    group_detr=2,
+    dec_layers=2,
+    sa_nheads=2,
+    ca_nheads=4,
+    dim_feedforward=32,
+)
+ALL_ON = dict(
+    pose_lqe=True,
+    dn_enabled=True,
+    dca_gate=True,
+)
+
+
+def _targets(n=(2, 0), k=3, seed=0):
+    """Per-image target dicts with ``n[i]`` boxes and ``k`` keypoints each."""
+    g = torch.Generator().manual_seed(seed)
+    out = []
+    for count in n:
+        centers = 0.25 + 0.5 * torch.rand(count, 2, generator=g)
+        wh = 0.1 + 0.1 * torch.rand(count, 2, generator=g)
+        boxes = torch.cat([centers, wh], dim=-1)
+        kpts = (
+            centers[:, None, :]
+            + 0.3 * (torch.rand(count, k, 2, generator=g) - 0.5) * wh[:, None]
+        )
+        out.append(
+            {
+                "labels": torch.zeros(count, dtype=torch.long),
+                "boxes": boxes,
+                "keypoints": kpts,
+                "keypoint_visible": torch.ones(count, k),
+                "keypoint_weights": torch.ones(count, k),
+            }
+        )
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Head: new modules only when asked, identical default weights
+# --------------------------------------------------------------------------- #
+def test_options_add_only_their_modules_and_keep_default_draws():
+    torch.manual_seed(0)
+    plain = BBoxDetrHead(**HEAD, num_keypoints=3)
+    torch.manual_seed(0)
+    full = BBoxDetrHead(**HEAD, num_keypoints=3, **ALL_ON)
+    p_sd, f_sd = plain.state_dict(), full.state_dict()
+    extra = sorted(set(f_sd) - set(p_sd))
+    assert set(p_sd) <= set(f_sd)
+    prefixes = ("pose_lqe.", "dn_label_embed.", "dn_pose_embed.")
+    assert all(n.startswith(prefixes) or ".dca_gate." in n for n in extra), extra
+    assert any(".dca_gate.fc1.weight" in n for n in extra)
+    assert {"pose_lqe.fc2.weight", "dn_label_embed.weight"} <= set(extra)
+    # Without dca_gate the decoder draws the same weights; the others are built
+    # after the existing modules.
+    torch.manual_seed(0)
+    no_gate = BBoxDetrHead(**HEAD, num_keypoints=3, pose_lqe=True, dn_enabled=True)
+    for name, value in p_sd.items():
+        assert torch.equal(value, no_gate.state_dict()[name]), name
+    # Without keypoints, pose_lqe builds nothing and DN has no pose embedding.
+    boxes_only = BBoxDetrHead(**HEAD, **ALL_ON)
+    names = set(boxes_only.state_dict())
+    assert not any(n.startswith(("pose_lqe.", "dn_pose_embed.")) for n in names)
+
+
+def test_dca_gate_starts_as_an_equal_mix_and_learns():
+    gate = DCAGate(16)
+    h, ca = torch.randn(2, 5, 16), torch.randn(2, 5, 16)
+    torch.testing.assert_close(gate(h, ca), 0.5 * h + 0.5 * ca)
+    torch.nn.init.normal_(gate.fc2.weight)
+    out = gate(h, ca)
+    assert not torch.allclose(out, 0.5 * h + 0.5 * ca)
+    out.sum().backward()
+    assert gate.fc1.weight.grad.abs().sum() > 0
+    # The layer without the gate is the plain residual (unchanged default).
+    layer = DecoderLayer(d_model=16, sa_nheads=2, ca_nheads=4)
+    assert layer.dca_gate is None
+
+
+def test_pose_lqe_starts_as_identity_and_refines_visibility():
+    refiner = PoseLQERefiner(16)
+    feat = torch.randn(2, 16, 4, 4)
+    hidden = torch.randn(3, 2, 5, 16)
+    points = torch.rand(3, 2, 5, 4, 2)
+    offsets = torch.randn(3, 2, 5, 4, 2)
+    base = torch.randn(3, 2, 5, 4)
+    torch.testing.assert_close(refiner(feat, hidden, points, offsets, base), base)
+    torch.nn.init.normal_(refiner.fc2.weight)
+    feat.requires_grad_()
+    out = refiner(feat, hidden, points, offsets, base)
+    assert not torch.allclose(out, base)
+    out.sum().backward()
+    assert feat.grad.abs().sum() > 0  # local evidence reaches the memory map
+
+
+# --------------------------------------------------------------------------- #
+# Denoising queries
+# --------------------------------------------------------------------------- #
+def test_prepare_dn_queries_layout_and_mask():
+    torch.manual_seed(0)
+    head = BBoxDetrHead(**HEAD, num_keypoints=3, dn_enabled=True, dn_num_groups=3)
+    targets = _targets(n=(2, 1))
+    queries, ref, mask, meta = head.prepare_dn_queries(
+        targets, torch.device("cpu"), torch.float32
+    )
+    groups, pad = meta["num_groups"], meta["single_pad"]
+    assert (groups, pad) == (3, 2)
+    total = 2 * pad * groups
+    assert queries.shape == (2, total, 16) and ref.shape == (2, total, 4)
+    assert mask.shape == (2, 1, total, total) and mask.dtype == torch.bool
+    # Block diagonal: no query attends to another group.
+    gid = torch.arange(total) // (2 * pad)
+    cross = gid[:, None] != gid[None, :]
+    assert not mask[:, 0][:, cross].any()
+    # Image 1 has one target: its padded slots are never attended to (except
+    # each one by itself).
+    pad_slots = ~meta["valid_mask"][1]
+    assert not (
+        mask[1, 0][:, pad_slots] & ~torch.eye(total, dtype=torch.bool)[:, pad_slots]
+    ).any()
+    # Positive indices point at the positive half of every group.
+    q0, t0 = meta["pos_indices"][0]
+    assert q0.tolist() == [0, 1, 4, 5, 8, 9] and t0.tolist() == [0, 1] * 3
+    assert meta["neg_mask"][0].tolist() == ([False] * 2 + [True] * 2) * 3
+    assert ((ref > 0) & (ref <= 1)).all()
+    assert head.prepare_dn_queries(_targets(n=(0, 0)), "cpu", torch.float32) is None
+    # The group count shrinks to respect dn_max_queries.
+    small = BBoxDetrHead(**HEAD, dn_enabled=True, dn_num_groups=5, dn_max_queries=8)
+    assert small.prepare_dn_queries(targets, "cpu", torch.float32)[3]["num_groups"] == 2
+
+
+def test_dn_outputs_only_in_training_and_losses_train():
+    torch.manual_seed(0)
+    cfg = DetrHeadConfig(
+        hidden_dim=16,
+        num_queries=6,
+        group_detr=2,
+        dec_layers=2,
+        sa_nheads=2,
+        ca_nheads=4,
+        dim_feedforward=32,
+        dn_enabled=True,
+        dca_gate=True,
+        keypoints=DetrKeypointsConfig(part_names=["a", "b", "c"], pose_lqe=True),
+    )
+    head = build_bbox_detr_head(cfg, in_channels=8).train()
+    criterion = build_set_criterion(cfg).train()
+    feats = [torch.randn(2, 8, 4, 4)]
+    targets = _targets(n=(2, 1))
+    out = head(feats, targets=targets)
+    assert "dn_outputs" in out and len(out["dn_outputs"]["aux_outputs"]) == 1
+    losses = criterion(out, targets)
+    dn_keys = {k for k in losses if k.startswith("loss_dn_")}
+    assert {
+        "loss_dn_ce",
+        "loss_dn_bbox",
+        "loss_dn_giou",
+        "loss_dn_keypoints",
+        "loss_dn_keypoint_vis",
+        "loss_dn_ce_0",
+    } <= dn_keys
+    total = criterion.total_loss(losses)
+    assert torch.isfinite(total)
+    total.backward()
+    assert head.dn_label_embed.weight.grad.abs().sum() > 0
+    assert head.dn_pose_embed[0].weight.grad.abs().sum() > 0
+    # An all-empty batch logs the same keys at zero.
+    head.zero_grad()
+    empty = _targets(n=(0, 0))
+    out = head(feats, targets=empty)
+    assert out["dn_outputs"] is None
+    losses_empty = criterion(out, empty)
+    assert {k for k in losses_empty if k.startswith("loss_dn_")} == dn_keys
+    assert all(float(losses_empty[k]) == 0.0 for k in dn_keys)
+    # Eval: no denoising pass, whatever the targets.
+    head.eval()
+    with torch.no_grad():
+        assert "dn_outputs" not in head(feats, targets=targets)
+    # Without dn_enabled the targets are ignored.
+    plain = build_bbox_detr_head(DetrHeadConfig(**HEAD_CFG), in_channels=8).train()
+    assert "dn_outputs" not in plain(feats, targets=targets)
+
+
+HEAD_CFG = dict(
+    hidden_dim=16,
+    num_queries=6,
+    group_detr=2,
+    dec_layers=2,
+    sa_nheads=2,
+    ca_nheads=4,
+    dim_feedforward=32,
+)
+
+
+# --------------------------------------------------------------------------- #
+# Criterion terms
+# --------------------------------------------------------------------------- #
+def _one_match_outputs(pred_kpts, pred_box=(0.5, 0.5, 0.2, 0.2)):
+    return {
+        "pred_logits": torch.zeros(1, 1, 2),
+        "pred_boxes": torch.tensor([[list(pred_box)]]),
+        "pred_keypoints": pred_kpts[None, None],
+        "pred_keypoint_logits": torch.zeros(1, 1, pred_kpts.shape[0]),
+    }
+
+
+def _crit(**attrs):
+    crit = SetCriterion(1, losses=("labels", "boxes", "keypoints"))
+    for k, v in attrs.items():
+        setattr(crit, k, v)
+    return crit
+
+
+def test_keypoint_aware_class_targets():
+    from sleap_nn.training.detr.criterion import _build_quality_target
+
+    target = {
+        "labels": torch.tensor([0]),
+        "boxes": torch.tensor([[0.5, 0.5, 0.2, 0.2]]),
+        "keypoints": torch.tensor([[[0.45, 0.5], [0.55, 0.5]]]),
+        "keypoint_visible": torch.ones(1, 2),
+        "keypoint_weights": torch.ones(1, 2),
+    }
+    indices = [(torch.tensor([0]), torch.tensor([0]))]
+    idx = (torch.tensor([0]), torch.tensor([0]))
+    iou = torch.tensor([0.5])
+    prob = torch.tensor([0.4])
+    outputs = _one_match_outputs(target["keypoints"][0].clone())
+    args = (outputs, [target], indices, idx, target["boxes"], iou, prob, torch.float32)
+
+    plain = _build_quality_target(_crit(), *args)
+    alpha = 0.25
+    torch.testing.assert_close(plain, prob**alpha * iou ** (1 - alpha))
+    # Perfect keypoints: OKS = 1 and the box center is the points' centroid.
+    ksvf = _build_quality_target(_crit(ksvf_weight=0.5), *args)
+    torch.testing.assert_close(ksvf, torch.tensor([0.5 * 0.5 + 0.5 * 1.0]))
+    ctr = _build_quality_target(_crit(kpt_centerness_weight=0.4), *args)
+    torch.testing.assert_close(ctr, torch.tensor([0.6 * 0.5 + 0.4 * 1.0]))
+    # Both on: weights scaled to sum to 0.9.
+    both = _build_quality_target(
+        _crit(ksvf_weight=0.6, kpt_centerness_weight=0.6), *args
+    )
+    torch.testing.assert_close(both, torch.tensor([0.1 * 0.5 + 0.9 * 1.0]))
+    # Warmup turns them off.
+    warm = _build_quality_target(_crit(ksvf_weight=0.5, kpt_warmup_active=True), *args)
+    torch.testing.assert_close(warm, plain)
+    # A target without labelled points keeps the IoU target.
+    unl = dict(target, keypoint_weights=torch.zeros(1, 2))
+    args_unl = (outputs, [unl], indices, idx, target["boxes"], iou, prob, torch.float32)
+    torch.testing.assert_close(
+        _build_quality_target(_crit(ksvf_weight=0.5), *args_unl), iou
+    )
+
+
+def test_nwd_and_small_box_weighting():
+    from sleap_nn.training.detr.criterion import loss_boxes
+
+    target = {
+        "labels": torch.tensor([0, 0]),
+        "boxes": torch.tensor([[0.5, 0.5, 0.02, 0.02], [0.3, 0.3, 0.3, 0.3]]),
+    }
+    outputs = {
+        "pred_logits": torch.zeros(1, 2, 2),
+        "pred_boxes": torch.tensor([[[0.51, 0.5, 0.02, 0.02], [0.31, 0.3, 0.3, 0.3]]]),
+    }
+    indices = [(torch.tensor([0, 1]), torch.tensor([0, 1]))]
+    one = torch.tensor(1.0)
+    base = loss_boxes(_crit(), outputs, [target], indices, one)
+    assert set(base) == {"loss_bbox", "loss_giou"}
+    nwd = loss_boxes(_crit(nwd_loss_coef=1.0), outputs, [target], indices, one)
+    w2 = torch.tensor(0.01)
+    expected = 2 * (1 - torch.exp(-torch.sqrt(w2**2 + 1e-8) / 0.035))
+    torch.testing.assert_close(nwd["loss_nwd"], expected, atol=1e-5, rtol=1e-4)
+    ugs = loss_boxes(_crit(ugs_box_weight_max=2.0), outputs, [target], indices, one)
+    # The small box (area 4e-4) gets weight (0.01 / 4e-4) ** 0.25 = 2.24 -> 2.
+    l1_small, l1_big = 0.01, 0.01
+    torch.testing.assert_close(
+        ugs["loss_bbox"],
+        torch.tensor(2.0 * l1_small + 1.0 * l1_big),
+        rtol=1e-4,
+        atol=1e-6,
+    )
+
+
+def test_repulsion_only_for_collapsed_queries():
+    from sleap_nn.training.detr.criterion import loss_repulsion
+
+    targets = [
+        {
+            "labels": torch.tensor([0, 0]),
+            "boxes": torch.tensor([[0.40, 0.5, 0.2, 0.2], [0.60, 0.5, 0.2, 0.2]]),
+        }
+    ]
+    indices = [(torch.tensor([0, 1]), torch.tensor([0, 1]))]
+    crit = _crit().eval()
+    apart = {"pred_boxes": targets[0]["boxes"][None].clone()}
+    collapsed = {
+        "pred_boxes": torch.tensor([[[0.5, 0.5, 0.2, 0.2], [0.51, 0.5, 0.2, 0.2]]])
+    }
+    collapsed["pred_boxes"].requires_grad_()
+    one = torch.tensor(1.0)
+    assert (
+        float(loss_repulsion(crit, apart, targets, indices, one)["loss_repulsion"])
+        == 0.0
+    )
+    loss = loss_repulsion(crit, collapsed, targets, indices, one)["loss_repulsion"]
+    assert float(loss) > 0
+    loss.backward()
+    # The gradient pushes the two centers apart along x.
+    gx = collapsed["pred_boxes"].grad[0, :, 0]
+    assert gx[0] > 0 and gx[1] < 0
+    # Matches to the same target in different query groups never repel.
+    crit.train()
+    crit.group_detr = 2
+    grouped = {
+        "pred_boxes": torch.tensor([[[0.5, 0.5, 0.2, 0.2], [0.5, 0.5, 0.2, 0.2]]])
+    }
+    split = [(torch.tensor([0, 1]), torch.tensor([0, 1]))]
+    assert (
+        float(loss_repulsion(crit, grouped, targets, split, one)["loss_repulsion"])
+        == 0.0
+    )
+
+
+def test_build_set_criterion_defaults_and_options():
+    plain = build_set_criterion(DetrHeadConfig())
+    assert plain.losses == ["labels", "boxes", "cardinality"]
+    assert set(plain.weight_dict) == {"loss_ce", "loss_bbox", "loss_giou"}
+    assert plain.matcher.cost_kpt == 0.0 and not plain.kpt_warmup_active
+    cfg = DetrHeadConfig(
+        repulsion_loss_coef=0.5,
+        nwd_loss_coef=2.0,
+        ugs_box_weight_max=3.0,
+        dn_enabled=True,
+        dn_loss_weight=0.5,
+        keypoints=DetrKeypointsConfig(
+            part_names=["a"], set_cost_kpt=1.5, kpt_warmup_epochs=2, ksvf_weight=0.3
+        ),
+    )
+    crit = build_set_criterion(OmegaConf.structured(cfg))
+    assert "repulsion" in crit.losses
+    assert crit.weight_dict["loss_nwd"] == 2.0
+    assert crit.weight_dict["loss_dn_ce"] == 0.5 * cfg.cls_loss_coef
+    assert crit.weight_dict["loss_dn_nwd"] == 1.0
+    assert crit.ugs_box_weight_max == 3.0 and crit.ksvf_weight == 0.3
+    assert crit.matcher.cost_kpt == 1.5
+    assert crit.kpt_warmup_active and not crit.matcher.kpt_matching_active
+
+
+def test_keypoint_matching_cost_changes_the_assignment():
+    """Two queries with the same box: only their keypoints tell them apart."""
+    box = [0.5, 0.5, 0.2, 0.2]
+    good = torch.tensor([[0.45, 0.5], [0.55, 0.5]])
+    bad = torch.tensor([[0.55, 0.5], [0.45, 0.5]])
+    outputs = {
+        "pred_logits": torch.tensor([[[1.0, -5.0], [1.01, -5.0]]]),
+        "pred_boxes": torch.tensor([[box, box]]),
+        "pred_keypoints": torch.stack([bad, good])[None],
+    }
+    target = {
+        "labels": torch.tensor([0]),
+        "boxes": torch.tensor([box]),
+        "keypoints": good[None],
+        "keypoint_visible": torch.ones(1, 2),
+        "keypoint_weights": torch.ones(1, 2),
+    }
+    plain = HungarianMatcher()
+    kpt = HungarianMatcher(cost_kpt=5.0)
+    # Same layer twice: the stacked path is used.
+    for matcher in (plain, kpt):
+        [[(q, _)], [(q2, _)]] = matcher.match_layers([outputs, outputs], [target])
+        assert q.tolist() == q2.tolist()
+    # Make the box cost prefer the bad query; the keypoint cost overrides it.
+    outputs["pred_logits"] = torch.tensor([[[1.5, -5.0], [1.0, -5.0]]])
+    [[(q, _)]] = plain.match_layers([outputs], [target])
+    assert q.tolist() == [0]
+    [[(q, _)]] = kpt.match_layers([outputs], [target])
+    assert q.tolist() == [1]
+    kpt.kpt_matching_active = False
+    [[(q, _)]] = kpt.match_layers([outputs], [target])
+    assert q.tolist() == [0]
+
+
+# --------------------------------------------------------------------------- #
+# Model + LightningModule: training step, warmup, strict reload, export
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def tiny_backbone():
+    from sleap_nn.architectures.detr import DETR_BACKBONES, TinyDetrBackbone
+
+    previous = DETR_BACKBONES.get("unet")
+    DETR_BACKBONES["unet"] = lambda cfg: TinyDetrBackbone(
+        in_channels=cfg.in_channels, out_channels=16, stride=16
+    )
+    yield
+    if previous is None:
+        DETR_BACKBONES.pop("unet", None)
+    else:
+        DETR_BACKBONES["unet"] = previous
+
+
+def _model(**detr):
+    from sleap_nn.architectures.model import Model
+
+    if "keypoints" in detr:
+        detr["keypoints"] = DetrKeypointsConfig(**detr["keypoints"])
+    hc = OmegaConf.structured(get_head_configs("bbox_detr"))
+    hc.bbox_detr.detr.update(
+        categories=["a"],
+        hidden_dim=32,
+        num_queries=10,
+        group_detr=2,
+        dec_layers=2,
+        sa_nheads=2,
+        ca_nheads=4,
+        dim_feedforward=64,
+        num_select=10,
+        **detr,
+    )
+    return Model(
+        backbone_type="unet",
+        backbone_config=OmegaConf.create({"in_channels": 1, "output_stride": 16}),
+        head_configs=hc.bbox_detr,
+        model_type="bbox_detr",
+    )
+
+
+def test_one_training_step_and_strict_reload(tiny_backbone):
+    torch.manual_seed(0)
+    kpts = {"part_names": ["a", "b"], "pose_lqe": True, "ksvf_weight": 0.3}
+    model = _model(
+        dn_enabled=True,
+        dca_gate=True,
+        nwd_loss_coef=1.0,
+        ugs_box_weight_max=2.0,
+        repulsion_loss_coef=0.5,
+        keypoints=kpts,
+    ).train()
+    detr_cfg = model.head_configs.detr
+    criterion = build_set_criterion(detr_cfg).train()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    x = torch.rand(2, 1, 64, 64)
+    targets = _targets(n=(2, 1), k=2)
+    out = model(x, detr_targets=targets)
+    losses = criterion(out, targets)
+    assert {"loss_nwd", "loss_repulsion", "loss_dn_ce", "loss_dn_nwd"} <= set(losses)
+    loss = criterion.total_loss(losses)
+    loss.backward()
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    opt.step()
+    changed = [
+        k for k, v in model.state_dict().items() if not torch.equal(v, before[k])
+    ]
+    assert any(".dca_gate." in k for k in changed)
+    assert any(k.startswith("detr.pose_lqe.") for k in changed)
+    assert any(k.startswith("detr.dn_") for k in changed)
+    # Strict reload into a freshly built model with the same options.
+    fresh = _model(
+        dn_enabled=True,
+        dca_gate=True,
+        nwd_loss_coef=1.0,
+        ugs_box_weight_max=2.0,
+        repulsion_loss_coef=0.5,
+        keypoints=kpts,
+    )
+    fresh.load_state_dict(model.state_dict(), strict=True)
+    model.eval(), fresh.eval()
+    with torch.no_grad():
+        a, b = model(x), fresh(x)
+    assert torch.equal(a["pred_boxes"], b["pred_boxes"])
+    assert torch.equal(a["pred_keypoint_logits"], b["pred_keypoint_logits"])
+    # A default model does not load it strictly (and vice versa).
+    with pytest.raises(RuntimeError):
+        _model(keypoints={"part_names": ["a", "b"]}).load_state_dict(
+            model.state_dict(), strict=True
+        )
+
+
+def test_inference_options_export_to_onnx(tiny_backbone, tmp_path):
+    """dca_gate + pose_lqe (the options that run at inference) export at opset 17."""
+    ort = pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnx")
+    from sleap_nn.export.exporters.onnx_exporter import export_to_onnx
+    from sleap_nn.export.wrappers.bbox import BBoxONNXWrapper
+
+    torch.manual_seed(0)
+    model = _model(
+        dca_gate=True,
+        dn_enabled=True,
+        keypoints={"part_names": ["a", "b"], "pose_lqe": True},
+    ).eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.normal_(0, 0.1)
+    wrapper = BBoxONNXWrapper(model, model_type="bbox_detr").eval()
+    path = export_to_onnx(
+        wrapper, tmp_path / "detr.onnx", input_shape=(1, 1, 64, 64), opset_version=17
+    )
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    names = [o.name for o in session.get_outputs()]
+    assert names == wrapper.output_names
+    x = torch.randint(0, 256, (2, 1, 64, 64), dtype=torch.uint8)
+    with torch.no_grad():
+        expected = wrapper(x)
+    for name, value in zip(names, session.run(None, {"image": x.numpy()})):
+        np.testing.assert_allclose(value, expected[name].numpy(), atol=1e-4, rtol=0)
+
+
+def test_kpt_warmup_follows_the_epoch():
+    from types import SimpleNamespace
+
+    from sleap_nn.training.lightning_modules import BBoxDetrLightningModule
+
+    crit = build_set_criterion(
+        DetrHeadConfig(
+            keypoints=DetrKeypointsConfig(part_names=["a"], kpt_warmup_epochs=2)
+        )
+    )
+    fake = SimpleNamespace(kpt_warmup_epochs=2, criterion=crit)
+    for epoch, active in ((0, True), (1, True), (2, False), (5, False)):
+        BBoxDetrLightningModule._sync_kpt_warmup(fake, epoch)
+        assert crit.kpt_warmup_active is active
+        assert crit.matcher.kpt_matching_active is (not active)
+
+
+def test_config_defaults_are_off():
+    cfg = DetrHeadConfig()
+    assert not cfg.dn_enabled and not cfg.dca_gate
+    assert cfg.repulsion_loss_coef == cfg.nwd_loss_coef == 0.0
+    assert cfg.ugs_box_weight_max == 1.0
+    kp = DetrKeypointsConfig(part_names=["a"])
+    assert not kp.pose_lqe and kp.set_cost_kpt == kp.ksvf_weight == 0.0
+    assert kp.kpt_warmup_epochs == 0 and kp.kpt_centerness_weight == 0.0
+    with pytest.raises(ValueError):
+        DetrHeadConfig(ugs_box_weight_max=0.5)
+    # A config saved before these keys existed still loads (defaults fill in).
+    old = OmegaConf.create({"hidden_dim": 16})
+    merged = OmegaConf.merge(OmegaConf.structured(DetrHeadConfig), old)
+    assert merged.dn_enabled is False and merged.hidden_dim == 16
+    assert copy.deepcopy(merged).dca_gate is False
+
+
+def test_pretrained_vit_detector_runs_at_an_overridden_inference_size(tmp_path):
+    """A RoPE ViT bbox_detr trained at 64x64 runs (and exports) at 48x64.
+
+    ``max_height`` / ``max_width`` given at inference override the training
+    config's (`_resolve_preprocess_config`); the RoPE position grid follows the
+    token grid, so no retraining or weight change is needed.
+    """
+    pytest.importorskip("transformers")
+    from sleap_nn.inference.bbox import BBoxDecoder
+    from sleap_nn.inference.layers.backends import TorchBackend
+    from sleap_nn.inference.layers.bbox import BBoxLayer
+    from sleap_nn.inference.layers.configs import PostprocessConfig, PreprocessConfig
+    from sleap_nn.inference.loaders import _resolve_preprocess_config
+    from tests.architectures.detr.test_pretrained_detr import (
+        _module,
+        _training_cfg,
+        _write_config,
+    )
+
+    cfg = _training_cfg(_write_config(tmp_path, "dinov3"), tmp_path)
+    cfg.data_config.preprocessing.resize_mode = "squash"
+    model = _module(cfg).model.eval()
+    resolved = _resolve_preprocess_config({"max_height": 48, "max_width": 64}, cfg)
+    assert (resolved.max_height, resolved.max_width) == (48, 64)
+
+    class _Native(torch.nn.Module):
+        def __init__(self, model):
+            super().__init__()
+            self.model = model
+
+        def forward(self, x):
+            out = self.model(x.squeeze(1) / 255.0)
+            return {"pred_logits": out["pred_logits"], "pred_boxes": out["pred_boxes"]}
+
+    decoder = BBoxDecoder.from_head_configs(
+        "bbox_detr", cfg.model_config.head_configs, score_threshold=0.0
+    )
+    frame = torch.randint(0, 256, (1, 3, 96, 128), dtype=torch.uint8).float()
+    boxes = {}
+    for hw in ((64, 64), (48, 64)):
+        layer = BBoxLayer(
+            backend=TorchBackend(model=_Native(model), device="cpu"),
+            decoder=decoder,
+            output_stride=16,
+            max_stride=32,
+            preprocess_config=PreprocessConfig(
+                max_height=hw[0], max_width=hw[1], resize_mode="squash"
+            ),
+            postprocess_config=PostprocessConfig(peak_threshold=0.0, max_instances=5),
+        )
+        out = layer.predict(frame)
+        valid = torch.isfinite(out.pred_bbox_scores[0])
+        assert valid.any()
+        b = out.pred_bboxes[0][valid]
+        assert b[:, [0, 2]].max() <= 127 and b[:, [1, 3]].max() <= 95
+        boxes[hw] = b
+    assert boxes[(64, 64)].shape[-1] == boxes[(48, 64)].shape[-1] == 4
+
+    ort = pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnx")
+    from sleap_nn.export.exporters.onnx_exporter import export_to_onnx
+    from sleap_nn.export.wrappers.bbox import BBoxONNXWrapper
+
+    wrapper = BBoxONNXWrapper(model, model_type="bbox_detr").eval()
+    path = export_to_onnx(
+        wrapper, tmp_path / "detr.onnx", input_shape=(1, 3, 48, 64), opset_version=17
+    )
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    x = torch.randint(0, 256, (1, 3, 48, 64), dtype=torch.uint8)
+    with torch.no_grad():
+        expected = wrapper(x)
+    for name, value in zip(
+        [o.name for o in session.get_outputs()], session.run(None, {"image": x.numpy()})
+    ):
+        np.testing.assert_allclose(value, expected[name].numpy(), atol=1e-4, rtol=0)

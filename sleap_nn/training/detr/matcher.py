@@ -18,7 +18,7 @@ targets are gathered once, every layer's cost is built on the device for real
 are the same as matching each layer on its own.
 """
 
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -96,6 +96,10 @@ class HungarianMatcher(nn.Module):
         cost_giou: Weight of the negative-GIoU cost.
         focal_alpha: Focal-loss alpha for the classification cost.
         focal_gamma: Focal-loss gamma for the classification cost.
+        cost_kpt: Weight of the experimental keypoint cost (see
+            :meth:`match_layers`); ``0`` matches on boxes only.
+        kpt_matching_active: The keypoint cost is used only while ``True`` (off
+            during a keypoint warmup).
     """
 
     def __init__(
@@ -105,6 +109,7 @@ class HungarianMatcher(nn.Module):
         cost_giou: float = 2.0,
         focal_alpha: float = 0.25,
         focal_gamma: float = 2.0,
+        cost_kpt: float = 0.0,
     ):
         """Initialize the matcher.
 
@@ -114,6 +119,7 @@ class HungarianMatcher(nn.Module):
             cost_giou: Weight of the negative-GIoU cost.
             focal_alpha: Focal-loss alpha for the classification cost.
             focal_gamma: Focal-loss gamma for the classification cost.
+            cost_kpt: Weight of the experimental keypoint cost.
 
         Raises:
             ValueError: If all three cost weights are 0.
@@ -126,6 +132,8 @@ class HungarianMatcher(nn.Module):
         self.cost_giou = cost_giou
         self.focal_alpha = focal_alpha
         self.focal_gamma = focal_gamma
+        self.cost_kpt = float(cost_kpt)
+        self.kpt_matching_active = True
         self._warned_non_finite = False
 
     def cost_matrix(
@@ -177,6 +185,8 @@ class HungarianMatcher(nn.Module):
         image_idx: torch.Tensor,
         labels: torch.Tensor,
         tgt_boxes: torch.Tensor,
+        tgt_kpts: Optional[torch.Tensor] = None,
+        tgt_kpt_on: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """The cost of every real target against its image's queries, ``(N, Q)``.
 
@@ -184,11 +194,26 @@ class HungarianMatcher(nn.Module):
         box ``tgt_boxes[r]``). Each entry is computed by the same per-pair ops as
         in :meth:`_cost`, so it equals the padded cost's entry bit for bit, but no
         work is spent on padding.
+
+        With ``tgt_kpts`` ``(N, K, 2)`` and ``tgt_kpt_on`` ``(N, K)`` (the
+        experimental keypoint cost, see :meth:`match_layers`), adds
+        ``cost_kpt`` x the mean over the target's labelled, visible points of the
+        L1 distance to the query's point divided by the target box size (0 for a
+        target without such points).
         """
         logits = outputs["pred_logits"].float()
         tgt_logits = logits[image_idx, :, labels][..., None]
         pred_boxes = outputs["pred_boxes"].float()[image_idx]
-        return self._pair_cost(tgt_logits, pred_boxes, tgt_boxes[:, None])[..., 0]
+        cost = self._pair_cost(tgt_logits, pred_boxes, tgt_boxes[:, None])[..., 0]
+        if tgt_kpts is not None and tgt_kpt_on is not None:
+            pred_kpts = outputs["pred_keypoints"].float()[image_idx]  # (N, Q, K, 2)
+            box_wh = tgt_boxes[:, 2:].clamp(min=0.01)[:, None, None, :]
+            diff = ((pred_kpts - tgt_kpts[:, None]).abs() / box_wh).sum(-1)
+            on = tgt_kpt_on[:, None, :]  # (N, 1, K)
+            has_kpt = (on.sum(-1) > 0).float()  # (N, 1)
+            kpt_cost = (diff * on).sum(-1) / on.sum(-1).clamp(min=1.0) * has_kpt
+            cost = cost + self.cost_kpt * kpt_cost
+        return cost
 
     def _pair_cost(
         self,
@@ -260,6 +285,10 @@ class HungarianMatcher(nn.Module):
         the host in one transfer (one host sync per call instead of three per
         layer).
 
+        Experimental: with ``cost_kpt > 0`` (and ``kpt_matching_active``), layers
+        with ``pred_keypoints`` matched to targets with ``keypoints`` also pay the
+        keypoint cost of :meth:`_compact_cost` (``forward`` does not).
+
         Args:
             layers: Output dicts (see :meth:`forward`), all for the same ``B``
                 images; ``Q`` may differ between layers.
@@ -300,26 +329,71 @@ class HungarianMatcher(nn.Module):
         tgt_boxes = torch.cat(
             [t["boxes"].to(device=device, dtype=torch.float32) for t in targets]
         )
+        tgt_kpts = tgt_kpt_on = None
+        if (
+            self.cost_kpt > 0.0
+            and self.kpt_matching_active
+            and "keypoints" in targets[0]
+            and any("pred_keypoints" in layer for layer in layers)
+        ):
+            tgt_kpts = torch.nan_to_num(
+                torch.cat(
+                    [
+                        t["keypoints"].to(device=device, dtype=torch.float32)
+                        for t in targets
+                    ]
+                )
+            )
+            tgt_kpt_on = torch.cat(
+                [
+                    (
+                        t["keypoint_weights"].to(device=device, dtype=torch.float32)
+                        * t["keypoint_visible"].to(device=device, dtype=torch.float32)
+                    )
+                    > 0
+                    for t in targets
+                ]
+            ).float()
+
+        def kpt_args(layer):
+            if tgt_kpts is None or "pred_keypoints" not in layer:
+                return {}
+            return {"tgt_kpts": tgt_kpts, "tgt_kpt_on": tgt_kpt_on}
+
         shapes = {
-            (layer["pred_logits"].shape, layer["pred_boxes"].shape) for layer in layers
+            (
+                layer["pred_logits"].shape,
+                layer["pred_boxes"].shape,
+                # Layers with and without the keypoint cost are not stacked.
+                bool(kpt_args(layer)),
+            )
+            for layer in layers
         }
         if len(shapes) == 1 and len(layers) > 1:
             # One cost pass over all layers stacked on the batch axis (fewer
             # kernel launches; each entry is still the same per-pair value).
-            stacked = {
-                k: torch.cat([layer[k] for layer in layers])
-                for k in ("pred_logits", "pred_boxes")
-            }
+            keys = ["pred_logits", "pred_boxes"]
+            extra = {}
+            if kpt_args(layers[0]):
+                keys.append("pred_keypoints")
+                extra = {
+                    "tgt_kpts": tgt_kpts.repeat(len(layers), 1, 1),
+                    "tgt_kpt_on": tgt_kpt_on.repeat(len(layers), 1),
+                }
+            stacked = {k: torch.cat([layer[k] for layer in layers]) for k in keys}
             batch_size = len(targets)
             costs = self._compact_cost(
                 stacked,
                 torch.cat([image_idx + i * batch_size for i in range(len(layers))]),
                 labels.repeat(len(layers)),
                 tgt_boxes.repeat(len(layers), 1),
+                **extra,
             ).chunk(len(layers))
         else:
             costs = [
-                self._compact_cost(layer, image_idx, labels, tgt_boxes)
+                self._compact_cost(
+                    layer, image_idx, labels, tgt_boxes, **kpt_args(layer)
+                )
                 for layer in layers
             ]
         host = _to_host(torch.cat([c.reshape(-1) for c in costs]))
