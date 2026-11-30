@@ -12,7 +12,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import torch
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
 
 transformers = pytest.importorskip("transformers")
 
@@ -139,15 +139,55 @@ def test_every_parameter_gets_a_gradient(tmp_path, config, kind):
             assert any(k.startswith(key) for k in logged), (key, sorted(logged))
 
 
+#: Keys this release adds to the confmaps head / pretrained backbone sections.
+NEW_CONFMAPS_KEYS = (
+    "probpose_head",
+    "probpose_eoks_head",
+    "probpose_loss_weight",
+    "probpose_eoks_loss_weight",
+    "cosine_head",
+    "cosine_scale",
+)
+NEW_PRETRAINED_KEYS = (
+    "vit_decoder_norm",
+    "vit_decoder_upsample",
+    "vit_decoder_pepa_tcsu",
+    "vit_detail_skip",
+    "vit_detail_skip_channels",
+    "vit_detail_skip_strip",
+    "vit_detail_skip_anchor_gate",
+)
+
+
 def test_options_off_leave_the_model_unchanged(tmp_path, config):
-    """All options off: same parameters and outputs as the plain model."""
+    """All options off: same parameters and outputs as a config without the keys."""
     model_dir = _clip_dir(tmp_path)
-    torch.manual_seed(0)
-    plain = LightningModel.get_lightning_model_from_config(
-        _config(config, model_dir, all_on=False)
-    ).eval()
+    off = _config(config, model_dir, all_on=False)
+    # A plain (schema-less) copy, as a config saved before these keys reads.
+    bare = OmegaConf.create(OmegaConf.to_container(off))
+    confmaps = bare.model_config.head_configs.centered_instance.confmaps
+    pretrained = bare.model_config.backbone_config.pretrained
+    with open_dict(bare):
+        for key in NEW_CONFMAPS_KEYS:
+            confmaps.pop(key)
+        for key in NEW_PRETRAINED_KEYS:
+            pretrained.pop(key)
+        bare.trainer_config.pop("chain_losses")
+    models = []
+    for cfg in (off, bare):
+        torch.manual_seed(0)
+        models.append(LightningModel.get_lightning_model_from_config(cfg).eval())
+    plain, without = models
     assert plain.model.probpose_head is None and plain.chain_losses is None
     assert not any("detail_skip" in n or "probpose" in n for n in plain.state_dict())
+    a, b = plain.state_dict(), without.state_dict()
+    assert a.keys() == b.keys()
+    assert all(torch.equal(a[k], b[k]) for k in a)
+    x = torch.rand(2, 3, CROP, CROP, generator=torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        out_a = plain.model(x)["CenteredInstanceConfmapsHead"]
+        out_b = without.model(x)["CenteredInstanceConfmapsHead"]
+    assert torch.equal(out_a, out_b)
 
 
 def test_chain_losses_stay_out_of_the_model_state_dict(tmp_path, config):

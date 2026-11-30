@@ -543,10 +543,14 @@ def window_soft_argmax_refinement(
     """Refine global peaks with a local (windowed) soft-argmax.
 
     Each integer rough peak moves to the expectation of ``softmax(beta * cm)``
-    over the ``window x window`` neighborhood centered on it; pixels outside the
-    map get ``-1e9`` (zero weight), so peaks at the border are not pulled
-    inward. Static shapes only (no ``nonzero`` or data-dependent control flow),
-    so it exports to ONNX at opset 17.
+    over the ``window x window`` neighborhood centered on it. Pixels outside the
+    map get ``-1e9`` (zero weight), so the window is one-sided at the border and
+    a peak there is biased inward: a sigma-1.5 Gaussian centred on a corner
+    refines to about ``(0.2, 0.2)`` confidence-map pixels (about 0.8 px at
+    stride 4). ``beta`` is fixed, so the refinement depends on the map's scale:
+    a map whose peak is well above 1 makes the softmax nearly one-hot, and the
+    peak stays on the grid. Static shapes only (no ``nonzero`` or
+    data-dependent control flow), so it exports to ONNX at opset 17.
 
     Args:
         cms: ``(samples, channels, height, width)`` confidence maps.

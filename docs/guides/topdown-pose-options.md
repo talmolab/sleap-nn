@@ -187,7 +187,9 @@ model does worse on are drawn more often.
 
 `optimizer_name: SPDAdamW` and `trainer_config.gram_anchoring` (see the
 [DETR guide](bbox-detr.md#more-training-options-experimental)) also work for
-`centered_instance` models with a pretrained ViT backbone. SPDAdamW projects the
+`centered_instance` models with a pretrained ViT backbone (SPDAdamW works with any
+model whose backbone has a `pretrained` encoder; Gram anchoring needs a timm ViT
+and is limited to `bbox_detr` and `centered_instance`). SPDAdamW projects the
 decayed weight matrices of the encoder (the decay halves of its per-depth groups;
 not biases, norms, positional embeddings or tokens) toward their pretrained values.
 Those anchors are the backbone's snapshot of its loaded pretrained weights, or,
@@ -271,3 +273,8 @@ trainer_config:
 
 Earlier configs that relied on the name lists to find their chains must list
 them now (`keypoint_chains`, `scale_pairs`).
+
+The other direction does not work: a config saved by this version lists every
+option above (at its off value when unused), and earlier versions refuse those
+keys as unknown. Load models trained with this version with this version or
+later.
