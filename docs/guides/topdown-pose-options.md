@@ -128,7 +128,8 @@ predicting, per node, whether the point is inside the crop, labelled, and outsid
 the crop (ProbPose, Purkrabek and Matas, CVPR 2025), trained with a binary
 cross-entropy weighted by `probpose_loss_weight`. `probpose_eoks_head: true` also
 predicts each crop's expected OKS (`probpose_eoks_loss_weight`). The warp dataset
-emits the targets. At inference the probabilities are returned per instance
+emits the targets, so these heads need `crop_pipeline: warp`: with the legacy
+crop pipeline they get no targets and train with no loss (no warning yet). At inference the probabilities are returned per instance
 (`Outputs.pred_probpose`), and `PostprocessConfig.probpose_threshold > 0` drops the
 points whose in-crop probability is below it (Python API).
 
@@ -243,9 +244,9 @@ the first maximum in row-major order, while the Python peak finder takes x and y
 from separate reductions, so with two tied maxima it can report the x of one and
 the y of the other.
 
-`sleap-nn predict` / `track` do not run this graph yet and refuse such an export
-directory; use it from your own runtime, or export without `--peak-refinement`
-to predict with sleap-nn. TensorRT engines of these graphs are not tested in CI.
+`sleap-nn predict` does not run this graph yet and refuses such an export
+directory (`sleap-nn track` runs no exported models); use it from your own
+runtime, or export without `--peak-refinement` to predict with sleap-nn. TensorRT engines of these graphs are not tested in CI.
 
 ## Upgrading configs written for earlier versions of these options
 
