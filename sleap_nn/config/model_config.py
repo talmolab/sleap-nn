@@ -1316,6 +1316,133 @@ def drop_removed_embedding_keys(leaf, where: str = _EMBEDDING_LEAF):
     return removed
 
 
+#: Keys that saved configs from other sleap-nn builds may carry but this release
+#: does not implement, by parent path, with the value that leaves each off. A key
+#: at that value is accepted and ignored (dropped before a schema merge); any other
+#: value is refused, since the model or its training would not be what was saved.
+UNSUPPORTED_SAVED_KEYS = {
+    "model_config.head_configs.bbox_detr.detr": {
+        "egss_loss_coef": 0.0,
+        "fsqi_p4_only": False,
+    },
+    "model_config.backbone_config.pretrained": {
+        "vit_num_heads": None,
+        "vit_mlp_dim": None,
+    },
+}
+_DETR_LEAF = "model_config.head_configs.bbox_detr.detr"
+
+
+def check_unsupported_keys(leaf, where: str, drop: bool = False, quiet: bool = False):
+    """Accept the :data:`UNSUPPORTED_SAVED_KEYS` of ``where`` when off, refuse them on.
+
+    Args:
+        leaf: The config node at ``where`` (``dict``, ``DictConfig`` or attrs
+            object), or ``None``.
+        where: The node's config path (a key of :data:`UNSUPPORTED_SAVED_KEYS`).
+        drop: Also remove the keys found (in place), so the config merges into
+            the schema.
+        quiet: Do not log the warning for keys found (only refuse).
+
+    Returns:
+        The full paths of the keys found.
+
+    Raises:
+        ValueError: If one of them holds anything but its "off" value.
+    """
+    from omegaconf import DictConfig, open_dict
+
+    keys = UNSUPPORTED_SAVED_KEYS.get(where, {})
+    if leaf is None or not hasattr(leaf, "get") or not keys:
+        return []
+    found = []
+    for key, off in keys.items():
+        if key not in leaf:
+            continue
+        value = leaf.get(key)
+        if value != off:
+            raise ValueError(
+                f"`{where}.{key}: {value}` is not supported by this version of "
+                f"sleap-nn (only `{off}`, which turns it off). This config was saved "
+                "by a build with that option; remove the key or set it to that value."
+            )
+        found.append(f"{where}.{key}")
+        if drop:
+            if isinstance(leaf, DictConfig):
+                with open_dict(leaf):
+                    leaf.pop(key)
+            else:
+                leaf.pop(key)
+    if found and not quiet:
+        logger.warning(
+            f"Ignoring {found}: options this version of sleap-nn does not implement, "
+            "set to their 'off' value."
+        )
+    return found
+
+
+def check_unsupported_detr_keys(leaf, quiet: bool = True):
+    """Refuse enabled unsupported keys of a ``bbox_detr`` ``detr`` leaf.
+
+    See :func:`check_unsupported_keys`; quiet by default (the loaders warn).
+    """
+    return check_unsupported_keys(leaf, _DETR_LEAF, quiet=quiet)
+
+
+def check_unsupported_saved_keys(cfg, drop: bool = False):
+    """:func:`check_unsupported_keys` on every path of a full saved config.
+
+    Args:
+        cfg: A full training config (``DictConfig``).
+        drop: Remove the keys found (in place).
+
+    Returns:
+        The full paths of the keys found.
+    """
+    from omegaconf import OmegaConf
+
+    found = []
+    for where in UNSUPPORTED_SAVED_KEYS:
+        node = OmegaConf.select(cfg, where, default=None)
+        found += check_unsupported_keys(node, where, drop=drop)
+    return found
+
+
+def unknown_saved_keys(cfg) -> List[str]:
+    """Keys of a saved config's detector / pretrained-backbone sections unknown here.
+
+    Checks ``head_configs.bbox_detr.detr`` (and its ``keypoints``) and
+    ``backbone_config.pretrained`` against this version's schema. Inference reads
+    saved configs without the schema, so an option this version does not know
+    would otherwise be dropped without a word while the saved model relied on it.
+    The :data:`UNSUPPORTED_SAVED_KEYS` are not listed (they are checked by
+    :func:`check_unsupported_saved_keys`).
+
+    Args:
+        cfg: A full saved config (``DictConfig``).
+
+    Returns:
+        The full paths of the unknown keys.
+    """
+    import attrs
+    from omegaconf import OmegaConf
+
+    sections = (
+        ("model_config.head_configs.bbox_detr.detr", DetrHeadConfig),
+        ("model_config.head_configs.bbox_detr.detr.keypoints", DetrKeypointsConfig),
+        ("model_config.backbone_config.pretrained", PretrainedConfig),
+    )
+    unknown = []
+    for where, schema in sections:
+        node = OmegaConf.select(cfg, where, default=None)
+        if node is None or not hasattr(node, "keys"):
+            continue
+        known = {f.name for f in attrs.fields(schema)}
+        known |= set(UNSUPPORTED_SAVED_KEYS.get(where, {}))
+        unknown += [f"{where}.{k}" for k in node.keys() if k not in known]
+    return unknown
+
+
 def _objective_option(section: str, options: tuple, many: bool = False):
     """Attrs validator: the value (each entry, if ``many``) must be one of ``options``.
 
@@ -1828,6 +1955,38 @@ class DetrKeypointsConfig:
             *Default*: ``1.0``.
         visibility_threshold: (float) At prediction, a point whose visibility
             probability is below this is written as missing. *Default*: ``0.5``.
+        set_cost_kpt: (float) Experimental. Matcher weight of a keypoint cost: the
+            mean over the target's labelled, visible points of the L1 distance to
+            the query's point, divided by the target box size (0 for targets with
+            no such point). ``0`` keeps matching on boxes only. *Default*: ``0.0``.
+        kpt_warmup_epochs: (int) Experimental. For this many epochs, the
+            keypoint matching cost (``set_cost_kpt``) and the keypoint-aware
+            class targets (``ksvf_weight``, ``kpt_centerness_weight``) are off.
+            The switch applies to validation too, so ``val/loss`` steps when
+            the warmup ends. *Default*: ``0``.
+        ksvf_weight: (float) Experimental. Keypoint-similarity varifocal target
+            (KSVF, DETRPose): the class loss's soft target of a matched query with
+            labelled points becomes ``(1 - w) * IoU + w * OKS`` (OKS of its points
+            with a single ``ksvf_oks_sigma``, scaled by the target box area)
+            instead of RF-DETR's IoU-aware target. ``0`` disables it.
+            *Default*: ``0.0``.
+        ksvf_oks_sigma: (float) Per-point sigma of the KSVF OKS. *Default*:
+            ``0.10``.
+        kpt_centerness_weight: (float) Experimental. Like ``ksvf_weight``, with
+            ``exp(-d^2 / 2)`` instead of OKS, ``d`` the distance from the
+            predicted box center to the centroid of the target's labelled points
+            in units of half the box size. When both are on, their weights are
+            scaled down to sum to at most 0.9. ``0`` disables it. *Default*:
+            ``0.0``.
+        unmatched_vis_weight: (float) Experimental, training only. Weight of a
+            focal "not visible" loss on the keypoints of queries matched to no
+            target (``loss_keypoint_vis_neg``; with denoising, also on the hard
+            negatives). When ``> 0``, the visibility bias also starts at prior
+            0.05. ``0`` disables it. *Default*: ``0.0``.
+        pose_lqe: (bool) Experimental. Refine each point's visibility logit from
+            the memory sampled at the predicted point (Pose-LQE, DETRPose; module
+            ``pose_lqe``, zero-initialized). Runs at inference too. *Default*:
+            ``False``.
     """
 
     part_names: Optional[List[str]] = None
@@ -1836,6 +1995,17 @@ class DetrKeypointsConfig:
     visibility_threshold: float = field(
         default=0.5, validator=[validators.ge(0), validators.le(1)]
     )
+    set_cost_kpt: float = field(default=0.0, validator=validators.ge(0))
+    kpt_warmup_epochs: int = field(default=0, validator=validators.ge(0))
+    ksvf_weight: float = field(
+        default=0.0, validator=[validators.ge(0), validators.le(1)]
+    )
+    ksvf_oks_sigma: float = field(default=0.10, validator=validators.gt(0))
+    kpt_centerness_weight: float = field(
+        default=0.0, validator=[validators.ge(0), validators.le(1)]
+    )
+    unmatched_vis_weight: float = field(default=0.0, validator=validators.ge(0))
+    pose_lqe: bool = False
 
 
 #: Config keys that are left out of a saved config while they are unset, so a
@@ -2028,6 +2198,51 @@ class DetrHeadConfig:
             query, boxes and poses in one pass (see `DetrKeypointsConfig`).
             ``None`` (default): a box detector only. Left out of the saved config
             while unset. *Default*: ``None``.
+        dn_enabled: (bool) Experimental, training only. Denoising queries
+            (DN-DETR / DINO, with keypoint cues and hard negatives as in
+            DETRPose): noised copies of the targets decoded in a separate pass
+            with known matches, plus shifted / merged-neighbour boxes supervised
+            as background. Adds ``dn_label_embed`` (and, with keypoints,
+            ``dn_pose_embed``); no inference cost. *Default*: ``False``.
+        dn_num_groups: (int) Denoising groups per batch. *Default*: ``5``.
+        dn_max_queries: (int) Most denoising queries per image (fewer groups
+            when needed). *Default*: ``100``.
+        dn_box_noise_scale: (float) Box jitter of positive denoising queries, as a
+            fraction of the box size. *Default*: ``0.4``.
+        dn_kpt_noise_scale: (float) Keypoint jitter of positive denoising
+            queries, in box-relative units. *Default*: ``0.25``.
+        dn_label_noise_ratio: (float) Fraction of positive denoising queries with
+            a random label. *Default*: ``0.25``.
+        dn_loss_weight: (float) Multiplies the matching loss weights for the
+            denoising losses (``loss_dn_*``). *Default*: ``1.0``.
+        dca_gate: (bool) Experimental. Fuse each decoder query with its
+            cross-attention output by a learned softmax gate (``DCAGate``,
+            zero-initialized to an equal mix) instead of a residual sum.
+            *Default*: ``False``.
+        repulsion_loss_coef: (float) Experimental. Weight of a repulsion loss
+            between queries matched to different targets in the same image and
+            query group: penalizes predicted centers closer than
+            ``min(r_i + r_j, 0.9 * d_ij)`` (``r = repulsion_margin_scale / 2`` x
+            the box's shorter side, ``d_ij`` the targets' center distance) and
+            predicted IoU above ``max(IoU_targets + 0.1, 0.5)``. ``0`` disables
+            it. *Default*: ``0.0``.
+        repulsion_margin_scale: (float) Scale of the repulsion radius.
+            *Default*: ``0.55``.
+        nwd_loss_coef: (float) Experimental. Weight of a normalized Wasserstein
+            distance box loss (``1 - exp(-W2 / nwd_constant)`` with boxes as 2-D
+            Gaussians), which stays informative for small boxes. ``0`` disables
+            it. *Default*: ``0.0``.
+        nwd_constant: (float) Normalizing constant of the NWD loss, in
+            normalized box units. *Default*: ``0.035``.
+        iter_box_refine: (bool) Refine the decoder's reference boxes layer by
+            layer with the shared box head (Deformable DETR / DINO) instead of
+            attending every layer around the same boxes (RF-DETR's default). No
+            parameters, but it changes the decoder's outputs, so a model must
+            run with the value it was trained with. *Default*: ``False``.
+        ugs_box_weight_max: (float) Experimental. Upweight the L1, GIoU (and NWD)
+            box losses of small targets by ``(0.01 / area) ** 0.25`` (area in
+            normalized units), clipped to ``[1, ugs_box_weight_max]``. ``1``
+            disables it. *Default*: ``1.0``.
     """
 
     categories: Optional[List[str]] = None
@@ -2056,6 +2271,22 @@ class DetrHeadConfig:
         default=0.7, validator=[validators.gt(0), validators.le(1)]
     )
     keypoints: Optional[DetrKeypointsConfig] = None
+    dn_enabled: bool = False
+    dn_num_groups: int = field(default=5, validator=validators.ge(1))
+    dn_max_queries: int = field(default=100, validator=validators.ge(2))
+    dn_box_noise_scale: float = field(default=0.4, validator=validators.ge(0))
+    dn_kpt_noise_scale: float = field(default=0.25, validator=validators.ge(0))
+    dn_label_noise_ratio: float = field(
+        default=0.25, validator=[validators.ge(0), validators.le(1)]
+    )
+    dn_loss_weight: float = field(default=1.0, validator=validators.ge(0))
+    dca_gate: bool = False
+    repulsion_loss_coef: float = field(default=0.0, validator=validators.ge(0))
+    repulsion_margin_scale: float = field(default=0.55, validator=validators.gt(0))
+    nwd_loss_coef: float = field(default=0.0, validator=validators.ge(0))
+    nwd_constant: float = field(default=0.035, validator=validators.gt(0))
+    ugs_box_weight_max: float = field(default=1.0, validator=validators.ge(1.0))
+    iter_box_refine: bool = False
 
 
 @define

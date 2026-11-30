@@ -425,6 +425,7 @@ class Model(nn.Module):
         x: torch.Tensor,
         return_backbone_outputs: bool = False,
         prompt: Optional[torch.Tensor] = None,
+        detr_targets: Optional[list] = None,
     ) -> Union[Dict[str, torch.Tensor], Tuple[Dict[str, torch.Tensor], dict]]:
         """Forward pass through the model.
 
@@ -436,6 +437,8 @@ class Model(nn.Module):
                 distillation to read intermediate features without hooks).
             prompt: Optional ``(B, C_prompt, H, W)`` spatial prompt tensor for
                 prompt-conditioned top-down backbones.
+            detr_targets: ``bbox_detr`` only: per-image training target dicts for
+                the head's denoising queries (``dn_enabled``); ``None`` otherwise.
 
         Returns:
             ``{head name: output}``, or ``(that, backbone outputs)`` when
@@ -483,7 +486,10 @@ class Model(nn.Module):
         else:
             backbone_outputs = self.backbone(x)
         if self.model_type == "bbox_detr":
-            outputs = self.detr(backbone_outputs)
+            if detr_targets is None:
+                outputs = self.detr(backbone_outputs)
+            else:
+                outputs = self.detr(backbone_outputs, targets=detr_targets)
         else:
             outputs = self.forward_heads(backbone_outputs)
         if return_backbone_outputs:

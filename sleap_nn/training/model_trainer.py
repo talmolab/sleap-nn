@@ -3148,6 +3148,10 @@ class ModelTrainer:
                         for term in ("cls_loss", "box_loss")
                     ]
                 )
+            if OmegaConf.select(
+                self.config, "trainer_config.gram_anchoring.enabled", default=False
+            ):
+                csv_log_keys.extend(["train/gram_loss", "train/gram_raw"])
             # The embedding model's retrieval callback is NOT gated on eval.enabled
             # (ModelCheckpoint selects on its metric, so it always runs -- see the
             # callback branching below). Its keys therefore must NOT sit inside the

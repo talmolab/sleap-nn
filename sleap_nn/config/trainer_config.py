@@ -202,6 +202,14 @@ class OptimizerConfig:
             (embeddings decay the most). ``None`` disables it. Replaces
             ``model_config.backbone_config.pretrained.layer_decay``, which is still
             read (with a deprecation warning) when this is unset. *Default*: `None`.
+        spd_lambda: (float) Projection strength of ``optimizer_name: SPDAdamW``
+            (Selective Projection Decay, arXiv 2411.01713), in ``[0, 1]``. The
+            decayed weights of a ``pretrained`` encoder are not decayed toward zero;
+            after each step, a weight tensor whose gradient does not support its
+            deviation from the pretrained weights (``-g^T (w - w_0) < 0``) is
+            pulled back toward them by up to ``spd_lambda`` times the step's
+            length. ``0`` turns the projection off. Ignored by the other
+            optimizers. *Default*: `0.75`.
     """
 
     lr: float = field(default=1e-4, validator=validators.gt(0))
@@ -215,6 +223,9 @@ class OptimizerConfig:
     layer_decay: Optional[float] = field(
         default=None,
         validator=validators.optional([validators.gt(0), validators.le(1)]),
+    )
+    spd_lambda: float = field(
+        default=0.75, validator=[validators.ge(0), validators.le(1)]
     )
 
 
@@ -779,6 +790,51 @@ class BalancedSamplerConfig:
 
 
 @define
+class GramAnchoringConfig:
+    """Gram anchoring of a pretrained ViT encoder to its frozen original (experimental).
+
+    Adds ``weight * ||X_S X_S^T - X_G X_G^T||^2 / (m * P^2)`` to the training loss
+    (Gram anchoring, DINOv3, arXiv 2508.10104, Sec. 4.3): ``X_S`` are the
+    student's last-tap patch tokens and ``X_G`` those of a frozen copy of the
+    pretrained encoder, both L2-normalized per token, over a random sub-batch of
+    ``m`` images with ``P`` tokens each. It keeps the fine-tuned encoder's
+    patch-to-patch similarity structure close to the pretrained one. The teacher is
+    built only for training (never at inference), is kept outside the model's
+    ``state_dict``, and is never saved in checkpoints.
+
+    Supported for ``bbox_detr`` with a ``pretrained`` (timm plain ViT) backbone.
+
+    Attributes:
+        enabled: (bool) Turn Gram anchoring on. *Default*: `False`.
+        weight: (float) Loss weight. *Default*: `0.05`.
+        sub_batch_size: (int) Images per step the teacher runs on (a random subset
+            of the batch). *Default*: `8`.
+        scale_factor: (int) ``1`` or ``2``: the teacher sees the sub-batch at this
+            many times the input resolution, and its token map is resized
+            (bicubic) back to the student's grid. *Default*: `1`.
+        teacher_model_name: (str) timm Hub id of the teacher. ``None`` uses the
+            backbone's own ``pretrained.model_name``. *Default*: `None`.
+        teacher_weights: (bool) Load the teacher's pretrained weights (downloaded
+            when not cached). ``False`` builds it randomly initialized (tests).
+            *Default*: `True`.
+        gram_anchor_psc_k: (int) With ``k > 0``, project the top-``k`` principal
+            directions of the teacher's final-layer tokens on uniform white noise
+            out of the teacher tokens before the Gram matrix (subspace
+            cancellation), so the anchor ignores the directions
+            the encoder fires on for structureless input. ``0`` disables it.
+            *Default*: `0`.
+    """
+
+    enabled: bool = False
+    weight: float = field(default=0.05, validator=validators.ge(0))
+    sub_batch_size: int = field(default=8, validator=validators.ge(1))
+    scale_factor: int = field(default=1, validator=validators.in_([1, 2]))
+    teacher_model_name: Optional[str] = None
+    teacher_weights: bool = True
+    gram_anchor_psc_k: int = field(default=0, validator=validators.ge(0))
+
+
+@define
 class DistillationConfig:
     """DWPose-style knowledge distillation (Yang et al. 2023, arXiv 2307.15880).
 
@@ -1078,7 +1134,7 @@ class TrainerConfig:
         resume_ckpt_path: (str) Path to `.ckpt` file from which training is resumed. *Default*: `None`.
         reseed_on_resume: (bool) When training resumes from `resume_ckpt_path`, seed `random`, numpy and torch with `seed + current_epoch` before the first resumed epoch. Without it a resumed run is seeded with `seed` again, so on one device (without `balanced_sampler`) its first epoch repeats the original run's first epoch: the same order and the same augmentation draws. Off by default, so a resumed run trains as in earlier releases. *Default*: `False`.
         wandb: (Only if use_wandb is True, else skip this)
-        optimizer_name: (str) Optimizer to be used. One of ["Adam", "AdamW"]. *Default*: `"Adam"`.
+        optimizer_name: (str) Optimizer to be used. One of ["Adam", "AdamW", "SPDAdamW"] (``SPDAdamW``: AdamW with Selective Projection Decay of a ``pretrained`` encoder toward its pretrained weights, see ``optimizer.spd_lambda``). *Default*: `"Adam"`.
         optimizer: create an optimizer configuration
         lr_scheduler: create an lr_scheduler configuration
         early_stopping: create an early_stopping configuration
@@ -1087,6 +1143,8 @@ class TrainerConfig:
             (``FreezeScheduleConfig``); off by default.
         distillation: Teacher -> student / head self-distillation
             (``DistillationConfig``); off by default.
+        gram_anchoring: Experimental Gram anchoring of a pretrained ViT encoder to
+            its frozen original (``GramAnchoringConfig``); off by default.
         coordinate_losses: Experimental coordinate losses through a frozen linear
             keypoint autoencoder for ``centered_instance`` models
             (``CoordinateLossesConfig``); off by default, and left out of the
@@ -1142,6 +1200,7 @@ class TrainerConfig:
     ema: EMAConfig = field(factory=EMAConfig)
     freeze_schedule: Optional[FreezeScheduleConfig] = None
     distillation: Optional[DistillationConfig] = None
+    gram_anchoring: Optional[GramAnchoringConfig] = None
     coordinate_losses: Optional[CoordinateLossesConfig] = None
     online_hard_keypoint_mining: Optional[HardKeypointMiningConfig] = field(
         factory=HardKeypointMiningConfig
@@ -1223,8 +1282,8 @@ class TrainerConfig:
     @staticmethod
     def validate_optimizer_name(value):
         """Validate that optimizer_name is one of the allowed values."""
-        if value not in ["Adam", "AdamW"]:
-            message = "optimizer_name must be one of: Adam, AdamW"
+        if value not in ["Adam", "AdamW", "SPDAdamW"]:
+            message = "optimizer_name must be one of: Adam, AdamW, SPDAdamW"
             logger.error(message)
             raise ValueError(message)
         return True

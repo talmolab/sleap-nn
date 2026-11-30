@@ -471,6 +471,16 @@ class IntensityConfig:
             a factor in ``[downup_min, downup_max]``, JPEG re-encoding), applied by
             `crop_pipeline="warp"` and, with `frame_photometric`, by `bbox_detr`;
             other pipelines ignore them with a warning. Off by default.
+        dhf_bank, dhf_p, dhf_strength_min, dhf_strength_max: Experimental. Add
+            real sensor noise to the image: with probability ``dhf_p``, a tile from
+            the ``.npz`` bank ``dhf_bank`` of high-pass noise residuals (see
+            :class:`~sleap_nn.data.photometric_extra.DHFNoiseInjection` for its
+            arrays), randomly flipped, rotated, shifted and tiled to the image
+            size, scaled by a strength in ``[dhf_strength_min,
+            dhf_strength_max]`` (capped at 0.25) and added to the non-black
+            pixels of images brighter than a minimum mean. Applied with the other
+            appearance ops above (before down-up sampling and JPEG). ``dhf_bank:
+            None`` or ``dhf_p: 0`` (default) disables it.
         frame_photometric: (bool) Experimental. ``bbox_detr`` only: apply the warp
             pipeline's photometric ops (contrast, brightness, HSV, blurs, noise and
             the ops above) to the whole frame before RF-DETR's geometry, instead of the
@@ -519,7 +529,24 @@ class IntensityConfig:
     jpeg_quality_min: int = field(default=95, validator=validators.ge(1))
     jpeg_quality_max: int = field(default=95, validator=validators.le(100))
     jpeg_p: float = field(default=0.0, validator=validate_proportion)
+    dhf_bank: Optional[str] = None
+    dhf_p: float = field(default=0.0, validator=validate_proportion)
+    dhf_strength_min: float = field(default=0.08, validator=validate_proportion)
+    dhf_strength_max: float = field(default=0.25, validator=validate_proportion)
     frame_photometric: bool = False
+
+    def __attrs_post_init__(self):
+        """Check the experimental ranges (min <= max)."""
+        _check_range(self, "dhf_strength_min", "dhf_strength_max")
+
+
+def _check_range(instance, lo: str, hi: str) -> None:
+    """Raise ``ValueError`` unless ``instance.<lo> <= instance.<hi>``."""
+    a, b = getattr(instance, lo), getattr(instance, hi)
+    if a is not None and b is not None and a > b:
+        message = f"{lo} ({a}) must be <= {hi} ({b})."
+        logger.error(message)
+        raise ValueError(message)
 
 
 def _warn_mixup(instance, attribute, value):
@@ -732,6 +759,19 @@ class DetrAugmentationConfig:
             +/- `multi_scale_steps` multiples of the backbone's `max_stride`.
             *Default*: `True`.
         multi_scale_steps: (int) Size steps up and down. *Default*: `5`.
+        hard_fixture_bank: (str) Experimental. Path to a `.npz` bank of image
+            patches (typically objects mistaken for targets, cut from frames
+            without targets) pasted as background onto training frames
+            (`sleap_nn.data.detr_augmentation.HardFixtureCopyPaste`, which documents
+            the bank's arrays). `None` (default) disables it.
+        hard_fixture_p: (float) Probability of pasting on a frame. *Default*: `0.0`.
+        hard_fixture_min: (int) Fewest patches per pasted frame. *Default*: `1`.
+        hard_fixture_max: (int) Most patches per pasted frame. *Default*: `3`.
+        hard_fixture_scale_min: (float) Smallest size factor (log-uniform) on a
+            patch's stored relative size. *Default*: `0.6`.
+        hard_fixture_scale_max: (float) Largest size factor. *Default*: `1.4`.
+        hard_fixture_feather: (float) Edge feather of the paste mask, as a
+            fraction of the patch's half-size. *Default*: `0.18`.
     """
 
     crop_p: float = field(default=0.5, validator=validate_proportion)
@@ -765,8 +805,20 @@ class DetrAugmentationConfig:
     paste_overlap: float = field(default=0.3, validator=validate_proportion)
     paste_dilate: float = field(default=0.08, validator=validators.ge(0))
     paste_feather: float = field(default=0.04, validator=validators.ge(0))
+    hard_fixture_bank: Optional[str] = None
+    hard_fixture_p: float = field(default=0.0, validator=validate_proportion)
+    hard_fixture_min: int = field(default=1, validator=validators.ge(1))
+    hard_fixture_max: int = field(default=3, validator=validators.ge(1))
+    hard_fixture_scale_min: float = field(default=0.6, validator=validators.gt(0))
+    hard_fixture_scale_max: float = field(default=1.4, validator=validators.gt(0))
+    hard_fixture_feather: float = field(default=0.18, validator=validate_proportion)
     multi_scale: bool = True
     multi_scale_steps: int = field(default=5, validator=validators.ge(0))
+
+    def __attrs_post_init__(self):
+        """Check the experimental ranges (min <= max)."""
+        _check_range(self, "hard_fixture_min", "hard_fixture_max")
+        _check_range(self, "hard_fixture_scale_min", "hard_fixture_scale_max")
 
 
 @define

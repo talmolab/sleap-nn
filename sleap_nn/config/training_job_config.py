@@ -34,6 +34,8 @@ from sleap_nn.config.data_config import DataConfig
 from sleap_nn.config.data_config import data_mapper
 from sleap_nn.config.model_config import ModelConfig
 from sleap_nn.config.model_config import (
+    UNSUPPORTED_SAVED_KEYS,
+    check_unsupported_saved_keys,
     drop_removed_embedding_keys,
     model_mapper,
     normalize_anchor_part,
@@ -153,7 +155,9 @@ def verify_training_cfg(cfg: DictConfig) -> DictConfig:
     """Get sleap-nn training config from a DictConfig object.
 
     Keys the schema no longer has but older saved configs carry (see
-    :func:`~sleap_nn.config.model_config.drop_removed_embedding_keys`) are dropped
+    :func:`~sleap_nn.config.model_config.drop_removed_embedding_keys`), and
+    keys this release does not implement at their "off" value (see
+    :func:`~sleap_nn.config.model_config.check_unsupported_saved_keys`), are dropped
     with a warning; ``cfg`` itself is not modified.
     """
     leaf_path = "model_config.head_configs.embedding.embedding"
@@ -162,6 +166,15 @@ def verify_training_cfg(cfg: DictConfig) -> DictConfig:
     if OmegaConf.select(cfg, leaf_path, default=None) is not None:
         cfg = copy.deepcopy(cfg)
         drop_removed_embedding_keys(OmegaConf.select(cfg, leaf_path))
+    if any(
+        key in node
+        for where, keys in UNSUPPORTED_SAVED_KEYS.items()
+        if (node := OmegaConf.select(cfg, where, default=None)) is not None
+        and hasattr(node, "keys")
+        for key in keys
+    ):
+        cfg = copy.deepcopy(cfg)
+        check_unsupported_saved_keys(cfg, drop=True)
     schema = OmegaConf.structured(TrainingJobConfig())
     config = OmegaConf.merge(schema, cfg)
     OmegaConf.to_container(config, resolve=True, throw_on_missing=True)
