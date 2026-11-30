@@ -97,7 +97,11 @@ def _warm_start_dir(tmp_path, config, model_dir):
 
 
 def _pose_rule_spd_ids(module, weight_decay):
-    """The pose reference implementation's SPD marking, as param ids."""
+    """The expected SPD marking, as param ids.
+
+    The encoder's decay groups, plus any decaying group made only of encoder
+    parameters.
+    """
     groups = split_weight_decay(module._trainable_param_groups(), module, weight_decay)
     enc = module.model.backbone.enc
     enc_ids = {id(p) for p in enc.parameters()}
