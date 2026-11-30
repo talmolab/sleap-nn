@@ -189,12 +189,20 @@ class ExportedNetwork(nn.Module):
             )
 
     def _load_export_training_config(self):
+        """The export's ``training_config.yaml``, loaded without interpolation.
+
+        Exported bundles are shared, so the copy is untrusted: it is read with
+        :func:`~sleap_nn.config.utils.load_saved_config`, which raises
+        ``ValueError`` on any ``${...}`` (e.g. ``${oc.env:...}``) instead of letting
+        ``OmegaConf.select`` evaluate it, as the checkpoint loader does for the same
+        file.
+        """
         cfg_path = self.export_dir / "training_config.yaml"
         if not cfg_path.exists():
             return None
-        from omegaconf import OmegaConf
+        from sleap_nn.config.utils import load_saved_config
 
-        return OmegaConf.load(cfg_path)
+        return load_saved_config(cfg_path)
 
     def _read_prompt_channels_from_config(self) -> int:
         cfg = self._load_export_training_config()
