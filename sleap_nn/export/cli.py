@@ -548,9 +548,16 @@ def export(
 
             backbone_mod = getattr(torch_model, "backbone", None)
             prompt_channels = int(getattr(backbone_mod, "prompt_channels", 0) or 0)
+            # A ProbPose head's raw outputs ride along, so prediction with the
+            # exported network gets them too (and applies `probpose_threshold`).
+            head_names = ["CenteredInstanceConfmapsHead"]
+            if torch_model.probpose_head is not None:
+                head_names.append("ProbPoseHead")
+                if torch_model.probpose_head.predict_eoks:
+                    head_names.append("ProbPoseEOKS")
             if prompt_channels > 0:
                 wrapper = PromptedNetworkONNXWrapper(
-                    torch_model, head_names=["CenteredInstanceConfmapsHead"]
+                    torch_model, head_names=head_names
                 )
                 metadata_prompt_channels = prompt_channels
                 metadata_prompt_sigma = float(
@@ -567,10 +574,8 @@ def export(
                 else:
                     metadata_prompt_vis_power = 1.0
             else:
-                wrapper = NetworkONNXWrapper(
-                    torch_model, head_names=["CenteredInstanceConfmapsHead"]
-                )
-            output_names = ["CenteredInstanceConfmapsHead"]
+                wrapper = NetworkONNXWrapper(torch_model, head_names=head_names)
+            output_names = list(head_names)
             node_names = resolve_node_names(cfg, model_type)
             edge_inds = resolve_edge_inds(cfg, node_names)
         elif model_type == "centered_instance" and refined_peaks:

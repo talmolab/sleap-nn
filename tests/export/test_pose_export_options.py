@@ -8,6 +8,8 @@ not exercised here.
 from __future__ import annotations
 
 
+import json
+
 import numpy as np
 import pytest
 import torch
@@ -208,3 +210,70 @@ def test_cli_nodes_slices_probpose_too(
     shape = [1] + [d if isinstance(d, int) else 160 for d in inp.shape[1:]]
     peaks = sess.run(["peaks"], {inp.name: np.zeros(shape, np.uint8)})[0]
     assert peaks.shape == (1, 1, 2)
+
+
+def test_network_only_probpose_reaches_the_layer(tmp_path):
+    """--network-only keeps the ProbPose outputs; the layer reads them back."""
+    from sleap_nn.export.metadata import build_base_metadata
+    from sleap_nn.export.wrappers.network import NetworkONNXWrapper
+    from sleap_nn.inference.exported_network import ExportedNetwork
+
+    model = _model(_clip_dir(tmp_path), {}, {"probpose_head": True})
+    heads = ["CenteredInstanceConfmapsHead", "ProbPoseHead"]
+    export_dir = tmp_path / "exported"
+    export_dir.mkdir()
+    export_to_onnx(
+        NetworkONNXWrapper(model, head_names=heads).eval(),
+        export_dir / "model.onnx",
+        input_shape=(1, 3, 64, 64),
+        input_dtype=torch.float32,
+        output_names=heads,
+        numerical_check=True,
+        numerical_atol=1e-4,
+        numerical_rtol=1e-4,
+    )
+    meta = build_base_metadata(
+        export_format="onnx",
+        model_type="centered_instance",
+        model_name="m",
+        checkpoint_path="best.ckpt",
+        backbone="pretrained",
+        n_nodes=len(PARTS),
+        n_edges=0,
+        node_names=PARTS,
+        edge_inds=[],
+        input_scale=1.0,
+        input_channels=3,
+        output_stride=4,
+        crop_size=(64, 64),
+        input_dtype="float32",
+    ).to_dict()
+    meta.update({"network_only": True, "output_names": heads})
+    (export_dir / "export_metadata.json").write_text(json.dumps(meta))
+    net = ExportedNetwork(export_dir, runtime="onnx", device="cpu").eval()
+    imgs = torch.rand(2, 1, 3, 64, 64) * 255.0
+    with torch.no_grad():
+        out = net(imgs)
+        ref = model(imgs.squeeze(1) / 255.0)
+    assert set(out) == set(heads)
+    for k in heads:
+        torch.testing.assert_close(out[k], ref[k], atol=1e-4, rtol=1e-4)
+    # The layer reads the exported ProbPose outputs and applies the threshold.
+    from sleap_nn.inference.layers.backends.torch_backend import TorchBackend
+    from sleap_nn.inference.layers.centered_instance import CenteredInstanceLayer
+    from sleap_nn.inference.layers.configs import PostprocessConfig, PreprocessConfig
+
+    layer = CenteredInstanceLayer(
+        backend=TorchBackend(model=net, device="cpu"),
+        output_stride=4,
+        max_stride=32,
+        preprocess_config=PreprocessConfig(),
+        postprocess_config=PostprocessConfig(
+            peak_threshold=-1e9, probpose_threshold=0.5
+        ),
+    )
+    pred = layer.predict(imgs[:, 0])
+    want = torch.sigmoid(ref["ProbPoseHead"]).unsqueeze(1)
+    torch.testing.assert_close(pred.pred_probpose, want, atol=1e-4, rtol=0)
+    dropped = want[..., 0] < 0.5
+    assert torch.isnan(pred.pred_keypoints[dropped]).all()

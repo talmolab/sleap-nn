@@ -194,7 +194,10 @@ without `optimizer.weight_decay`, SPDAdamW warns and trains as AdamW.
 
 Every option above exports to ONNX (tested against onnxruntime at opset 17). A
 model with spatial prompts exports a two-input graph (`image`, `prompt_maps`) with
-`--network-only`.
+`--network-only`; a model with a ProbPose head also returns the head's raw outputs
+(`ProbPoseHead`, `ProbPoseEOKS`) there, so `sleap-nn predict` with the exported
+network gets the same probabilities and applies `probpose_threshold` as with the
+checkpoint.
 
 ### Refined-peaks graph
 
@@ -209,10 +212,15 @@ cannot run the Python peak finder:
 - outputs, `float32`: `peaks_px` `(batch, nodes, 2)`, each node's global
   confidence-map maximum refined by a window soft-argmax
   (`--soft-argmax-window`, default 5; `--soft-argmax-beta`, default 8), in crop
-  pixels; `peak_vals` `(batch, nodes)`, each node's maximum value.
+  pixels; `peak_vals` `(batch, nodes)`, each node's maximum value; with a
+  ProbPose head, `probpose` `(batch, nodes, 3)` (sigmoid: in crop, labelled,
+  outside the crop) and, with its expected-OKS output, `probpose_eoks`
+  `(batch, 1)`.
 
-**No threshold is applied in the graph**: drop peaks below your peak threshold
-yourself. The node count is static and the graph has no data-dependent ops.
+**No threshold is applied in the graph**: drop peaks below your peak threshold,
+and points whose in-crop probability is below your ProbPose threshold, yourself
+(the PyTorch path applies `probpose_threshold`; this graph only reports the
+probabilities). The node count is static and the graph has no data-dependent ops.
 `export_metadata.json` records the layout under `peak_graph` (refinement,
 window, beta, stride, inputs, outputs, `thresholds_applied: false`). `--nodes` /
 `--node-prefix` slice the model first. `--opt-batch-size` / `--max-batch-size`

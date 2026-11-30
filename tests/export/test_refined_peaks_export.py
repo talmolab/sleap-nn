@@ -79,7 +79,12 @@ def test_graph_layout_and_parity(tmp_path):
     assert [i.name for i in proto.graph.input] == ["image"]
     assert _dims(proto.graph.input[0]) == ["batch", 3, 64, 64]
     outs = {o.name: _dims(o) for o in proto.graph.output}
-    assert outs == {"peaks_px": ["batch", k, 2], "peak_vals": ["batch", k]}
+    assert outs == {
+        "peaks_px": ["batch", k, 2],
+        "peak_vals": ["batch", k],
+        "probpose": ["batch", k, 3],
+        "probpose_eoks": ["batch", 1],
+    }
     for o in proto.graph.output:
         assert o.type.tensor_type.elem_type == onnx.TensorProto.FLOAT
     # No data-dependent ops in the graph.
@@ -95,6 +100,10 @@ def test_graph_layout_and_parity(tmp_path):
     assert np.isfinite(got["peaks_px"]).all()
     assert np.median(err) < 1e-3 and err.max() < 1e-2
     np.testing.assert_allclose(got["peak_vals"], ref["peak_vals"].numpy(), atol=1e-4)
+    np.testing.assert_allclose(got["probpose"], ref["probpose"].numpy(), atol=1e-3)
+    np.testing.assert_allclose(
+        got["probpose_eoks"], ref["probpose_eoks"].numpy(), atol=1e-3
+    )
     # The graph's peaks are the PyTorch path's window soft-argmax peaks.
     pt_peaks, pt_vals = find_global_peaks(
         cms, threshold=-1e9, refinement="window_soft_argmax"
@@ -165,7 +174,7 @@ def test_cli_and_metadata(tmp_path, minimal_instance_centered_instance_ckpt):
     run_dir = tmp_path / "run"
     shutil.copytree(minimal_instance_centered_instance_ckpt, run_dir)
     cfg = OmegaConf.load(run_dir / "training_config.yaml")
-    cfg.model_config.head_configs.centered_instance.confmaps.cosine_head = True
+    cfg.model_config.head_configs.centered_instance.confmaps.probpose_head = True
     OmegaConf.save(cfg, run_dir / "training_config.yaml")
     lm = LightningModel.get_lightning_model_from_config(cfg).eval()
     torch.save(
@@ -182,7 +191,7 @@ def test_cli_and_metadata(tmp_path, minimal_instance_centered_instance_ckpt):
     res = run("--peak-refinement", "window_soft_argmax", "--soft-argmax-beta", "6")
     assert res.exit_code == 0, res.output
     proto = onnx.load((tmp_path / "out" / "model.onnx").as_posix())
-    assert [o.name for o in proto.graph.output] == ["peaks_px", "peak_vals"]
+    assert [o.name for o in proto.graph.output] == ["peaks_px", "peak_vals", "probpose"]
     k = len(cfg.model_config.head_configs.centered_instance.confmaps.part_names)
     assert _dims(proto.graph.output[0]) == ["batch", k, 2]
     assert proto.graph.input[0].type.tensor_type.elem_type == onnx.TensorProto.FLOAT
@@ -192,7 +201,7 @@ def test_cli_and_metadata(tmp_path, minimal_instance_centered_instance_ckpt):
     assert meta.peak_graph["window"] == 5 and meta.peak_graph["beta"] == 6.0
     assert json.loads((tmp_path / "out" / "export_metadata.json").read_text())[
         "peak_graph"
-    ]["outputs"] == ["peaks_px", "peak_vals"]
+    ]["outputs"] == ["peaks_px", "peak_vals", "probpose"]
 
     # Off by default: the standard graph, unchanged.
     shutil.rmtree(tmp_path / "out")

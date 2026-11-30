@@ -15,9 +15,11 @@ from sleap_nn.export.wrappers.base import (
 )
 from sleap_nn.inference.ops.peaks import window_soft_argmax_refinement
 
-#: Output names, in graph order.
+#: Output names, in graph order (the ProbPose ones only with that head).
 PEAKS_OUTPUT = "peaks_px"
 VALUES_OUTPUT = "peak_vals"
+PROBPOSE_OUTPUT = "probpose"
+EOKS_OUTPUT = "probpose_eoks"
 PROMPT_INPUT = "prompt_maps"
 
 
@@ -37,9 +39,13 @@ class RefinedPeaksONNXWrapper(BaseExportWrapper):
       (:func:`~sleap_nn.inference.ops.peaks.window_soft_argmax_refinement`), in crop
       pixels (times the output stride, divided by the input scale).
     - ``peak_vals`` ``(batch, K)``: each node's maximum confidence-map value.
+    - ``probpose`` ``(batch, K, 3)``: sigmoid of a ProbPose head (in crop,
+      labelled, outside the crop), only with that head.
+    - ``probpose_eoks`` ``(batch, 1)``: sigmoid of its expected-OKS output, only
+      with that head.
 
-    No threshold is applied in the graph: a peak-value threshold is the caller's
-    to apply. The peak
+    No threshold is applied in the graph: neither a peak-value threshold nor the
+    ProbPose ``probpose_threshold``; both are the caller's to apply. The peak
     search is a plain global argmax (no ``nonzero``, no data-dependent control
     flow). The model stays under ``model.`` so its backbone's nodes carry a
     ``backbone/`` scope (what the fp16 typed graph reduces).
@@ -75,6 +81,9 @@ class RefinedPeaksONNXWrapper(BaseExportWrapper):
         self.window = int(window)
         self.beta = float(beta)
         self.prompt_channels = int(prompt_channels)
+        probpose = getattr(model, "probpose_head", None)
+        self.has_probpose = probpose is not None
+        self.has_eoks = bool(self.has_probpose and probpose.predict_eoks)
 
     @property
     def input_names(self) -> List[str]:
@@ -84,13 +93,23 @@ class RefinedPeaksONNXWrapper(BaseExportWrapper):
     @property
     def output_names(self) -> List[str]:
         """Graph output names, in order."""
-        return [PEAKS_OUTPUT, VALUES_OUTPUT]
+        names = [PEAKS_OUTPUT, VALUES_OUTPUT]
+        if self.has_probpose:
+            names.append(PROBPOSE_OUTPUT)
+        if self.has_eoks:
+            names.append(EOKS_OUTPUT)
+        return names
 
     @property
     def output_shapes(self) -> Dict[str, List[Union[int, str]]]:
         """Each output's shape: ``"batch"`` then its static dimensions."""
         k = self.n_nodes
-        return {PEAKS_OUTPUT: ["batch", k, 2], VALUES_OUTPUT: ["batch", k]}
+        shapes = {PEAKS_OUTPUT: ["batch", k, 2], VALUES_OUTPUT: ["batch", k]}
+        if self.has_probpose:
+            shapes[PROBPOSE_OUTPUT] = ["batch", k, 3]
+        if self.has_eoks:
+            shapes[EOKS_OUTPUT] = ["batch", 1]
+        return shapes
 
     def forward(
         self, image: torch.Tensor, prompt_maps: Optional[torch.Tensor] = None
@@ -119,10 +138,19 @@ class RefinedPeaksONNXWrapper(BaseExportWrapper):
         )
         scale = self.output_stride / self.input_scale
         # Reshapes with the constant node count keep K static in the graph.
-        return {
+        result = {
             PEAKS_OUTPUT: (refined * scale).reshape(-1, k, 2),
             VALUES_OUTPUT: values.reshape(-1, k),
         }
+        if self.has_probpose:
+            result[PROBPOSE_OUTPUT] = torch.sigmoid(
+                out["ProbPoseHead"].float()
+            ).reshape(-1, k, 3)
+        if self.has_eoks:
+            result[EOKS_OUTPUT] = torch.sigmoid(out["ProbPoseEOKS"].float()).reshape(
+                -1, 1
+            )
+        return result
 
 
 def pin_output_dims(
