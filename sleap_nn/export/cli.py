@@ -556,9 +556,7 @@ def export(
                 if torch_model.probpose_head.predict_eoks:
                     head_names.append("ProbPoseEOKS")
             if prompt_channels > 0:
-                wrapper = PromptedNetworkONNXWrapper(
-                    torch_model, head_names=head_names
-                )
+                wrapper = PromptedNetworkONNXWrapper(torch_model, head_names=head_names)
                 metadata_prompt_channels = prompt_channels
                 metadata_prompt_sigma = float(
                     getattr(backbone_mod, "prompt_sigma", 16.0) or 16.0
