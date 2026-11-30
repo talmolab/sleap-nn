@@ -194,7 +194,31 @@ without `optimizer.weight_decay`, SPDAdamW warns and trains as AdamW.
 
 Every option above exports to ONNX (tested against onnxruntime at opset 17). A
 model with spatial prompts exports a two-input graph (`image`, `prompt_maps`) with
-`--network-only`. TensorRT engines of these options are not tested in CI.
+`--network-only`.
+
+### Refined-peaks graph
+
+`sleap-nn export <centered_instance dir> --peak-refinement window_soft_argmax`
+exports a graph that finds and refines the peaks itself, for runtimes that
+cannot run the Python peak finder:
+
+- inputs, `float32`, dynamic batch on every input, static height and width:
+  `image` `(batch, C, H, W)` in `[0, 255]` (scaled in the graph), and, for a
+  model with spatial prompts, `prompt_maps` `(batch, prompt_channels, H, W)`
+  drawn by the caller;
+- outputs, `float32`: `peaks_px` `(batch, nodes, 2)`, each node's global
+  confidence-map maximum refined by a window soft-argmax
+  (`--soft-argmax-window`, default 5; `--soft-argmax-beta`, default 8), in crop
+  pixels; `peak_vals` `(batch, nodes)`, each node's maximum value.
+
+**No threshold is applied in the graph**: drop peaks below your peak threshold
+yourself. The node count is static and the graph has no data-dependent ops.
+`export_metadata.json` records the layout under `peak_graph` (refinement,
+window, beta, stride, inputs, outputs, `thresholds_applied: false`). `--nodes` /
+`--node-prefix` slice the model first. `--opt-batch-size` / `--max-batch-size`
+shape the TensorRT profile of every input.
+
+TensorRT engines of these graphs are not tested in CI.
 
 ## Upgrading configs written for earlier versions of these options
 

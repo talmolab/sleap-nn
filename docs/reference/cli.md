@@ -513,6 +513,8 @@ sleap-nn export MODEL_PATH [MODEL_PATH_2] [-o OUTPUT_DIR] [OPTIONS]
 | `--format` | `-f` | Export format | `onnx`, `tensorrt`, `both`, `safetensors` | `onnx` |
 | `--precision` | | TensorRT precision | `fp32`, `fp16`, `tf32`, `bf16` | `fp16` |
 | `--max-instances` | | Max instances per frame | `INT` | `20` |
+| `--peak-refinement` | | **Experimental**, `centered_instance` (not `--network-only`): `window_soft_argmax` exports a float32 graph that refines each node's peak in the graph (`peaks_px`, `peak_vals`; no threshold applied). See [Refined-peaks graph](../guides/topdown-pose-options.md#refined-peaks-graph) | `none`, `window_soft_argmax` | `none` |
+| `--soft-argmax-window` / `--soft-argmax-beta` | | Its window side and inverse temperature | `INT` / `FLOAT` | `5` / `8.0` |
 | `--max-batch-size` | | Max batch size | `INT` | `8` |
 | `--opt-batch-size` | | TensorRT: batch the engine's kernels are tuned for (profile `opt`; for throughput, the batch you run); ignored for `--format onnx` (noted in the metadata). Unset, the engine is tuned for batch 1 | `INT` | unset |
 | `--strongly-typed` | | **Experimental.** TensorRT 10.x: build fp16 / bf16 strongly typed, with the precision in the graph, as TensorRT 11 always does (see [Precision](../guides/export.md#tensorrt-precision)) | Flag | `false` |
