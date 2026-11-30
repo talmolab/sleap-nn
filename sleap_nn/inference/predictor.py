@@ -1227,6 +1227,23 @@ def _refuse_network_only_export_dir(export_dir: Path, metadata_path: Path) -> No
         )
 
 
+def _refuse_refined_peaks_export(export_dir: Path, metadata: Any) -> None:
+    """Refuse a refined-peaks graph (``sleap-nn export --peak-refinement``).
+
+    Its outputs (``peaks_px``, ``peak_vals``, ProbPose) and inputs (``float32``
+    images, ``prompt_maps``) differ from the standard graph the export layers
+    read, and it applies no thresholds; the runtime does not consume it yet.
+    """
+    if getattr(metadata, "peak_graph", None) is None:
+        return
+    raise ValueError(
+        f"{export_dir} holds a refined-peaks graph (`sleap-nn export "
+        "--peak-refinement`), which `sleap-nn predict` / `track` and the "
+        "Predictor API do not run yet: use it from your own runtime. To predict "
+        "with sleap-nn, export the model again without --peak-refinement."
+    )
+
+
 def _build_export_backend(runtime: str, model_path: Path, device: str):
     """Construct the right ``ModelBackend`` for an exported model file."""
     if runtime == "onnx":
@@ -2166,6 +2183,7 @@ class Predictor:
             )
         _refuse_network_only_export_dir(export_dir, metadata_path)
         metadata = ExportMetadata.load(metadata_path)
+        _refuse_refined_peaks_export(export_dir, metadata)
 
         runtime, model_path = _resolve_export_runtime(export_dir, runtime, device)
         backend = _build_export_backend(runtime, model_path, device)

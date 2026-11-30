@@ -949,6 +949,10 @@ def export(
             training_config_hash = ""
             training_config_text = None
 
+        # A refined-peaks graph applies no peak threshold: record none.
+        metadata_peak_threshold = (
+            None if metadata_peak_graph is not None else peak_threshold
+        )
         metadata = build_base_metadata(
             export_format="onnx",
             model_type=model_type,
@@ -973,7 +977,7 @@ def export(
             normalization=metadata_normalization,
             n_classes=metadata_n_classes,
             class_names=metadata_class_names,
-            peak_threshold=peak_threshold,
+            peak_threshold=metadata_peak_threshold,
             anchor_part=resolve_anchor_part(cfg, model_type),
             embedding_dim=metadata_embedding_dim,
             normalize=metadata_normalize,
@@ -1095,7 +1099,7 @@ def export(
                 normalization=metadata_normalization,
                 n_classes=metadata_n_classes,
                 class_names=metadata_class_names,
-                peak_threshold=peak_threshold,
+                peak_threshold=metadata_peak_threshold,
                 anchor_part=resolve_anchor_part(cfg, model_type),
                 embedding_dim=metadata_embedding_dim,
                 normalize=metadata_normalize,

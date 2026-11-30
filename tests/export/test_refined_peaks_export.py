@@ -198,20 +198,26 @@ def test_cli_and_metadata(tmp_path, minimal_instance_centered_instance_ckpt):
     meta = ExportMetadata.load(tmp_path / "out" / "export_metadata.json")
     assert meta.input_dtype == "float32"
     assert meta.peak_graph["thresholds_applied"] is False
+    # No peak threshold is recorded for a graph that applies none.
+    assert meta.peak_threshold is None
     assert meta.peak_graph["window"] == 5 and meta.peak_graph["beta"] == 6.0
     assert json.loads((tmp_path / "out" / "export_metadata.json").read_text())[
         "peak_graph"
     ]["outputs"] == ["peaks_px", "peak_vals", "probpose"]
+
+    # The runtime refuses the bundle up front instead of failing on its outputs.
+    from sleap_nn.inference.predictor import Predictor
+
+    with pytest.raises(ValueError, match="refined-peaks graph"):
+        Predictor.from_export_dir(tmp_path / "out", device="cpu")
 
     # Off by default: the standard graph, unchanged.
     shutil.rmtree(tmp_path / "out")
     assert run().exit_code == 0
     proto = onnx.load((tmp_path / "out" / "model.onnx").as_posix())
     assert [o.name for o in proto.graph.output] == ["peaks", "peak_vals"]
-    assert (
-        ExportMetadata.load(tmp_path / "out" / "export_metadata.json").peak_graph
-        is None
-    )
+    standard = ExportMetadata.load(tmp_path / "out" / "export_metadata.json")
+    assert standard.peak_graph is None and standard.peak_threshold is not None
 
     res = run("--peak-refinement", "window_soft_argmax", "--network-only")
     assert res.exit_code != 0 and "--network-only" in res.output
