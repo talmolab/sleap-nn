@@ -84,6 +84,7 @@ def test_off_or_missed_draws_change_nothing(tmp_path):
 
 
 def test_bank_loads_without_pickle(tmp_path):
+    """Pickled object arrays are rejected eagerly at construction time."""
     path = tmp_path / "evil.npz"
     np.savez(
         path,
@@ -92,13 +93,24 @@ def test_bank_loads_without_pickle(tmp_path):
         patch_shapes=np.ones((1, 3), dtype=np.int32),
         rel_wh=np.ones((1, 2), dtype=np.float32),
     )
-    aug = HardFixtureCopyPaste(str(path), p=1.0)
     with pytest.raises(ValueError, match="allow_pickle"):
-        aug(
-            torch.zeros(3, 32, 32, dtype=torch.uint8),
-            None,
-            rng=np.random.default_rng(0),
-        )
+        HardFixtureCopyPaste(str(path), p=1.0)
+
+    # Structured arrays containing an object field are also rejected eagerly.
+    struct_path = tmp_path / "evil_struct.npz"
+    np.savez(
+        struct_path,
+        noise_tiles=np.zeros(1, dtype=np.dtype([("x", "f4"), ("o", "O")])),
+        rms=np.ones(1, dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="object dtype"):
+        DHFNoiseInjection(str(struct_path), p=1.0)
+
+    # A plain .npy file (not an .npz archive) is rejected with a clear error.
+    npy_path = tmp_path / "plain.npy"
+    np.save(npy_path, np.zeros(4, dtype=np.float32))
+    with pytest.raises(ValueError, match="readable .npz"):
+        DHFNoiseInjection(str(npy_path), p=1.0)
 
 
 def test_soft_mask_is_opaque_inside_and_zero_at_corners():

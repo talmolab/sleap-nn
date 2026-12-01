@@ -191,3 +191,38 @@ def test_model_trainer_scrubs_wandb_api_key_when_use_wandb_false(
         assert "plaintext-secret-must-not-leak" not in text
         loaded = OmegaConf.load(run_dir / fname)
         assert loaded.trainer_config.wandb.api_key == ""
+
+
+def test_model_trainer_resolves_interpolations_and_scrubs_secret_on_save(
+    config, minimal_instance, tmp_path, monkeypatch
+):
+    """Saved configs resolve non-secret interpolations while scrubbing secret ones."""
+    from sleap_nn.config.utils import load_saved_config
+
+    monkeypatch.setenv("SLEAP_TEST_WANDB_SECRET", "env-secret-must-not-leak")
+    cfg = config.copy()
+    cfg.data_config.train_labels_path = [minimal_instance]
+    cfg.data_config.val_labels_path = [minimal_instance]
+    cfg.trainer_config.max_epochs = 1
+    cfg.trainer_config.train_steps_per_epoch = 1
+    cfg.trainer_config.seed = 42
+    cfg.description = "seed=${trainer_config.seed}"
+    cfg.trainer_config.use_wandb = False
+    cfg.trainer_config.wandb.api_key = "${oc.env:SLEAP_TEST_WANDB_SECRET}"
+    cfg.trainer_config.ckpt_dir = str(tmp_path)
+    cfg.trainer_config.run_name = "interp_resolve_test"
+    cfg.trainer_config.save_ckpt = True
+    cfg.trainer_config.trainer_accelerator = "cpu"
+    cfg.trainer_config.trainer_devices = 1
+
+    trainer = ModelTrainer.get_model_trainer_from_config(cfg)
+    trainer.train()
+
+    run_dir = Path(tmp_path) / "interp_resolve_test"
+    for fname in ("initial_config.yaml", "training_config.yaml"):
+        text = (run_dir / fname).read_text()
+        assert "env-secret-must-not-leak" not in text
+        assert "${" not in text
+        loaded = load_saved_config(run_dir / fname)
+        assert loaded.description == "seed=42"
+        assert loaded.trainer_config.wandb.api_key == ""

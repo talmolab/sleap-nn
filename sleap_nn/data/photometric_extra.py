@@ -43,12 +43,29 @@ _DHF_BANK_CACHE = {}
 DHF_BANK_ARRAYS = ("noise_tiles", "rms")
 
 
+def _read_npz_member_dtype(zf, name: str) -> np.dtype:
+    """Read an ``.npz`` member's ``.npy`` header dtype without loading its data."""
+    names = set(zf.namelist())
+    member = f"{name}.npy" if f"{name}.npy" in names else name
+    with zf.open(member) as fp:
+        version = np.lib.format.read_magic(fp)
+        if version == (1, 0):
+            _, _, dtype = np.lib.format.read_array_header_1_0(fp)
+        elif version in ((2, 0), (3, 0)):
+            _, _, dtype = np.lib.format.read_array_header_2_0(fp)
+        else:
+            raise ValueError(f"unsupported .npy format version {version}")
+    return dtype
+
+
 def validate_npz_bank(path, arrays, what: str) -> None:
     """Check that ``path`` is a readable ``.npz`` holding ``arrays`` (no pickle).
 
     Banks are loaded lazily, in each data-loader worker, at their first use;
     this check runs when the augmentation is built so a wrong path or layout
-    fails at once, in the main process, with a clear message.
+    fails at once, in the main process, with a clear message. Only each
+    required array's ``.npy`` header is inspected, so pickled object-dtype
+    arrays are rejected up front without loading the bank's data into memory.
 
     Args:
         path: The bank's path.
@@ -63,16 +80,31 @@ def validate_npz_bank(path, arrays, what: str) -> None:
 
     if not Path(str(path)).is_file():
         raise FileNotFoundError(f"{what}: no such file {path!r}.")
+    missing: list = []
+    object_array: Optional[str] = None
     try:
         with np.load(str(path), allow_pickle=False) as data:
-            files = set(getattr(data, "files", ()))
+            if not hasattr(data, "zip") or not hasattr(data, "files"):
+                raise ValueError("not an .npz archive")
+            files = set(data.files)
+            missing = [a for a in arrays if a not in files]
+            if not missing:
+                for a in arrays:
+                    dtype = _read_npz_member_dtype(data.zip, a)
+                    if dtype.hasobject:
+                        object_array = a
+                        break
     except Exception as e:
         raise ValueError(f"{what}: {path!r} is not a readable .npz file ({e}).") from e
-    missing = [a for a in arrays if a not in files]
     if missing:
         raise ValueError(
             f"{what}: {path!r} lacks the array(s) {missing}; it must hold "
             f"{list(arrays)}."
+        )
+    if object_array is not None:
+        raise ValueError(
+            f"{what}: {path!r} array {object_array!r} has object dtype "
+            "(requires pickle; allow_pickle=False)."
         )
 
 

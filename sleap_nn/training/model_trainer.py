@@ -4216,6 +4216,8 @@ class ModelTrainer:
 
         if dry_run:
             # The run's two config files, written where the real run writes them.
+            # `config_to_save` scrubs secrets before `resolve=True` expands any
+            # remaining interpolations so `load_saved_config` can read them back.
             OmegaConf.save(
                 config_to_save(
                     skeleton_pool.config_for_saving(
@@ -4223,6 +4225,7 @@ class ModelTrainer:
                     )
                 ),
                 (dry_run_dir / "initial_config.yaml").as_posix(),
+                resolve=True,
             )
             OmegaConf.save(
                 config_to_save(
@@ -4231,6 +4234,7 @@ class ModelTrainer:
                     )
                 ),
                 (dry_run_dir / "training_config.yaml").as_posix(),
+                resolve=True,
             )
             _backbone = getattr(
                 getattr(self.lightning_model, "model", None), "backbone", None
@@ -4258,6 +4262,7 @@ class ModelTrainer:
                     )
                 ),
                 (Path(ckpt_path) / "initial_config.yaml").as_posix(),
+                resolve=True,
             )
 
             if self.config.trainer_config.use_wandb:
@@ -4310,6 +4315,7 @@ class ModelTrainer:
                     )
                 ),
                 (run_ckpt_dir / "training_config.yaml").as_posix(),
+                resolve=True,
             )
             _backbone = getattr(
                 getattr(self.lightning_model, "model", None), "backbone", None

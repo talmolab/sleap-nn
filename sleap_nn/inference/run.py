@@ -625,7 +625,7 @@ def _build_predictor(
         _model_types = []
         for _mp in model_paths:
             try:
-                _cfg, _ = _load_training_config(resolve_model_dir(_mp))
+                _cfg, _ = _load_training_config(resolve_model_dir(_mp), warn=False)
                 _model_types.append(get_model_type_from_cfg(config=_cfg))
             except Exception:  # noqa: BLE001 - only used to detect the embedding case
                 _model_types.append(None)

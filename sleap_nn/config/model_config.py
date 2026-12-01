@@ -1414,12 +1414,13 @@ def check_unsupported_detr_keys(leaf, quiet: bool = True):
     return check_unsupported_keys(leaf, _DETR_LEAF, quiet=quiet)
 
 
-def check_unsupported_saved_keys(cfg, drop: bool = False):
+def check_unsupported_saved_keys(cfg, drop: bool = False, quiet: bool = False):
     """:func:`check_unsupported_keys` on every path of a full saved config.
 
     Args:
         cfg: A full training config (``DictConfig``).
         drop: Remove the keys found (in place).
+        quiet: Do not log the warning for keys found (only refuse).
 
     Returns:
         The full paths of the keys found.
@@ -1429,7 +1430,7 @@ def check_unsupported_saved_keys(cfg, drop: bool = False):
     found = []
     for where in UNSUPPORTED_SAVED_KEYS:
         node = OmegaConf.select(cfg, where, default=None)
-        found += check_unsupported_keys(node, where, drop=drop)
+        found += check_unsupported_keys(node, where, drop=drop, quiet=quiet)
     return found
 
 

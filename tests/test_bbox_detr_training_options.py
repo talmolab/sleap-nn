@@ -977,6 +977,45 @@ def test_unknown_saved_detector_keys_warn_at_inference(tmp_path):
     assert "IGNORED" in text
 
 
+def test_predictor_load_warns_once_for_unsupported_and_unknown_keys(
+    tiny_backbone, tmp_path
+):
+    """``Predictor.from_model_paths`` logs config-key warnings once per model."""
+    import lightning as L
+    from loguru import logger
+
+    from sleap_nn.config.training_job_config import verify_training_cfg
+    from sleap_nn.inference.predictor import Predictor
+    from sleap_nn.training.lightning_modules import LightningModel
+
+    saved = _shipped_like_config()
+    saved.data_config.preprocessing.max_height = 64
+    saved.data_config.preprocessing.max_width = 64
+    cfg = verify_training_cfg(saved)
+    module = LightningModel.get_lightning_model_from_config(cfg).eval()
+
+    run = tmp_path / "run_warn_once"
+    run.mkdir()
+    saved.model_config.head_configs.bbox_detr.detr.some_future_option = True
+    OmegaConf.save(saved, run / "training_config.yaml")
+    torch.save(
+        {"state_dict": module.state_dict(), "pytorch-lightning_version": L.__version__},
+        run / "best.ckpt",
+    )
+
+    messages = []
+    handler = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        Predictor.from_model_paths([str(run)], device="cpu")
+    finally:
+        logger.remove(handler)
+
+    unsupported_logs = [m for m in messages if "egss_loss_coef" in m]
+    unknown_logs = [m for m in messages if "some_future_option" in m]
+    assert len(unsupported_logs) == 1, unsupported_logs
+    assert len(unknown_logs) == 1, unknown_logs
+
+
 def test_shipped_detector_options_export_through_the_cli_and_typed_graph(
     tiny_backbone, tmp_path
 ):
