@@ -635,6 +635,18 @@ class UnifiedVizCallback(Callback):
         # WandB config
         self.log_wandb = log_wandb
         self.wandb_modes = wandb_modes or ["direct"]
+        # Box and mask overlays are per-node views; a centroid model only predicts
+        # one center point per instance, so skip them there.
+        if model_type == "centroid":
+            per_node_modes = [m for m in self.wandb_modes if m in ("boxes", "masks")]
+            if per_node_modes:
+                logger.warning(
+                    f"Skipping wandb viz modes {per_node_modes} for the centroid "
+                    "model: they are per-node visualizations."
+                )
+                self.wandb_modes = [
+                    m for m in self.wandb_modes if m not in per_node_modes
+                ] or ["direct"]
         self.wandb_box_size = wandb_box_size
         self.wandb_confmap_threshold = wandb_confmap_threshold
         self.log_wandb_table = log_wandb_table

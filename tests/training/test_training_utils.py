@@ -628,3 +628,50 @@ class TestWandBRenderer:
             assert 0 in class_labels
             assert class_labels[0] == "background"
             assert class_labels[1] == "node_0"
+
+    @pytest.mark.parametrize("mode", ["boxes", "masks"])
+    def test_render_keeps_uint8_image_pixels(self, mode):
+        """uint8 [0, 255] images are passed through instead of saturating to white."""
+        image = np.arange(64 * 64, dtype=np.uint8).reshape(64, 64, 1)
+        data = VisualizationData(
+            image=image,
+            pred_confmaps=np.random.rand(32, 32, 2).astype(np.float32),
+            pred_peaks=np.random.rand(1, 2, 2).astype(np.float32) * 64,
+            pred_peak_values=np.random.rand(1, 2).astype(np.float32),
+            gt_instances=np.random.rand(1, 2, 2).astype(np.float32) * 64,
+            node_names=["head", "tail"],
+        )
+
+        mock_wandb = MagicMock()
+        renderer = WandBRenderer(mode=mode, min_size=1)
+
+        with patch.dict("sys.modules", {"wandb": mock_wandb}):
+            renderer.render(data)
+
+        rendered = mock_wandb.Image.call_args[0][0]
+        np.testing.assert_array_equal(rendered, image[..., 0])
+
+    @pytest.mark.parametrize("mode", ["boxes", "masks"])
+    def test_render_scales_float_0_255_image(self, mode):
+        """Float images in [0, 255] are rescaled, not clipped to a blank image."""
+        image = np.linspace(0, 255, 64 * 64, dtype=np.float32).reshape(64, 64, 1)
+        data = VisualizationData(
+            image=image,
+            pred_confmaps=np.random.rand(32, 32, 2).astype(np.float32),
+            pred_peaks=np.random.rand(1, 2, 2).astype(np.float32) * 64,
+            pred_peak_values=np.random.rand(1, 2).astype(np.float32),
+            gt_instances=np.random.rand(1, 2, 2).astype(np.float32) * 64,
+            node_names=["head", "tail"],
+        )
+
+        mock_wandb = MagicMock()
+        renderer = WandBRenderer(mode=mode, min_size=1)
+
+        with patch.dict("sys.modules", {"wandb": mock_wandb}):
+            renderer.render(data)
+
+        rendered = mock_wandb.Image.call_args[0][0]
+        assert rendered.dtype == np.uint8
+        assert rendered.min() == 0
+        assert rendered.max() == 255
+        assert len(np.unique(rendered)) > 200
