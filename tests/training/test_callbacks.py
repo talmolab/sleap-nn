@@ -2234,6 +2234,33 @@ class TestUnifiedVizCallback:
         assert "masks" in callback._wandb_renderers
         assert len(callback._wandb_renderers) == 3
 
+    def test_init_centroid_skips_per_node_wandb_modes(
+        self, mock_model_trainer, mock_dataset
+    ):
+        """Centroid models don't create the per-node box/mask wandb renderers."""
+        callback = UnifiedVizCallback(
+            model_trainer=mock_model_trainer,
+            train_dataset=mock_dataset,
+            val_dataset=mock_dataset,
+            model_type="centroid",
+            log_wandb=True,
+            wandb_modes=["direct", "boxes", "masks"],
+        )
+
+        assert callback.wandb_modes == ["direct"]
+        assert list(callback._wandb_renderers) == ["direct"]
+
+        callback = UnifiedVizCallback(
+            model_trainer=mock_model_trainer,
+            train_dataset=mock_dataset,
+            val_dataset=mock_dataset,
+            model_type="centroid",
+            log_wandb=True,
+            wandb_modes=["boxes"],
+        )
+
+        assert list(callback._wandb_renderers) == ["direct"]
+
     def test_init_custom_wandb_params(self, mock_model_trainer, mock_dataset):
         """Applies custom wandb parameters to renderers."""
         callback = UnifiedVizCallback(

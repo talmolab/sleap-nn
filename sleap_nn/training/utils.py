@@ -155,6 +155,23 @@ def plot_img(
     return fig
 
 
+def _image_to_uint8(img: np.ndarray) -> np.ndarray:
+    """Convert an image to uint8 for wandb, scaling it the same way as `plot_img`.
+
+    Images that are already uint8 are returned as-is. Float images in [0, 1] are
+    scaled by 255; any other range is min-max normalized first.
+    """
+    img = np.asarray(img)
+    if img.dtype == np.uint8:
+        return img
+    img = img.astype(np.float32)
+    img_min = img.min()
+    img_max = img.max()
+    if img_min < 0.0 or img_max > 1.0:
+        img = (img - img_min) / max(img_max - img_min, 1e-8)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
 def plot_confmaps(confmaps: np.ndarray, output_scale: float = 1.0):
     """Plot confidence maps reduced over channels.
 
@@ -401,7 +418,7 @@ class VisualizationData:
     data to be rendered to different output targets (matplotlib, wandb, etc.).
 
     Attributes:
-        image: Input image as (H, W, C) numpy array, normalized to [0, 1].
+        image: Input image as (H, W, C) numpy array (uint8 or float).
         pred_confmaps: Predicted confidence maps as (H, W, nodes) array, values in [0, 1].
         pred_peaks: Predicted keypoints as (instances, nodes, 2) or (nodes, 2) array.
         pred_peak_values: Confidence values as (instances, nodes) or (nodes,) array.
@@ -812,7 +829,7 @@ class WandBRenderer:
             class_labels = {i: f"node_{i}" for i in range(data.pred_peaks.shape[-2])}
 
         # Convert image to uint8
-        img_uint8 = (np.clip(data.image, 0, 1) * 255).astype(np.uint8)
+        img_uint8 = _image_to_uint8(data.image)
         # Handle single-channel images: squeeze (H, W, 1) -> (H, W)
         if img_uint8.ndim == 3 and img_uint8.shape[2] == 1:
             img_uint8 = img_uint8.squeeze(axis=2)
@@ -958,7 +975,7 @@ class WandBRenderer:
         argmax_map[max_vals < self.confmap_threshold] = 0  # Background
 
         # Convert image to uint8
-        img_uint8 = (np.clip(data.image, 0, 1) * 255).astype(np.uint8)
+        img_uint8 = _image_to_uint8(data.image)
         # Handle single-channel images: (H, W, 1) -> (H, W)
         if img_uint8.ndim == 3 and img_uint8.shape[2] == 1:
             img_uint8 = img_uint8.squeeze(axis=2)
