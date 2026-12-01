@@ -107,8 +107,16 @@ class LoadedAssets:
 # ─────────────────────────────────────────────────────────────────────────
 
 
-def _load_training_config(ckpt_dir: str) -> tuple["DictConfig", bool]:
+def _load_training_config(
+    ckpt_dir: str, *, warn: bool = True
+) -> tuple["DictConfig", bool]:
     """Load ``training_config.{yaml,json}``.
+
+    Args:
+        ckpt_dir: Model directory containing ``training_config.{yaml,json}``.
+        warn: Emit warnings for ignored/unknown saved config keys. Pass
+            ``False`` for preliminary model-type probes that will be followed
+            by a full model load, so warnings are logged once per model.
 
     Returns:
         ``(config, is_legacy)`` where *is_legacy* is ``True`` for
@@ -124,17 +132,18 @@ def _load_training_config(ckpt_dir: str) -> tuple["DictConfig", bool]:
 
         config = load_saved_config(p / "training_config.yaml")
         # Options of other builds: ignored when off, refused when on.
-        check_unsupported_saved_keys(config)
+        check_unsupported_saved_keys(config, quiet=not warn)
         # Prompt / oriented-crop options need their node lists.
         check_spatial_crop_options(config)
-        unknown = unknown_saved_keys(config)
-        if unknown:
-            logger.warning(
-                f"{p / 'training_config.yaml'} has options this version of sleap-nn "
-                f"does not know: {unknown}. They are IGNORED; if the model was "
-                "trained with any of them on, its predictions here will differ. "
-                "Use the sleap-nn version that trained it, or remove the keys."
-            )
+        if warn:
+            unknown = unknown_saved_keys(config)
+            if unknown:
+                logger.warning(
+                    f"{p / 'training_config.yaml'} has options this version of sleap-nn "
+                    f"does not know: {unknown}. They are IGNORED; if the model was "
+                    "trained with any of them on, its predictions here will differ. "
+                    "Use the sleap-nn version that trained it, or remove the keys."
+                )
         return config, False
     if (p / "training_config.json").exists():
         return (
@@ -1793,7 +1802,7 @@ def load_model_assets(
     model_types: List[str] = []
     configs: List[Any] = []
     for mp in model_paths:
-        cfg, _ = _load_training_config(mp)
+        cfg, _ = _load_training_config(mp, warn=False)
         configs.append(cfg)
         model_types.append(get_model_type_from_cfg(config=cfg))
 

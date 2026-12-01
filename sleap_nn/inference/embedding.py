@@ -392,7 +392,7 @@ def _embed_detections(
         device = "cpu"
 
     model_dir = resolve_model_dir(model_dir)
-    config, _ = _load_training_config(model_dir)
+    config, _ = _load_training_config(model_dir, warn=False)
 
     # Build the native Predictor; its layer is the EmbeddingLayer (mask/pose-driven,
     # single-stage). The forward goes through this layer so it matches training.

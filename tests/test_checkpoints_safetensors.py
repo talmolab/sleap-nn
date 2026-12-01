@@ -24,6 +24,8 @@ from sleap_nn.config.get_config import get_trainer_config
 from sleap_nn.config.model_config import (
     BackboneConfig,
     BBoxDetrConfig,
+    CenteredInstanceConfMapsConfig,
+    CenteredInstanceConfig,
     DetrHeadConfig,
     Dinov2WindowedConfig,
     EmbeddingConfig,
@@ -50,6 +52,7 @@ from sleap_nn.training.lightning_modules import (
     BBoxDetrLightningModule,
     EmbeddingLightningModule,
     SingleInstanceLightningModule,
+    TopDownCenteredInstanceLightningModule,
 )
 from sleap_nn.training.model_trainer import ModelTrainer
 from sleap_nn.training.weight_transfer import CHECKPOINT_HEADS_KEY, init_from_checkpoint
@@ -206,6 +209,92 @@ class TestSafetensorsPrimitives:
         assert meta["sleap_nn_heads"] == [
             {"name": "SingleInstanceConfmapsHead", "channel_names": ["a", "b"]}
         ]
+
+    def test_prepare_drops_chain_loss_and_trace_head_keys(self):
+        """Training-only chain_losses.* and *.trace_head.* keys are stripped."""
+        sd = {
+            "model.backbone.w": torch.ones(2, 2),
+            "chain_losses.trace_head.conv.weight": torch.zeros(1, 4, 1, 1),
+            "chain_losses.trace_head.conv.bias": torch.zeros(1),
+            "chain_losses.extra": torch.ones(1),
+            "legacy_losses.trace_head.conv.weight": torch.zeros(1, 4, 1, 1),
+            "legacy_losses.trace_head.conv.bias": torch.zeros(1),
+        }
+        prepared = prepare_state_dict_for_safetensors(sd)
+        assert list(prepared.keys()) == ["model.backbone.w"]
+
+    def test_export_safetensors_strips_trace_head_and_reloads_strictly(
+        self, tmp_path, monkeypatch
+    ):
+        """Exporting a ckpt with chain/trace aux keys reloads strictly via Predictor."""
+        src_dir = tmp_path / "src_pose"
+        src_dir.mkdir()
+        cfg = _make_cfg(
+            BackboneConfig(
+                unet=UNetConfig(
+                    in_channels=1,
+                    filters=8,
+                    max_stride=8,
+                    output_stride=2,
+                )
+            ),
+            HeadConfig(
+                centered_instance=CenteredInstanceConfig(
+                    confmaps=CenteredInstanceConfMapsConfig(
+                        part_names=["a", "b"], anchor_part="a", output_stride=2
+                    )
+                )
+            ),
+            rgb=False,
+        )
+        cfg.data_config.skeletons = [
+            {
+                "name": "sk",
+                "nodes": [{"name": "a"}, {"name": "b"}],
+                "edges": [{"source": {"name": "a"}, "destination": {"name": "b"}}],
+                "symmetries": [],
+            }
+        ]
+        mod = TopDownCenteredInstanceLightningModule(
+            model_type="centered_instance",
+            backbone_type="unet",
+            backbone_config=cfg.model_config.backbone_config,
+            head_configs=cfg.model_config.head_configs,
+            init_weights="default",
+        ).eval()
+        x = torch.rand(1, 1, 64, 64)
+        with torch.no_grad():
+            expected = mod.model(x)["CenteredInstanceConfmapsHead"]
+
+        OmegaConf.save(cfg, (src_dir / "training_config.yaml").as_posix())
+        sd = dict(mod.state_dict())
+        sd["chain_losses.trace_head.conv.weight"] = torch.ones(1, 8, 1, 1)
+        sd["chain_losses.trace_head.conv.bias"] = torch.zeros(1)
+        sd["legacy_losses.trace_head.conv.weight"] = torch.ones(1, 8, 1, 1)
+        sd["legacy_losses.trace_head.conv.bias"] = torch.zeros(1)
+        import lightning
+
+        torch.save(
+            {
+                "state_dict": sd,
+                "pytorch-lightning_version": lightning.__version__,
+                "epoch": 1,
+                "global_step": 10,
+            },
+            (src_dir / CKPT_FILENAME).as_posix(),
+        )
+
+        out_dir = tmp_path / "out_pose_st"
+        export_safetensors(src_dir, out_dir)
+        exported_sd, _ = load_state_dict_and_metadata(out_dir / SAFETENSORS_FILENAME)
+        assert not any("trace_head" in k or "chain_losses" in k for k in exported_sd)
+
+        monkeypatch.setattr(torch, "load", _forbid_torch_load)
+        pred = Predictor.from_model_paths([out_dir.as_posix()], device="cpu")
+        loaded_mod = pred.layer.centered_instance_layer.backend.model
+        with torch.no_grad():
+            actual = loaded_mod.model(x)["CenteredInstanceConfmapsHead"]
+        torch.testing.assert_close(actual, expected)
 
     def test_resolve_weights_file_and_resolve_model_dir(self, tmp_path):
         """Directories prefer model.safetensors over best.ckpt; resolve_model_dir accepts both."""

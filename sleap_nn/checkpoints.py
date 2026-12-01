@@ -119,18 +119,27 @@ def prepare_state_dict_for_safetensors(
 ) -> Dict[str, torch.Tensor]:
     """Prepare a state dict for ``safetensors.torch.save_file``.
 
-    - Strips any legacy training-only ``distiller.*`` keys.
+    - Strips training-only keys: ``distiller.*``, ``chain_losses.*``, and any
+      non-model ``<name>.<chain-loss key>`` (e.g. ``*.trace_head.*``) from
+      older checkpoints, matching :meth:`LightningModel.on_load_checkpoint`.
     - Detaches tensors, moves them to CPU, and makes them contiguous.
     - Clones tensors that alias an earlier tensor's underlying storage so
       ``save_file`` never fails with ``Some tensors share memory``.
     """
+    from sleap_nn.training.chain_losses import CHAIN_LOSS_STATE_PREFIXES
     from sleap_nn.training.distillation import STATE_PREFIX as DISTILLER_PREFIX
+    from sleap_nn.training.lightning_modules import CHAIN_LOSSES_PREFIX
 
     out: Dict[str, torch.Tensor] = {}
     seen_storage_ptrs: set[int] = set()
 
     for key, val in state_dict.items():
-        if key.startswith(DISTILLER_PREFIX):
+        top, _, rest = key.partition(".")
+        if (
+            key.startswith(DISTILLER_PREFIX)
+            or key.startswith(CHAIN_LOSSES_PREFIX)
+            or (top != "model" and rest.startswith(CHAIN_LOSS_STATE_PREFIXES))
+        ):
             continue
         if not isinstance(val, torch.Tensor):
             raise TypeError(
