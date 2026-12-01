@@ -277,5 +277,7 @@ def test_train_with_a_teacher(
     # the teacher is not part of the student's checkpoint
     plain = LightningModel.get_lightning_model_from_config(config)
     assert set(ckpt["state_dict"]) == set(plain.state_dict())
+    log = (run / "training_log.csv").read_text().splitlines()
+    assert "train/label_loss" in log[0] and "train/teacher_loss" in log[0]
     saved = OmegaConf.load(run / "training_config.yaml")
     assert saved.trainer_config.distillation.teacher_crop_size == 128

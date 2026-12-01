@@ -2574,6 +2574,12 @@ class ModelTrainer:
                 csv_log_keys.extend(
                     [f"train/confmaps/{name}" for name in self.skeletons[0].node_names]
                 )
+            if self.model_type == "centered_instance":
+                # Knowledge distillation's two terms (`trainer_config.distillation`).
+                from sleap_nn.training.distillation import distillation_config
+
+                if distillation_config(self.config) is not None:
+                    csv_log_keys.extend(["train/label_loss", "train/teacher_loss"])
             if self.model_type == "centroid":
                 # Foreground/background confmap MSE split -- see
                 # `LightningModel._log_confmap_fg_bg_loss`. Always computed for
