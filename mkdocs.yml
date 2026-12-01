@@ -133,6 +133,7 @@ nav:
       - Pretrained Backbones: guides/pretrained-backbones.md
       - Negative Frames: guides/negative-frames.md
       - Centroid Focal Loss: guides/centroid-focal-loss.md
+      - Knowledge Distillation: guides/knowledge-distillation.md
       - Monitoring: guides/monitoring.md
       - Multi-GPU: guides/multi-gpu.md
       - Resume & Fine-Tune: guides/resume-finetune.md

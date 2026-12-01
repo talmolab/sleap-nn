@@ -1626,6 +1626,13 @@ class CenteredInstanceDataset(BaseDataset):
             spec, each instance's box (derived like a detector's ground truth) is
             resized to `crop_size` x `crop_size`, exactly as the top-down inference
             layer crops a detected box.
+        teacher_crop_size: For knowledge distillation (fixed crops only): also return
+            `"teacher_image"`, a `teacher_crop_size` x `teacher_crop_size` crop of the
+            same augmented frame around the same center, at the frame's pixel size,
+            for the teacher model (`sleap_nn.training.distillation`). It must be at
+            least `crop_size`. The pre-crop that augmentation runs on is then sized for
+            it, so the student's own crop is unchanged. `None` (default): no teacher
+            crop.
     """
 
     def __init__(
@@ -1650,6 +1657,7 @@ class CenteredInstanceDataset(BaseDataset):
         parallel_caching: bool = True,
         cache_workers: int = 0,
         bbox_crop: Optional[BBoxCropSpec] = None,
+        teacher_crop_size: Optional[int] = None,
     ) -> None:
         """Initialize class attributes."""
         super().__init__(
@@ -1672,6 +1680,18 @@ class CenteredInstanceDataset(BaseDataset):
         )
         self.labels = None
         self.crop_size = crop_size
+        if teacher_crop_size is not None:
+            if bbox_crop is not None:
+                raise ValueError(
+                    "teacher_crop_size (distillation) needs fixed-size crops, not "
+                    "box-scaled ones."
+                )
+            if teacher_crop_size < crop_size:
+                raise ValueError(
+                    f"teacher_crop_size ({teacher_crop_size}) is smaller than "
+                    f"crop_size ({crop_size})."
+                )
+        self.teacher_crop_size = teacher_crop_size
         self.anchor_ind = anchor_ind
         self.confmap_head_config = confmap_head_config
         # (method, fallback) for the crop center, resolved once from the head
@@ -1769,7 +1789,11 @@ class CenteredInstanceDataset(BaseDataset):
             eff_scale: The size matcher's scale.
         """
         if self.bbox_crop is None:
-            crop_size = np.array([self.crop_size, self.crop_size]) * np.sqrt(
+            # A teacher crop (distillation) is cut from the same pre-crop, so size it
+            # for the larger of the two. Rotation and scaling are about its center
+            # (the centroid), so the student's final crop is the same either way.
+            size = max(self.crop_size, getattr(self, "teacher_crop_size", None) or 0)
+            crop_size = np.array([size, size]) * np.sqrt(
                 2
             )  # crop extra for rotation augmentation
             crop_size = crop_size.astype(np.int32).tolist()
@@ -1798,6 +1822,12 @@ class CenteredInstanceDataset(BaseDataset):
     def _final_crop(self, sample: Dict) -> Dict:
         """Re-crop the (augmented) oversized crop to ``crop_size`` around its center."""
         if self.bbox_crop is None:
+            teacher = getattr(self, "teacher_crop_size", None)
+            if teacher is not None:
+                box = make_centered_bboxes(sample["centroid"][0], teacher, teacher)
+                sample["teacher_image"] = crop_and_resize(
+                    sample["instance_image"], boxes=box[None], size=(teacher, teacher)
+                )  # (n_samples=1, C, teacher, teacher), frame pixel size
             sample["instance_bbox"] = torch.unsqueeze(
                 make_centered_bboxes(
                     sample["centroid"][0], self.crop_size, self.crop_size
@@ -6657,6 +6687,10 @@ def get_train_val_datasets(
 
     elif model_type == "centered_instance":
         bbox_crop = BBoxCropSpec.from_config(config)
+        # Knowledge distillation: the training crops also carry the teacher's crop.
+        from sleap_nn.training.distillation import teacher_crop_size
+
+        distill_crop_size = teacher_crop_size(config)
         nodes = config.model_config.head_configs.centered_instance.confmaps.part_names
         anchor_part = (
             config.model_config.head_configs.centered_instance.confmaps.anchor_part
@@ -6696,6 +6730,7 @@ def get_train_val_datasets(
             parallel_caching=parallel_caching,
             cache_workers=cache_workers,
             bbox_crop=bbox_crop,
+            teacher_crop_size=distill_crop_size,
         )
         val_dataset = CenteredInstanceDataset(
             labels=val_labels,

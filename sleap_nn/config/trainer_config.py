@@ -344,6 +344,45 @@ class HardKeypointMiningConfig:
 
 
 @define
+class DistillationConfig:
+    """Configuration for knowledge distillation (centered-instance models only).
+
+    A trained centered-instance model (the teacher) also supervises training: on every
+    training step it sees the same augmented crop as the model being trained (the
+    student), and the loss becomes `(1 - alpha) * MSE(student, label maps) + alpha *
+    MSE(student, teacher maps)`. The teacher's maps are put on the student's output
+    grid: blurred to the student's spot width, rescaled (see `peak_floor`) and sampled
+    at the student's output pixels. Validation, the choice of `best.ckpt` and the saved
+    model are unchanged; the teacher is not trained or saved. Typical use: a teacher
+    with a large pretrained backbone that is too slow for the intended use, and a small
+    student. See `sleap_nn.training.distillation`.
+
+    Attributes:
+        teacher_model_path: Path to the teacher's model directory (`best.ckpt` and `training_config.yaml`, or a legacy SLEAP model), which must be a centered-instance model with every body part of the student (matched by name). `None` turns distillation off. *Default*: `None`.
+        alpha: Weight of the teacher's term, between 0 and 1. 0 is ordinary training (the teacher still runs). *Default*: `0.5`.
+        peak_floor: Teacher maps whose peak is at least this are rescaled to a peak of 1, like a label map; fainter maps (body parts the teacher is unsure of) keep their low peak. 0 keeps every peak. Without it the student learns the teacher's lower peaks and more of its body parts fall under the inference peak threshold. *Default*: `0.3`.
+        teacher_crop_size: The teacher's crop size in frame pixels, at least the student's `crop_size`. If `None`, the teacher's own `preprocessing.crop_size`. *Default*: `None`.
+    """
+
+    teacher_model_path: Optional[str] = None
+    alpha: float = field(
+        default=0.5,
+        validator=lambda inst, attr, val: DistillationConfig.validate_alpha(val),
+    )
+    peak_floor: float = 0.3
+    teacher_crop_size: Optional[int] = None
+
+    @staticmethod
+    def validate_alpha(value):
+        """Validate that alpha is between 0 and 1."""
+        if not 0.0 <= float(value) <= 1.0:
+            message = "distillation.alpha must be between 0 and 1."
+            logger.error(message)
+            raise ValueError(message)
+        return True
+
+
+@define
 class ZMQConfig:
     """Configuration of ZeroMQ-based monitoring of the training.
 
@@ -395,6 +434,7 @@ class TrainerConfig:
         lr_scheduler: create an lr_scheduler configuration
         early_stopping: create an early_stopping configuration
         zmq: Zmq config with publish and controller port addresses.
+        distillation: Knowledge distillation from a trained centered-instance model (`DistillationConfig`); off unless `teacher_model_path` is set.
     """
 
     train_data_loader: TrainDataLoaderConfig = field(factory=TrainDataLoaderConfig)
@@ -433,6 +473,7 @@ class TrainerConfig:
         factory=HardKeypointMiningConfig
     )
     zmq: Optional[ZMQConfig] = field(factory=ZMQConfig)  # Required for SLEAP GUI
+    distillation: Optional[DistillationConfig] = field(factory=DistillationConfig)
     eval: EvalConfig = field(factory=EvalConfig)  # Epoch-end evaluation config
 
     @staticmethod

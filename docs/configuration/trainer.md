@@ -294,6 +294,24 @@ trainer_config:
 
 ---
 
+## Knowledge Distillation
+
+Train a centered-instance model with a trained, usually larger, centered-instance
+model as its teacher. The student also learns the teacher's confidence maps on the
+same augmented crops. Off unless `teacher_model_path` is set. See the
+[Knowledge Distillation guide](../guides/knowledge-distillation.md).
+
+```yaml
+trainer_config:
+  distillation:
+    teacher_model_path: models/large_centered_instance  # null = off
+    alpha: 0.5               # weight of the teacher's term
+    peak_floor: 0.3          # teacher peaks >= this are rescaled to 1
+    teacher_crop_size: null  # null = the teacher's own crop_size
+```
+
+---
+
 ## ZMQ (GUI Integration)
 
 ZMQ monitoring is **off by default** and is intended only for training launched
@@ -498,6 +516,15 @@ constant learning rate.
 | `min_hard_keypoints` | int | `2` | Minimum hard keypoints |
 | `max_hard_keypoints` | int | `null` | Maximum hard keypoints |
 | `loss_scale` | float | `5.0` | Scale factor for hard keypoint losses |
+
+### DistillationConfig
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `teacher_model_path` | str | `null` | Trained centered-instance model directory used as the teacher (`null` = off) |
+| `alpha` | float | `0.5` | Weight of the teacher's term: `(1 - alpha) * label loss + alpha * teacher loss` |
+| `peak_floor` | float | `0.3` | Teacher maps with a peak at or above this are rescaled to a peak of 1; `0` keeps the teacher's peaks |
+| `teacher_crop_size` | int | `null` | The teacher's crop size in frame pixels, at least the student's `crop_size` (`null` = the teacher's own `crop_size`) |
 
 ### EvalConfig
 

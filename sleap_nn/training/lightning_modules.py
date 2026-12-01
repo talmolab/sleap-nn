@@ -355,8 +355,20 @@ class LightningModel(L.LightningModule):
 
         negative_loss_weight = getattr(config.data_config, "negative_loss_weight", 1.0)
 
+        # Knowledge distillation (`trainer_config.distillation`): centered-instance only.
+        from sleap_nn.training.distillation import (
+            check_supported,
+            distillation_settings,
+        )
+
+        check_supported(config, model_type)
+
         # See CentroidConfMapsConfig.focal_loss_alpha -- centroid-only.
         extra_kwargs = {}
+        if model_type == "centered_instance":
+            settings = distillation_settings(config)
+            if settings is not None:
+                extra_kwargs["distillation"] = settings
         if model_type == "centroid":
             centroid_confmaps_config = (
                 config.model_config.head_configs.centroid.confmaps
@@ -1335,6 +1347,12 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         optimizer: Optimizer name. One of ["Adam", "AdamW"].
         learning_rate: Learning rate for the optimizer. Default: 1e-3.
         amsgrad: Enable AMSGrad with the optimizer. Default: False.
+        distillation: Knowledge distillation settings
+            (`sleap_nn.training.distillation.distillation_settings`), or None (default)
+            for ordinary training. With them, each training batch also needs
+            `"teacher_image"` (`CenteredInstanceDataset(teacher_crop_size=...)`) and the
+            loss becomes `(1 - alpha) * label loss + alpha * MSE(student, teacher maps)`.
+            Validation is unchanged.
     """
 
     def __init__(
@@ -1356,6 +1374,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         learning_rate: Optional[float] = 1e-3,
         amsgrad: Optional[bool] = False,
         negative_loss_weight: Optional[float] = 1.0,
+        distillation: Optional[Dict[str, Any]] = None,
     ):
         """Initialise the configs and the model."""
         super().__init__(
@@ -1386,6 +1405,35 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         )
 
         self.node_names = self.head_configs.centered_instance.confmaps.part_names
+        self.distillation = dict(distillation) if distillation else None
+        # Loaded on the first training step. A plain object, not a submodule, so the
+        # teacher is never trained, moved by Lightning or saved in this checkpoint.
+        self._teacher = None
+
+    def _teacher_targets(self, batch, out_hw) -> torch.Tensor:
+        """The teacher's maps for this batch, on this model's output grid."""
+        if self._teacher is None:
+            from sleap_nn.training.distillation import Teacher
+
+            confmaps = self.head_configs.centered_instance.confmaps
+            d = self.distillation
+            self._teacher = Teacher(
+                d["teacher_model_path"],
+                student_nodes=list(self.node_names or []),
+                student_crop_size=d["student_crop_size"],
+                student_scale=d["student_scale"],
+                student_sigma=float(confmaps.sigma),
+                student_stride=int(confmaps.output_stride),
+                teacher_crop_size=d["teacher_crop_size"],
+                peak_floor=d["peak_floor"],
+            )
+        if "teacher_image" not in batch:
+            raise ValueError(
+                "Distillation is on but the batch has no teacher_image: build the "
+                "training dataset with CenteredInstanceDataset(teacher_crop_size=...)."
+            )
+        images = torch.squeeze(batch["teacher_image"], dim=1).to(self.device)
+        return self._teacher.targets(images, out_hw)
 
     def get_visualization_data(self, sample) -> VisualizationData:
         """Extract visualization data from a sample."""
@@ -1456,6 +1504,23 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 loss_scale=self.loss_scale,
             )
             loss = loss + ohkm_loss
+
+        if self.distillation is not None:
+            alpha = self.distillation["alpha"]
+            teacher_loss = nn.MSELoss()(
+                y_preds, self._teacher_targets(batch, y_preds.shape[-2:])
+            )
+            self.log(
+                "train/label_loss", loss, on_step=False, on_epoch=True, sync_dist=True
+            )
+            self.log(
+                "train/teacher_loss",
+                teacher_loss,
+                on_step=False,
+                on_epoch=True,
+                sync_dist=True,
+            )
+            loss = (1 - alpha) * loss + alpha * teacher_loss
 
         # for part-wise loss
         if self.node_names is not None:
