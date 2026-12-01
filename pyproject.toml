@@ -45,8 +45,9 @@ dependencies = [
     # (unlabeled nodes get zero loss; see `sleap_nn.data.node_weights`). Fenced
     # below 0.11.0 so the next breaking bump is an explicit, audited upgrade.
     #
-    # The floor is 0.10.0a0 so sleap-io's 0.10 pre-release satisfies it while
-    # excluding 0.9.x (which can't read SLP 3.0).
+    # The floor is 0.10.0a1 so sleap-io's 0.10 pre-release (including
+    # PreviewFrame and SLP 3.0 fixes) satisfies it while excluding 0.9.x
+    # (which can't read SLP 3.0) and 0.10.0a0.
     #
     # The `pyav` extra (PyAV, which ships libdav1d) is what sleap-io reads AV1 video
     # with: the opencv-python wheels for Linux before 4.14.0.94 (and 5.0.0.93)
@@ -55,8 +56,8 @@ dependencies = [
     # PyAV >= 18.1.1 ships macosx_14_0_arm64 wheels on Apple Silicon (Darwin 23.0+);
     # skip the `pyav` extra on macOS <= 13 arm64 so installs succeed without an OS
     # upgrade or building FFmpeg from source (OpenCV remains available for local video).
-    "sleap-io>=0.10.0a0,<0.11.0",
-    "sleap-io[pyav]>=0.10.0a0,<0.11.0; sys_platform != 'darwin' or platform_machine != 'arm64' or platform_release >= '23.0'",
+    "sleap-io>=0.10.0a1,<0.11.0",
+    "sleap-io[pyav]>=0.10.0a1,<0.11.0; sys_platform != 'darwin' or platform_machine != 'arm64' or platform_release >= '23.0'",
     "numpy",
     "torch",
     "torchvision>=0.20.0",
