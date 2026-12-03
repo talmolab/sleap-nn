@@ -69,6 +69,15 @@ def _config(config, model_dir, all_on=True):
         confmaps.probpose_head = True
         confmaps.probpose_eoks_head = True
         confmaps.cosine_head = True
+        confmaps.imcorr_head = True
+        confmaps.chirality_head = True
+        confmaps.chirality_view_factored = True
+        confmaps.chirality_anterior_node = "a"
+        confmaps.chirality_posterior_node = "d"
+        confmaps.chirality_bilateral_pairs = [["b", "c"]]
+        cfg.data_config.train_labels_path = ["ds0.slp", "ds1.slp"]
+        cfg.trainer_config.dataset_residual_rank = 4
+        cfg.trainer_config.dataset_residual_l2 = 0.001
         cfg.trainer_config.chain_losses = {
             "keypoint_chains": [["a", "b", "c", "d"]],
             "scale_pairs": [["a", "d"]],
@@ -76,6 +85,10 @@ def _config(config, model_dir, all_on=True):
             "blapose_enabled": True,
             "trace_enabled": True,
             "rspose_enabled": True,
+            "fisher_split_enabled": True,
+            "fisher_split_weight": 0.001,
+            "fisher_split_blocks": 2,
+            "fisher_split_ema": 0.9,
         }
     cfg.model_config.backbone_config.pretrained = pretrained
     return verify_training_cfg(cfg)
@@ -99,6 +112,7 @@ def _batch(b=2, empty=False, probpose=True):
         "instance": kpts,
         "confidence_maps": render_confmaps(kpts, CROP, 2.0, 4).unsqueeze(1),
         "node_weights": weights,
+        "labels_idx": torch.arange(b, dtype=torch.long) % 2,
     }
     if probpose:
         inside = (~torch.isnan(kpts[:, 0, :, 0])).float()
@@ -135,7 +149,15 @@ def test_every_parameter_gets_a_gradient(tmp_path, config, kind):
     _, logged, missing = _step(module, batch)
     assert not missing, missing[:8]
     if kind == "normal":
-        for key in ("train/probpose_loss", "train/trace_loss", "train/blapose_loss"):
+        for key in (
+            "train/probpose_loss",
+            "train/imcorr_loss",
+            "train/chirality_loss",
+            "train/dataset_residual_l2",
+            "train/trace_loss",
+            "train/blapose_loss",
+            "train/fisher_split_loss",
+        ):
             assert any(k.startswith(key) for k in logged), (key, sorted(logged))
 
 
@@ -190,15 +212,27 @@ def test_options_off_leave_the_model_unchanged(tmp_path, config):
         for key in NEW_PRETRAINED_KEYS:
             pretrained.pop(key)
         bare.trainer_config.pop("chain_losses")
+        bare.trainer_config.pop("dataset_residual_rank")
+        bare.trainer_config.pop("dataset_residual_l2")
     models = []
     for cfg in (off, bare):
         torch.manual_seed(0)
         models.append(LightningModel.get_lightning_model_from_config(cfg).eval())
     plain, without = models
     assert plain.model.probpose_head is None and plain.chain_losses is None
+    assert plain.dataset_residual_head is None
     assert plain.model.imcorr_head is None and plain.model.chirality_head is None
     assert not any(
-        any(tok in n for tok in ("detail_skip", "probpose", "imcorr", "chirality"))
+        any(
+            tok in n
+            for tok in (
+                "detail_skip",
+                "probpose",
+                "imcorr",
+                "chirality",
+                "dataset_residual",
+            )
+        )
         for n in plain.state_dict()
     )
     a, b = plain.state_dict(), without.state_dict()

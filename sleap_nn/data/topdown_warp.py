@@ -635,6 +635,11 @@ class WarpAug:
     erase_scale: Tuple[float, float] = (0.0001, 0.01)
     erase_ratio: Tuple[float, float] = (1.0, 1.0)
     erase_p: float = 0.0
+    # Synthetic thin-curve visual confounder & smooth distal-region bend warp.
+    distractor_curve_p: float = 0.0
+    distractor_curve_width: Tuple[int, int] = (2, 5)
+    curled_chain_warp_p: float = 0.0
+    curled_chain_warp_amp: float = 0.14
     # Experimental appearance ops (gray, channel shuffle/gain, gamma, invert, ...).
     extra: ExtraPhotometric = field(default_factory=ExtraPhotometric)
     # Bound to the model's nodes by :meth:`bind_nodes`.
@@ -707,6 +712,13 @@ class WarpAug:
                 float(f("erase_ratio_min", 1.0)),
                 float(f("erase_ratio_max", 1.0)),
             )
+            a.distractor_curve_p = float(f("distractor_curve_p", 0.0))
+            a.distractor_curve_width = (
+                int(f("distractor_curve_width_min", 2)),
+                int(f("distractor_curve_width_max", 5)),
+            )
+            a.curled_chain_warp_p = float(f("curled_chain_warp_p", 0.0))
+            a.curled_chain_warp_amp = float(f("curled_chain_warp_amp", 0.14))
             if float(f("mixup_p", 0.0)) > 0:
                 raise ValueError(
                     "crop_pipeline='warp' does not implement mixup (mixup_p > 0). "
@@ -1001,6 +1013,11 @@ class WarpAug:
                 imgs = [
                     _fill_rects(im, [rect], r, colour) for im, r in zip(imgs, ratios)
                 ]
+        if self.distractor_curve_p > 0 and rng.random() < self.distractor_curve_p:
+            curve_spec = self._sample_distractor_curve(H, W, imgs[0].shape[-1], rng)
+            imgs = [
+                _draw_distractor_curve(im, curve_spec, r) for im, r in zip(imgs, ratios)
+            ]
         return imgs[0] if teacher is None else (imgs[0], imgs[1])
 
     def _hsv_lut(self, rng: np.random.Generator) -> Optional[np.ndarray]:
@@ -1049,6 +1066,228 @@ class WarpAug:
             return None
         y, x = int(rng.integers(0, H - eh)), int(rng.integers(0, W - ew))
         return (y, x, eh, ew), rng.integers(0, 256, C, dtype=np.uint8)
+
+    def _sample_distractor_curve(
+        self, H: int, W: int, C: int, rng: np.random.Generator
+    ):
+        """Sample a smooth cubic Bezier curve visual confounder in crop space."""
+        p0 = np.array([rng.uniform(0.0, W), rng.uniform(0.0, H)], dtype=np.float32)
+        p3 = np.array([rng.uniform(0.0, W), rng.uniform(0.0, H)], dtype=np.float32)
+        p1 = np.array(
+            [rng.uniform(-0.2 * W, 1.2 * W), rng.uniform(-0.2 * H, 1.2 * H)],
+            dtype=np.float32,
+        )
+        p2 = np.array(
+            [rng.uniform(-0.2 * W, 1.2 * W), rng.uniform(-0.2 * H, 1.2 * H)],
+            dtype=np.float32,
+        )
+        t = np.linspace(0.0, 1.0, 24, dtype=np.float32)[:, None]
+        u = 1.0 - t
+        pts = (u**3) * p0 + 3.0 * (u**2) * t * p1 + 3.0 * u * (t**2) * p2 + (t**3) * p3
+        lo_w = max(1, min(self.distractor_curve_width))
+        hi_w = max(lo_w, max(self.distractor_curve_width))
+        thickness = int(rng.integers(lo_w, hi_w + 1))
+        val = int(rng.integers(180, 255))
+        if C == 1:
+            color = (val,)
+        else:
+            jitter = rng.integers(-15, 16, size=3)
+            color = tuple(int(np.clip(val + j, 150, 255)) for j in jitter)
+        alpha = float(rng.uniform(0.65, 0.98))
+        return pts, thickness, color, alpha
+
+
+def _draw_distractor_curve(
+    img: np.ndarray,
+    curve_spec,
+    ratio: Tuple[float, float],
+) -> np.ndarray:
+    """Draw a smooth anti-aliased synthetic distractor curve on ``img``."""
+    pts, thickness, color, alpha = curve_spec
+    ry, rx = ratio
+    scaled = np.stack([pts[:, 0] * rx, pts[:, 1] * ry], axis=-1)
+    poly = np.rint(scaled).astype(np.int32).reshape(-1, 1, 2)
+    thick = max(1, int(round(thickness * 0.5 * (rx + ry))))
+    out = img.copy()
+    if out.ndim == 3 and out.shape[-1] == 1:
+        canvas = out[:, :, 0].copy()
+        cv2.polylines(
+            canvas,
+            [poly],
+            isClosed=False,
+            color=color[0],
+            thickness=thick,
+            lineType=cv2.LINE_AA,
+        )
+        blended = np.clip(
+            alpha * canvas.astype(np.float32)
+            + (1.0 - alpha) * out[:, :, 0].astype(np.float32),
+            0,
+            255,
+        ).astype(np.uint8)
+        out[:, :, 0] = blended
+        return out
+    overlay = out.copy()
+    cv2.polylines(
+        overlay,
+        [poly],
+        isClosed=False,
+        color=color,
+        thickness=thick,
+        lineType=cv2.LINE_AA,
+    )
+    return cv2.addWeighted(overlay, alpha, out, 1.0 - alpha, 0.0)
+
+
+def _apply_distal_bend_warp(
+    crop: np.ndarray,
+    kpts: np.ndarray,
+    rng: np.random.Generator,
+    amp_frac: float,
+    is_portrait: bool,
+) -> Tuple[np.ndarray, np.ndarray, Tuple[bool, float, float, float, float]]:
+    """Apply an exact invertible smooth C1 bend to the distal crop half.
+
+    Applies the exact inverse displacement via ``cv2.remap`` to image pixels
+    and the analytic forward displacement to all finite keypoints so image and
+    keypoint coordinates stay exactly aligned.
+    """
+    H, W = crop.shape[:2]
+    amp_px = float(
+        rng.choice([-1.0, 1.0]) * rng.uniform(0.35, 1.0) * float(amp_frac)
+    ) * float(W if is_portrait else H)
+    freq = float(rng.uniform(0.65, 1.35))
+    phase = float(rng.uniform(0.0, 0.6))
+    anchor = float(rng.uniform(0.45, 0.60)) * float(H if is_portrait else W)
+
+    k_out = kpts.copy()
+    fin = np.isfinite(k_out).all(axis=-1)
+    if is_portrait:
+        ys = np.arange(H, dtype=np.float32)
+        t = np.clip((ys - anchor) / max(H - 1.0 - anchor, 1.0), 0.0, 1.0)
+        dx = (amp_px * (t * t) * np.sin(freq * np.pi * t + phase)).astype(np.float32)
+        xs = np.arange(W, dtype=np.float32)
+        map_x = (xs[None, :] - dx[:, None]).astype(np.float32)
+        map_y = np.broadcast_to(ys[:, None], (H, W)).astype(np.float32)
+        warped = cv2.remap(
+            crop,
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        if warped.ndim == 2:
+            warped = warped[:, :, None]
+        if fin.any():
+            tk = np.clip(
+                (k_out[fin, 1] - anchor) / max(H - 1.0 - anchor, 1.0), 0.0, 1.0
+            )
+            k_out[fin, 0] += (
+                amp_px * (tk * tk) * np.sin(freq * np.pi * tk + phase)
+            ).astype(np.float32)
+    else:
+        xs = np.arange(W, dtype=np.float32)
+        t = np.clip((anchor - xs) / max(anchor, 1.0), 0.0, 1.0)
+        dy = (amp_px * (t * t) * np.sin(freq * np.pi * t + phase)).astype(np.float32)
+        ys = np.arange(H, dtype=np.float32)
+        map_x = np.broadcast_to(xs[None, :], (H, W)).astype(np.float32)
+        map_y = (ys[:, None] - dy[None, :]).astype(np.float32)
+        warped = cv2.remap(
+            crop,
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        if warped.ndim == 2:
+            warped = warped[:, :, None]
+        if fin.any():
+            tk = np.clip((anchor - k_out[fin, 0]) / max(anchor, 1.0), 0.0, 1.0)
+            k_out[fin, 1] += (
+                amp_px * (tk * tk) * np.sin(freq * np.pi * tk + phase)
+            ).astype(np.float32)
+
+    return warped, k_out, (is_portrait, anchor, amp_px, freq, phase)
+
+
+def _forward_distal_bend_points(
+    pts: np.ndarray,
+    params: Tuple[bool, float, float, float, float],
+    hw: Tuple[int, int],
+) -> np.ndarray:
+    """Apply the exact forward distal bend warp to arbitrary ``(..., 2)`` points."""
+    is_portrait, anchor, amp_px, freq, phase = params
+    H, W = hw
+    out = pts.copy()
+    fin = np.isfinite(out).all(axis=-1)
+    if not fin.any():
+        return out
+    if is_portrait:
+        tk = np.clip((out[..., 1][fin] - anchor) / max(H - 1.0 - anchor, 1.0), 0.0, 1.0)
+        out[..., 0][fin] += (
+            amp_px * (tk * tk) * np.sin(freq * np.pi * tk + phase)
+        ).astype(np.float32)
+    else:
+        tk = np.clip((anchor - out[..., 0][fin]) / max(anchor, 1.0), 0.0, 1.0)
+        out[..., 1][fin] += (
+            amp_px * (tk * tk) * np.sin(freq * np.pi * tk + phase)
+        ).astype(np.float32)
+    return out
+
+
+def _prompt_heading_inv_idx(
+    prompt_spec: Optional[PromptSpec],
+    prompt_flip_idx: Optional[np.ndarray],
+    oriented_crop: Optional[OrientedCropSpec],
+) -> Optional[np.ndarray]:
+    """Derive a 180-degree heading-inversion permutation over prompt nodes.
+
+    Combines bilateral symmetry swaps (``prompt_flip_idx``) with swapping the
+    unique non-symmetric anterior and posterior prompt nodes identified from
+    ``oriented_crop``. Returns ``None`` when no non-trivial inversion exists.
+    """
+    if prompt_spec is None or prompt_flip_idx is None or oriented_crop is None:
+        return None
+    inv = [int(x) for x in prompt_flip_idx]
+    front_names = {
+        oriented_crop.nodes[idx] for grp in oriented_crop.front_groups for idx in grp
+    }
+    back_names = {oriented_crop.nodes[idx] for idx in oriented_crop.back_nodes}
+
+    def _matches(alts: Sequence[Any], target_set: set) -> bool:
+        for ref in alts:
+            if ref in target_set:
+                return True
+            if (
+                isinstance(ref, str)
+                and "/" in ref
+                and ref.split("/", 1)[1] in target_set
+            ):
+                return True
+        return False
+
+    front_pos = [
+        j
+        for j, alts in enumerate(prompt_spec.nodes)
+        if inv[j] == j
+        and _matches(alts, front_names)
+        and not _matches(alts, back_names)
+    ]
+    back_pos = [
+        j
+        for j, alts in enumerate(prompt_spec.nodes)
+        if inv[j] == j
+        and _matches(alts, back_names)
+        and not _matches(alts, front_names)
+    ]
+    if len(front_pos) == 1 and len(back_pos) == 1:
+        f_i, b_i = front_pos[0], back_pos[0]
+        inv[f_i], inv[b_i] = b_i, f_i
+    if inv == list(range(len(inv))):
+        return None
+    return np.asarray(inv, dtype=np.int64)
 
 
 def _hwc(img: np.ndarray) -> np.ndarray:
@@ -1363,6 +1602,9 @@ class WarpCenteredInstanceDataset(Dataset):
             else None
         )
         self.oriented_crop = oriented_crop
+        self.prompt_heading_inv_idx = _prompt_heading_inv_idx(
+            self.prompt_spec, self.prompt_flip_idx, self.oriented_crop
+        )
         # Experimental: ProbPose targets per sample, and border-truncating crops.
         self.emit_probpose = bool(emit_probpose)
         self.crop_truncate_p = float(crop_truncate_p) if apply_aug else 0.0
@@ -1629,13 +1871,14 @@ class WarpCenteredInstanceDataset(Dataset):
         return cand if int(inside.sum()) >= 2 else M
 
     def _oriented_affine(self, i: int, rng, aug: "WarpAug"):
-        """``(M, M_inv, is_fallback, flipped)`` of sample ``i``'s oriented crop.
+        """``(M, M_inv, is_fallback, flipped, heading_flipped_180)`` of sample ``i``.
 
         ``M`` includes the augmentation draw (training); ``M_inv`` inverts the
         un-augmented crop (what inference cuts). Training jitters the box (as
         ``crop_bbox_jitter`` does for windows) and the points, sometimes forces
-        the fallback crop (``fallback_p``, then rotated a full circle), and
-        flips across the crop's axis.
+        the fallback crop (``fallback_p``, then rotated a full circle),
+        optionally applies a 180-degree heading inversion (``heading_flip_180_p``),
+        and flips across the crop's axis.
         """
         spec = self.oriented_crop
         t = self.table
@@ -1663,6 +1906,7 @@ class WarpCenteredInstanceDataset(Dataset):
             box, pts, None, (H, W), spec, force_fallback=force_fb
         )
         flipped = False
+        heading_flipped_180 = False
         if rng is not None:
             if is_fallback:
                 A, flipped = aug.sample(
@@ -1674,17 +1918,44 @@ class WarpCenteredInstanceDataset(Dataset):
                 A, flipped = aug.sample(
                     rng, H, W, box_wh, flip_axis="x" if H > W else "y"
                 )
+                if (
+                    spec.heading_flip_180_p > 0.0
+                    and rng.random() < spec.heading_flip_180_p
+                ):
+                    r180 = np.array(
+                        [
+                            [-1.0, 0.0, float(W - 1)],
+                            [0.0, -1.0, float(H - 1)],
+                            [0.0, 0.0, 1.0],
+                        ],
+                        dtype=np.float64,
+                    )
+                    A = r180 @ A
+                    heading_flipped_180 = True
             M = A @ M
-        return M, M_inv, is_fallback, flipped
+        return M, M_inv, is_fallback, flipped, heading_flipped_180
 
-    def _prompt_sample(self, i: int, M: np.ndarray, flipped: bool, rng) -> Dict:
+    def _prompt_sample(
+        self,
+        i: int,
+        M: np.ndarray,
+        flipped: bool,
+        rng,
+        *,
+        is_fallback: bool = False,
+        heading_flipped_180: bool = False,
+        distal_bend_params: Optional[Tuple[bool, float, float, float, float]] = None,
+    ) -> Dict:
         """Prompt points (and neighbours') of sample ``i`` in crop coordinates."""
         t = self.table
         spec = self.prompt_spec
         H, W = self.crop_h, self.crop_w
+        n_prompt = len(spec.nodes)
         pk = (t.prompt_kpts[i].astype(np.float64) @ M[:2, :2].T + M[:2, 2]).astype(
             np.float32
         )
+        if distal_bend_params is not None:
+            pk = _forward_distal_bend_points(pk, distal_bend_params, (H, W))
         if flipped:
             pk = pk[self.prompt_flip_idx]
         nbr_pk = None
@@ -1698,32 +1969,72 @@ class WarpCenteredInstanceDataset(Dataset):
                 rows = [r for r in range(f_start, f_end) if r != self_pos]
                 raw = t.frame_prompt_kpts[rows].astype(np.float64)
                 nbr_pk = (raw @ M[:2, :2].T + M[:2, 2]).astype(np.float32)
+                if distal_bend_params is not None:
+                    nbr_pk = _forward_distal_bend_points(
+                        nbr_pk, distal_bend_params, (H, W)
+                    )
                 if flipped:
                     nbr_pk = nbr_pk[:, self.prompt_flip_idx, :]
-        aug_pk, aug_vis = augment_prompt_keypoints(
-            pk,
-            (H, W),
-            rng,
-            apply_aug=self.apply_aug,
-            aug_cfg=self.prompt_aug,
-            neighbor_kpts_crop=nbr_pk,
-            flip_idx=self.prompt_flip_idx,
+
+        zero_for_fallback = bool(
+            self.oriented_crop is not None
+            and self.oriented_crop.zero_target_prompt_on_fallback
+            and is_fallback
         )
+        keep_neighbors_despite_zero = False
+        if zero_for_fallback:
+            aug_pk = np.full((n_prompt, 2), np.nan, dtype=np.float32)
+            aug_vis = np.zeros(n_prompt, dtype=np.float32)
+            keep_neighbors_despite_zero = True
+        elif heading_flipped_180 and self.apply_aug and rng is not None:
+            # 50% coherently 180-deg inverted target prompt / 50% zeroed target prompt
+            # (preserving neighbour channels when target is zeroed).
+            if self.prompt_heading_inv_idx is not None and rng.random() < 0.5:
+                pk_inv = pk[self.prompt_heading_inv_idx].copy()
+                aug_pk, aug_vis = augment_prompt_keypoints(
+                    pk_inv,
+                    (H, W),
+                    rng,
+                    apply_aug=self.apply_aug,
+                    aug_cfg=self.prompt_aug,
+                    neighbor_kpts_crop=nbr_pk,
+                    flip_idx=self.prompt_flip_idx,
+                )
+            else:
+                aug_pk = np.full((n_prompt, 2), np.nan, dtype=np.float32)
+                aug_vis = np.zeros(n_prompt, dtype=np.float32)
+                keep_neighbors_despite_zero = True
+        else:
+            aug_pk, aug_vis = augment_prompt_keypoints(
+                pk,
+                (H, W),
+                rng,
+                apply_aug=self.apply_aug,
+                aug_cfg=self.prompt_aug,
+                neighbor_kpts_crop=nbr_pk,
+                flip_idx=self.prompt_flip_idx,
+            )
         out = {
             "prompt_kpts": torch.from_numpy(np.ascontiguousarray(aug_pk)),
             "prompt_vis": torch.from_numpy(np.ascontiguousarray(aug_vis)),
         }
         if spec.neighbors:
-            # An empty target prompt empties the neighbours too, so the whole
-            # prompt is zero exactly as in prompt-free inference.
+            # An empty target prompt empties the neighbours too (prompt-free
+            # inference parity), except when target-only zeroing was requested
+            # on a fallback or 180-deg heading-inverted crop.
+            target_dropped = bool(
+                self.apply_aug
+                and not keep_neighbors_despite_zero
+                and not (aug_vis > 0).any()
+            )
             nk, nv = augment_neighbor_prompt_keypoints(
                 nbr_pk,
-                len(spec.nodes),
+                n_prompt,
                 (H, W),
                 rng,
                 apply_aug=self.apply_aug,
                 aug_cfg=self.prompt_aug,
-                drop_all=bool(self.apply_aug and not (aug_vis > 0).any()),
+                drop_all=target_dropped,
             )
             out["neighbor_prompt_kpts"] = torch.from_numpy(np.ascontiguousarray(nk))
             out["neighbor_prompt_vis"] = torch.from_numpy(np.ascontiguousarray(nv))
@@ -1735,7 +2046,7 @@ class WarpCenteredInstanceDataset(Dataset):
         i = int(i)
         H, W = self.crop_h, self.crop_w
         window, scale, box_wh = self.windows[i], self.scales[i], self.box_wh[i]
-        flipped = half_body = is_fallback = False
+        flipped = half_body = is_fallback = heading_flipped_180 = False
         M_inv = None
         rng = None
         stage = int(self.aug_stage)
@@ -1743,7 +2054,9 @@ class WarpCenteredInstanceDataset(Dataset):
         if self.apply_aug:
             rng = self._rng_for_process()
         if self.oriented_crop is not None:
-            M, M_inv, is_fallback, flipped = self._oriented_affine(i, rng, aug)
+            M, M_inv, is_fallback, flipped, heading_flipped_180 = self._oriented_affine(
+                i, rng, aug
+            )
         else:
             if self.apply_aug:
                 if self.crop_bbox_jitter > 0 or self.crop_bbox_jitter_tail_p > 0:
@@ -1791,6 +2104,20 @@ class WarpCenteredInstanceDataset(Dataset):
 
         k = t.kpts[i].astype(np.float64) @ M[:2, :2].T + M[:2, 2]
         k = k.astype(np.float32)
+        distal_bend_params = None
+        if (
+            self.apply_aug
+            and rng is not None
+            and teacher is None
+            and self.oriented_crop is not None
+            and not is_fallback
+            and not heading_flipped_180
+            and aug.curled_chain_warp_p > 0.0
+            and rng.random() < aug.curled_chain_warp_p
+        ):
+            crop, k, distal_bend_params = _apply_distal_bend_warp(
+                crop, k, rng, aug.curled_chain_warp_amp, is_portrait=(H > W)
+            )
         w = t.weight[i]
         in_frame = np.isfinite(t.kpts[i]).all(axis=-1)
         if flipped:
@@ -1838,7 +2165,17 @@ class WarpCenteredInstanceDataset(Dataset):
                 np.ascontiguousarray(w, dtype=np.float32)
             ).unsqueeze(0)
         if self.prompt_spec is not None and t.prompt_kpts is not None:
-            sample.update(self._prompt_sample(i, M, flipped, rng))
+            sample.update(
+                self._prompt_sample(
+                    i,
+                    M,
+                    flipped,
+                    rng,
+                    is_fallback=is_fallback,
+                    heading_flipped_180=heading_flipped_180,
+                    distal_bend_params=distal_bend_params,
+                )
+            )
         if self.return_geometry:
             # Frame -> crop geometry of the un-augmented crop, for mapping
             # validation predictions back to the frame. Left out of training

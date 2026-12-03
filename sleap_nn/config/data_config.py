@@ -371,6 +371,10 @@ class PreprocessingConfig:
             oriented crop falls back to an axis-aligned crop, zero only the
             target spatial prompt channels while preserving neighbour prompt
             channels. *Default*: `False`.
+        oriented_crop_heading_flip_180_p: (float) Training only: probability of
+            rotating an oriented (non-fallback) crop by 180 degrees to make the
+            pose model robust to inverted stage-1 heading predictions.
+            *Default*: `0.0`.
     """
 
     ensure_rgb: bool = False
@@ -471,6 +475,9 @@ class PreprocessingConfig:
     )
     oriented_crop_kpt_jitter: float = field(default=0.08, validator=validators.ge(0))
     oriented_crop_zero_target_prompt_on_fallback: bool = False
+    oriented_crop_heading_flip_180_p: float = field(
+        default=0.0, validator=validate_proportion
+    )
     tiling: TilingConfig = field(factory=TilingConfig)
     burn_in: bool = False
     background_fill: str = "black"
@@ -753,6 +760,20 @@ class GeometricConfig:
         coarse_dropout_min_size: (float) Smallest hole side as a fraction of the crop
             side (height and width drawn independently). *Default*: `0.2`.
         coarse_dropout_max_size: (float) Largest hole side fraction. *Default*: `0.4`.
+        distractor_curve_p: (float) `crop_pipeline="warp"` only. Probability of
+            drawing a smooth anti-aliased cubic Bezier distractor curve across
+            the crop as a visual confounder. *Default*: `0.0`.
+        distractor_curve_width_min: (int) Minimum stroke width in pixels for
+            `distractor_curve_p`. *Default*: `2`.
+        distractor_curve_width_max: (int) Maximum stroke width in pixels for
+            `distractor_curve_p`. *Default*: `5`.
+        curled_chain_warp_p: (float) `crop_pipeline="warp"` with `oriented_crop`
+            only. Probability of applying an exact invertible C1 bend warp to
+            the distal half of the crop (warping both pixels and finite
+            keypoints analytically). *Default*: `0.0`.
+        curled_chain_warp_amp: (float) Peak displacement amplitude of
+            `curled_chain_warp_p` as a fraction of the crop transverse side.
+            *Default*: `0.14`.
         flip_p: (float) Probability of mirroring the image and keypoints left/right (`x' = (W-1) - x`). When applied, left/right symmetric body parts are swapped using the skeleton's symmetries so labels stay correct. *Correctness note*: if the skeleton has no symmetries, flipping is only valid when the animal is truly left/right symmetric in labeling; a warning is emitted otherwise. *Default*: `0.0` (disabled).
     """
 
@@ -790,6 +811,15 @@ class GeometricConfig:
     coarse_dropout_max_holes: int = field(default=1, validator=validators.ge(0))
     coarse_dropout_min_size: float = field(default=0.2, validator=validate_proportion)
     coarse_dropout_max_size: float = field(default=0.4, validator=validate_proportion)
+    distractor_curve_p: float = field(default=0.0, validator=validate_proportion)
+    distractor_curve_width_min: int = field(default=2, validator=validators.ge(1))
+    distractor_curve_width_max: int = field(default=5, validator=validators.ge(1))
+    curled_chain_warp_p: float = field(default=0.0, validator=validate_proportion)
+    curled_chain_warp_amp: float = field(default=0.14, validator=validators.ge(0))
+
+    def __attrs_post_init__(self):
+        """Check min <= max ranges."""
+        _check_range(self, "distractor_curve_width_min", "distractor_curve_width_max")
 
 
 @define

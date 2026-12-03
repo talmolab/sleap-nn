@@ -3290,15 +3290,15 @@ class ModelTrainer:
                         for metric in ("mOKS", "oks_voc_mAP", "distance/avg")
                     ]
                 )
-            if (
-                OmegaConf.select(
-                    self.config, "trainer_config.distillation", default=None
-                )
-                is not None
-            ):
+            distill_cfg = OmegaConf.select(
+                self.config, "trainer_config.distillation", default=None
+            )
+            if distill_cfg is not None:
                 from sleap_nn.training.distillation import distillation_csv_log_keys
 
-                csv_log_keys.extend(distillation_csv_log_keys(self.model_type))
+                csv_log_keys.extend(
+                    distillation_csv_log_keys(self.model_type, distill_cfg)
+                )
             csv_logger = CSVLoggerCallback(
                 filepath=Path(self.config.trainer_config.ckpt_dir)
                 / self.config.trainer_config.run_name
@@ -4186,6 +4186,20 @@ class ModelTrainer:
         self.lightning_model = LightningModel.get_lightning_model_from_config(
             config=self.config,
         )
+        res_head = getattr(self.lightning_model, "dataset_residual_head", None)
+        if (
+            res_head is not None
+            and not self.config.data_config.train_labels_path
+            and len(self.train_labels) != res_head.num_datasets
+        ):
+            from sleap_nn.architectures.heads import DatasetResidualHead
+
+            self.lightning_model.dataset_residual_head = DatasetResidualHead(
+                in_channels=res_head.in_channels,
+                num_nodes=res_head.num_nodes,
+                num_datasets=max(1, len(self.train_labels)),
+                rank=res_head.rank,
+            )
         # Several val files: per-file val loss (`val/<name>/loss`, batches with
         # `labels_idx`) and `val/macro/loss`.
         self.lightning_model.val_file_names = self._val_file_names()
