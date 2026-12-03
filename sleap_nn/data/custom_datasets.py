@@ -8407,7 +8407,14 @@ def _get_warp_centered_instance_datasets(
     from sleap_nn.data.topdown_warp import InstanceFilter, WarpCenteredInstanceDataset
 
     pre = config.data_config.preprocessing
-    prompt_spec = PromptSpec.from_preprocessing(pre)
+    part_names = OmegaConf.select(
+        config,
+        "model_config.head_configs.centered_instance.confmaps.part_names",
+        default=None,
+    )
+    prompt_spec = PromptSpec.from_preprocessing(
+        pre, part_names=list(part_names) if part_names is not None else None
+    )
     oriented_crop = OrientedCropSpec.from_config(config)
     prompt_aug = (
         PromptAugConfig(

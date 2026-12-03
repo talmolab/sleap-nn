@@ -504,17 +504,23 @@ class Model(nn.Module):
                             "chirality_view_factored=True requires explicit "
                             "chirality_bilateral_pairs."
                         )
+                flip_perm = None
                 if bilateral_pairs:
                     flip_perm = self._build_chirality_flip_idx(
                         getattr(head, "part_names", None) or [],
                         bilateral_pairs,
                     )
-                    if flip_perm is not None:
-                        self.register_buffer(
-                            "chirality_flip_idx",
-                            torch.as_tensor(flip_perm, dtype=torch.long),
-                            persistent=False,
-                        )
+                if self.chirality_view_factored and flip_perm is None:
+                    raise ValueError(
+                        "chirality_view_factored=True requires at least one "
+                        "chirality_bilateral_pairs entry matching part_names."
+                    )
+                if flip_perm is not None:
+                    self.register_buffer(
+                        "chirality_flip_idx",
+                        torch.as_tensor(flip_perm, dtype=torch.long),
+                        persistent=False,
+                    )
                 break
         self.register_load_state_dict_pre_hook(
             _drop_training_only_dataset_residual_keys
@@ -567,6 +573,11 @@ class Model(nn.Module):
             li = _resolve(pair[0])
             ri = _resolve(pair[1])
             if li is not None and ri is not None and li != ri:
+                if perm[li] not in (li, ri) or perm[ri] not in (ri, li):
+                    raise ValueError(
+                        "chirality_bilateral_pairs must be disjoint; overlapping "
+                        f"pair {pair!r} conflicts with an earlier pair."
+                    )
                 perm[li], perm[ri] = ri, li
                 any_pair = True
         return perm if any_pair else None

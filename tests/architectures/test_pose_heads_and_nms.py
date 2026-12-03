@@ -506,8 +506,27 @@ def test_view_factored_chirality_swap_all_modes_and_layers():
             chirality_bilateral_pairs=None,
         )
         LightningModel.get_lightning_model_from_config(cfg_bad2)
+    with pytest.raises(ValueError, match="matching part_names"):
+        cfg_unmatched = _unet_centered_cfg(
+            chirality_head=True,
+            chirality_view_factored=True,
+            chirality_bilateral_pairs=[["missing_a", "missing_b"]],
+        )
+        LightningModel.get_lightning_model_from_config(cfg_unmatched)
+    with pytest.raises(ValueError, match="disjoint"):
+        cfg_overlap = _unet_centered_cfg(
+            chirality_head=True,
+            chirality_view_factored=True,
+            chirality_bilateral_pairs=[["front", "side_a"], ["side_a", "side_b"]],
+        )
+        LightningModel.get_lightning_model_from_config(cfg_overlap)
 
-    # slice_model_nodes updates chirality_flip_idx consistently.
+    # slice_model_nodes refuses dropping one half of a bilateral pair (atomically).
+    with pytest.raises(ValueError, match="unpaired"):
+        slice_model_nodes(module.model, "centered_instance", [0, 1, 3])
+    assert module.model.chirality_flip_idx.tolist() == [0, 2, 1, 3]
+
+    # slice_model_nodes updates chirality_flip_idx consistently when pairs stay intact.
     slice_model_nodes(module.model, "centered_instance", [1, 2, 3])
     assert module.model.chirality_flip_idx.tolist() == [1, 0, 2]
 
@@ -539,9 +558,57 @@ def test_filter_training_config_rewrites_chirality_and_prompt_symmetrize_indices
     assert cm.chirality_anterior_node is None
     assert cm.chirality_posterior_node == "back"
     assert list(cm.chirality_bilateral_pairs) == [["side_a", "side_b"]]
+    assert cm.chirality_view_factored is True
     assert list(filtered.data_config.preprocessing.prompt_symmetrize_pairs) == [
         ["side_a", "side_b"]
     ]
+
+    # Dropping one half of a bilateral pair on a view-factored model raises ValueError.
+    with pytest.raises(ValueError, match="unpaired"):
+        filter_training_config(cfg, "centered_instance", ["front", "side_a", "back"])
+
+    # Midline-only filtering clears pairs AND disables chirality_view_factored so
+    # the filtered config reloads cleanly into a Model.
+    midline_cfg, mid_idx = filter_training_config(
+        cfg, "centered_instance", ["front", "back"]
+    )
+    assert mid_idx == [0, 3]
+    mid_cm = midline_cfg.model_config.head_configs.centered_instance.confmaps
+    assert mid_cm.chirality_bilateral_pairs is None
+    assert mid_cm.chirality_view_factored is False
+    reloaded_mid = LightningModel.get_lightning_model_from_config(midline_cfg)
+    assert reloaded_mid.model.chirality_view_factored is False
+
+    # Unambiguous "view/node" short-name resolution in filter_training_config.
+    view_parts = [f"cam/{n}" for n in PARTS]
+    cfg_view = _unet_centered_cfg(
+        chirality_head=True,
+        chirality_view_factored=True,
+        chirality_bilateral_pairs=[["side_a", "side_b"]],
+    )
+    cfg_view.model_config.head_configs.centered_instance.confmaps.part_names = (
+        view_parts
+    )
+    cfg_view.data_config.skeletons = [
+        {
+            "name": "sk",
+            "nodes": [{"name": n} for n in view_parts],
+            "edges": [],
+            "symmetries": [],
+        }
+    ]
+    filt_view, _ = filter_training_config(
+        cfg_view, "centered_instance", "cam/", strip_prefix=True
+    )
+    v_cm = filt_view.model_config.head_configs.centered_instance.confmaps
+    assert v_cm.chirality_anterior_node == "front"
+    assert v_cm.chirality_posterior_node == "back"
+    assert list(v_cm.chirality_bilateral_pairs) == [["side_a", "side_b"]]
+    assert v_cm.chirality_view_factored is True
+    with pytest.raises(ValueError, match="unpaired"):
+        filter_training_config(
+            cfg_view, "centered_instance", ["cam/front", "cam/side_a", "cam/back"]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -549,14 +616,24 @@ def test_filter_training_config_rewrites_chirality_and_prompt_symmetrize_indices
 # ---------------------------------------------------------------------------
 
 
-def test_prompt_symmetrize_pairs_and_invariance():
+def test_prompt_symmetrize_pairs_and_invariance(tmp_path):
     edge = [["front", ["side_a", "side_b"]], "back"]
     spec_names = PromptSpec.build(
         PARTS, [edge], neighbors=True, symmetrize_pairs=[["side_a", "side_b"]]
     )
     spec_idx = PromptSpec.build(
-        PARTS, [edge], neighbors=True, symmetrize_pairs=[[1, 2]]
+        PARTS,
+        [edge],
+        neighbors=True,
+        part_names=PARTS,
+        symmetrize_pairs=[[1, 2]],
     )
+    spec_idx_only = PromptSpec.build(
+        [0, 1, 2, 3],
+        [[[0, [1, 2]], 3]],
+        neighbors=True,
+        symmetrize_pairs=[[1, 2]],
+    ).bind(PARTS)
     spec_pre = PromptSpec.from_preprocessing(
         {
             "prompt_mode": "keypoints_neighbors",
@@ -568,8 +645,59 @@ def test_prompt_symmetrize_pairs_and_invariance():
     )
     assert spec_names.symmetrize_pairs == ((1, 2),)
     assert spec_idx.symmetrize_pairs == ((1, 2),)
+    assert spec_idx_only == spec_names
     assert spec_pre == spec_names
     assert spec_names.channels == 10
+
+    # Mixing string prompt_nodes with integer symmetrize_pairs without part_names
+    # must fail (exact same contract as prompt_edges).
+    with pytest.raises(ValueError, match="not in prompt_nodes"):
+        PromptSpec.build(PARTS, [edge], symmetrize_pairs=[[1, 2]])
+
+    # Regression: len(part_names) > len(prompt_nodes); integers index part_names,
+    # NOT prompt_nodes positions!
+    six_parts = ["n0", "n1", "n2", "n3", "n4", "n5"]
+    subset_spec = PromptSpec.from_preprocessing(
+        {
+            "prompt_mode": "keypoints_neighbors",
+            "prompt_nodes": ["n0", "n2", "n4", "n5"],
+            "prompt_edges": [[["n0", ["n2", "n4"]], "n5"]],
+            "prompt_symmetrize_pairs": [[2, 4]],
+        },
+        part_names=six_parts,
+    )
+    assert subset_spec.symmetrize_pairs == ((1, 2),)
+
+    # Training warp dataset factory passes part_names into PromptSpec.from_preprocessing.
+    import cv2
+    from sleap_nn.data.custom_datasets import _get_warp_centered_instance_datasets
+
+    img_path = tmp_path / "f0.png"
+    cv2.imwrite(str(img_path), np.full((128, 128, 3), 80, dtype=np.uint8))
+    sk6 = sio.Skeleton(nodes=six_parts)
+    pts6 = np.array(
+        [[60, 30], [60, 40], [50, 45], [60, 60], [70, 45], [60, 90]], dtype=np.float32
+    )
+    vid = sio.Video.from_filename([str(img_path)])
+    lf = sio.LabeledFrame(
+        video=vid,
+        frame_idx=0,
+        instances=[sio.Instance.from_numpy(pts6, skeleton=sk6)],
+    )
+    labels = sio.Labels(labeled_frames=[lf], videos=[vid], skeletons=[sk6])
+    warp_cfg = _unet_centered_cfg()
+    warp_cfg.model_config.head_configs.centered_instance.confmaps.part_names = six_parts
+    warp_cfg.data_config.preprocessing.crop_pipeline = "warp"
+    warp_cfg.data_config.preprocessing.crop_mode = "bbox"
+    warp_cfg.data_config.preprocessing.crop_size = 64
+    warp_cfg.data_config.preprocessing.prompt_mode = "keypoints"
+    warp_cfg.data_config.preprocessing.prompt_nodes = ["n0", "n2", "n4", "n5"]
+    warp_cfg.data_config.preprocessing.prompt_symmetrize_pairs = [[2, 4]]
+    train_ds, val_ds = _get_warp_centered_instance_datasets(
+        [labels], [labels], warp_cfg, "unet", {}
+    )
+    assert train_ds.prompt_spec.symmetrize_pairs == ((1, 2),)
+    assert val_ds.prompt_spec.symmetrize_pairs == ((1, 2),)
 
     kpts = torch.tensor([[[16.0, 12.0], [10.0, 24.0], [34.0, 28.0], [20.0, 50.0]]])
     vis = torch.tensor([[1.0, 0.9, 0.5, 0.8]])
@@ -792,7 +920,7 @@ def test_strip_dataset_residual_head_in_checkpoints_and_loaders(tmp_path):
     raw_sd["model.dataset_residual_head.dataset_weight"] = torch.randn(4, 4, 16)
     raw_sd["model.dataset_residual_head.dataset_bias"] = torch.randn(4, 4)
     raw_sd["dataset_residual_head.proj.weight"] = torch.randn(16, 16, 1, 1)
-    raw_sd["tail_losses.trace_head.conv.weight"] = torch.randn(1, 16, 1, 1)
+    raw_sd["legacy_losses.trace_head.conv.weight"] = torch.randn(1, 16, 1, 1)
 
     cleaned = prepare_state_dict_for_safetensors(raw_sd)
     assert not any("dataset_residual_head" in k for k in cleaned)

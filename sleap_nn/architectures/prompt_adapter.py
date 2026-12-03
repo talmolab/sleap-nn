@@ -243,10 +243,9 @@ class PromptSpec:
         """Parse ``prompt_nodes`` / ``prompt_edges`` / ``prompt_symmetrize_pairs``.
 
         Nodes are names or indices into ``part_names`` (the model's nodes); with
-        ``part_names`` indices become names. Without them, an edge or symmetry
-        pair refers to a node the way ``prompt_nodes`` does (or, for
-        ``symmetrize_pairs`` with string ``prompt_nodes`` and no ``part_names``,
-        an integer index directly addresses a position in ``prompt_nodes``).
+        ``part_names`` indices become names. Without them, edges and symmetry
+        pairs must refer to nodes the same way ``prompt_nodes`` does (both by
+        name or both by index).
         """
         if not prompt_nodes:
             raise ValueError("prompt_nodes must list at least one node.")
@@ -262,19 +261,11 @@ class PromptSpec:
 
         def position(name: Any, what: str = "prompt_edges endpoint") -> int:
             ref = node_ref(name, part_names)
-            if ref in lookup:
-                return lookup[ref]
-            if (
-                what == "prompt_symmetrize_pairs entry"
-                and part_names is None
-                and isinstance(ref, int)
-                and all(isinstance(a, str) for alts in nodes for a in alts)
-                and 0 <= ref < len(nodes)
-            ):
-                return ref
-            raise ValueError(
-                f"{what} {name!r} is not in prompt_nodes {[list(a) for a in nodes]}."
-            )
+            if ref not in lookup:
+                raise ValueError(
+                    f"{what} {name!r} is not in prompt_nodes {[list(a) for a in nodes]}."
+                )
+            return lookup[ref]
 
         def endpoint(value: Any) -> Tuple[Tuple[int, ...], ...]:
             alts = [value] if _is_single(value) else list(value)
