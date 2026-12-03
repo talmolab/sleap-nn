@@ -104,6 +104,35 @@ Unlike `--filter_overlapping_method oks` (a legacy OKS with one falloff constant
 the instance's own keypoint box as its scale), `--oks_nms` uses COCO's per-node OKS.
 See [COCO-Style Evaluation](coco-evaluation.md).
 
+## Stage-2 Pose-OKS Duplicate NMS (Top-Down)
+
+For top-down pipelines (both checkpoints and exported models), opt-in Stage-2
+duplicate suppression (`pose_oks_duplicate_nms`) combines stage-1 bounding-box
+IoU with stage-2 refined Pose-OKS to drop duplicate detections greedily by
+instance score:
+
+```bash
+sleap-nn predict -i video.mp4 -m models/detector/ -m models/pose/ \
+    --pose_nms_oks_threshold 0.5 --pose_nms_box_iou 0.6
+```
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `--pose_nms_oks_threshold` / `--pose-nms-oks-threshold` | Stage-2 Pose-OKS threshold in `[0, 1]` (enables Stage-2 Pose-NMS when set) | `None` (disabled) |
+| `--pose_nms_box_iou` / `--pose-nms-box-iou` | Box-IoU threshold in `[0, 1]` for unconditional duplicate suppression when Pose-NMS is enabled | `0.60` |
+
+A lower-scoring instance is suppressed if its box IoU with a kept instance
+exceeds `--pose_nms_box_iou`, or if its box IoU is at least `pose_nms_min_box_iou`
+(`0.20`) and its Pose-OKS (scale `pose_nms_oks_sigma: 0.10`) over at least
+`pose_nms_min_shared_kpts` (`3`) shared keypoints with confidence at least
+`pose_nms_min_kpt_conf` (`0.25`) meets or exceeds `--pose_nms_oks_threshold`.
+The finer knobs are configurable on `PostprocessConfig` in Python.
+
+For `centered_instance` models trained with a ProbPose head,
+`--probpose_threshold` / `--probpose-threshold` (default `0.0`, disabled)
+additionally drops keypoints whose predicted in-crop probability falls below the
+threshold (see [ProbPose head](topdown-pose-options.md#probpose-head)).
+
 ## Combining Filters
 
 All filters can be combined. They are applied in order: rescoring → node count →

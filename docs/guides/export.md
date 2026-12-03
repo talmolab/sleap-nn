@@ -84,7 +84,11 @@ sleap-nn export MODEL_PATH [options]
 | `--precision` | TensorRT precision (see [Precision](#tensorrt-precision)) | `fp32`, `fp16`, `tf32`, `bf16` | `fp16` |
 | `--max-instances` | Max instances per frame | `INT` | `20` |
 | `--max-batch-size` | Max batch size (TensorRT profile; larger batches run in chunks of it) | `INT` | `8` |
-| `--opt-batch-size` | TensorRT: batch the engine's kernels are tuned for (profile `opt`; for throughput, the batch you run); ignored for `--format onnx` (noted in the metadata). Unset, the engine is tuned for batch 1 | `INT` | unset |
+| `--opt-batch-size` | TensorRT: batch the engine's kernels are tuned for (profile `opt`, recorded in `model.trt.metadata.json`; for throughput, the batch you run); ignored for `--format onnx` (noted in the metadata). Unset, the engine is tuned for batch 1 | `INT` | unset |
+| `--fuse-bn` / `--no-fuse-bn` | Fold `Conv2d`/`ConvTranspose2d` + `BatchNorm2d` pairs algebraically before ONNX tracing so exported direct decoders contain zero `BatchNormalization` nodes | Flag | `--fuse-bn` |
+| `--peak-refinement` | **Experimental**, `centered_instance` (not `--network-only`): `window_soft_argmax` exports a static-shape float32 graph that refines peaks in-graph (`peaks_px`, `peak_vals`, plus auxiliary heads when present; `--soft-argmax-window` 5, `--soft-argmax-beta` 8.0). Runs natively in `sleap-nn predict` and `Predictor.from_export_dir` | `none`, `window_soft_argmax` | `none` |
+| `--export-confmaps` | With `--peak-refinement window_soft_argmax`: also emit raw confidence maps (`confmaps`) for external scorers | Flag | `false` |
+| `--export-query-features` | `bbox_detr` only: also emit final decoder query embeddings (`pred_query_features`, shape `(batch, num_queries, hidden_dim)`) for external scorers | Flag | `false` |
 | `--strongly-typed` | **Experimental.** TensorRT 10.x: build fp16 / bf16 strongly typed, with the precision in the graph, as TensorRT 11 always does (see [Precision](#tensorrt-precision)) | Flag | `false` |
 | `--force-precision` | Build fp16 / bf16 even for a family whose reduced-precision engines fail its fp32 graph (multi-class bottom-up; see [Precision](#tensorrt-precision)) | Flag | `false` |
 | `--fp32-attention-logits` / `--no-fp32-attention-logits` | **Experimental.** With `--precision fp16`, strongly typed: keep each attention block's logits product (Q.K^T) in fp32 (see [fp16 for ViT backbones](#fp16-for-vit-backbones-fp32-attention-logits)) | Flag | on for plain-ViT backbones, off otherwise |
@@ -140,6 +144,20 @@ How the reduced precisions are built depends on the TensorRT version:
   convolution and the node feeding it.
 - `--strongly-typed` builds TensorRT 10.x engines the TensorRT 11 way (all of the
   above), to check an upgrade's numbers before making it.
+- **Multi-scope FP16-E for pose models:** under strongly typed `--precision fp16`
+  (TensorRT 11, `--strongly-typed`, or plain-ViT fp16 builds on TensorRT >= 10.13),
+  a `centered_instance` graph that computes coordinates in-graph (such as
+  `--peak-refinement window_soft_argmax`) and includes auxiliary pose heads
+  (`ProbPoseHead`, `ImCorrRefinementHead`, `ChiralityHead`) or a `CosineConv2d`
+  head casts `backbone/`, `head_layers`, and `probpose_head` to fp16 while
+  explicitly excluding sensitive probability, coordinate, and refinement sub-scopes
+  (`probpose_head/Softmax`, `probpose_head/mlp/mlp.3`,
+  `probpose_head/eoks_mlp/eoks_mlp.3`, `window_soft_argmax`, `/Sigmoid`,
+  `imcorr_head`, `chirality_head`) so they remain strictly in fp32 (recorded in
+  `model.trt.metadata.json` under `graph_casts.exclude_scopes` and
+  `graph_casts.fp32_nodes_in_scope["excluded scope"]`). Combined with `--fuse-bn`
+  (on by default), direct ViT decoders also contain zero `BatchNormalization` ops,
+  avoiding unnecessary fp32 `Cast` boundaries.
 
 `model.onnx` itself stays fp32. On the strongly typed path the graph TensorRT parsed is
 saved as `tensorrt_graph/model.<precision>.onnx` at the export's opset: the fp16 graph
@@ -328,14 +346,22 @@ style's default suppression (0.45 for SSD, none for CenterNet and DETR). Node fi
 `--node-prefix` / `--strip-prefix`); `--node_prefix` at prediction time is refused for
 an exported network. `--max-batch-size` is a TensorRT engine's batch limit: larger
 crop batches run in chunks of it. A TensorRT engine runs on the CUDA device `--device`
-names (`cuda`: the current one; `cuda:N`: card N). A box detector
-exported at another size (`--input-height` / `--input-width`, default the training
+names (`cuda`: the current one; `cuda:N`: card N). A box detector exported at another size (`--input-height` / `--input-width`, default the training
 size) has that size written to the export's metadata and copied training config; a
-`bbox_detr` graph is exported at that fixed height and width (CenterNet and SSD graphs
-keep a dynamic size). A `--network-only` graph is traced and profiled at the size the
+`bbox_detr` graph validates `--input-height` and `--input-width` as positive multiples
+of the detector token stride and traces (and TensorRT-profiles) at that exact fixed
+height and width (CenterNet and SSD graphs keep a dynamic size). A `--network-only` graph is traced and profiled at the size the
 pipeline feeds it (the trained crop size times the trained scale in whole pixels,
 padded to the backbone's stride), so `--input-scale`, `--crop-size`, `--input-height` and
 `--input-width` are refused with `--network-only`.
+
+Alternatively, a stage-2 `centered_instance` model can be exported with
+`--peak-refinement window_soft_argmax` (see
+[Refined-peaks graph](topdown-pose-options.md#refined-peaks-graph)), which fuses
+peak finding and auxiliary heads (`imcorr_xy`, `probpose`, `probpose_eoks`,
+`chirality`, plus optional `confmaps` via `--export-confmaps`) into the exported
+graph and runs natively in `sleap-nn predict -m exports/detector -m exports/pose`
+and `Predictor.from_export_dir(["exports/detector", "exports/pose"])`.
 
 ### Multi-Class
 
@@ -362,9 +388,15 @@ centered-instance models (`crop_mode: bbox`) can only be exported this way; see
 
 ### Bounding-Box Detectors
 
-`bbox_centernet` and `bbox_ssd` export the network only; box decoding runs on
-the host. See [Bounding-box detection](bbox-detection.md#export-onnx-tensorrt).
-A detector + top-down pair cannot be exported as one bundle yet.
+`bbox_centernet`, `bbox_ssd`, and `bbox_detr` (including keypoint `bbox_detr`
+models, which emit `pred_keypoints` and `pred_keypoint_logits`, plus opt-in
+`pred_query_features` with `--export-query-features`) export the network only;
+box decoding runs on the host. See
+[Bounding-box detection](bbox-detection.md#export-onnx-tensorrt) and
+[DETR box detector](bbox-detr.md#export-onnx-tensorrt).
+A detector + top-down pair cannot be exported as one combined graph; export each
+stage separately and pass both export directories to `sleap-nn predict` or
+`Predictor.from_export_dir`.
 
 ### Re-ID Embedding
 
@@ -481,16 +513,30 @@ export_to_tensorrt(model, "model.trt", input_shape=(1, 1, 192, 192))
 ### Inference
 
 Run an exported model through the unified pipeline by pointing a `Predictor` at
-the export directory written by `sleap-nn export` (it contains `export_metadata.json`):
+one export directory (including refined-peaks `centered_instance` exports) or a
+two-stage pair of export directories (`[detector_export, pose_export]` or
+`[centroid_export, pose_refined_export]`) written by `sleap-nn export`:
 
 ```python
 from sleap_nn.inference import Predictor
 
+# Single export directory (single-stage, detector, combined top-down, or refined-peaks pose)
 predictor = Predictor.from_export_dir("exports/my_model", runtime="onnx")
+labels = predictor.predict("video.mp4")
+
+# Two-stage exported pipeline (e.g. DETR detector + refined-peaks pose)
+predictor = Predictor.from_export_dir(
+    ["exports/detector", "exports/pose"],
+    runtime="tensorrt",
+    probpose_threshold=0.5,
+    chirality_view="auto",
+    pose_nms_oks_threshold=0.5,
+)
 labels = predictor.predict("video.mp4")
 ```
 
-The CLI equivalent is `sleap-nn predict -m exports/my_model --runtime onnx -i video.mp4`.
+The CLI equivalent is `sleap-nn predict -m exports/my_model --runtime onnx -i video.mp4`
+(or `-m exports/detector -m exports/pose` for a two-stage pair).
 
 ---
 
@@ -518,7 +564,7 @@ for a multi-class top-down pair).
 - **Some values are fixed at the traced frame size** - A combined top-down export samples each crop with a grid sized for the frame size it was traced at (`--input-height` / `--input-width`, default the training `max_height` x `max_width`): at other frame sizes its centroids are right, but each crop covers `crop_size` times (frame size / traced size) pixels, so its points are off; export at the frame size you will predict on. A bottom-up graph scores connections with the maximum edge length computed from its PAF size at trace time (`max_edge_length_ratio`), not at each frame's size
 - **Bottom-up grouping on CPU** - PAF matching can't be GPU-accelerated
 - **No segmentation export** - Segmentation model types are not exportable yet (see [Not Exportable Yet](#not-exportable-yet))
-- **Standalone centered-instance takes crops** - For full-frame inference export a combined top-down bundle (a standalone *centroid* model exports fine — see [Standalone Centroid](#standalone-centroid)), or export it `--network-only` and run it inside `sleap-nn predict` (see [Detector + box-scaled top-down](#detector-box-scaled-top-down-part-stage-network-only-exports))
+- **Standalone centered-instance takes crops** - For full-frame inference export a combined top-down bundle (a standalone *centroid* model exports fine — see [Standalone Centroid](#standalone-centroid)), or export it `--network-only` or `--peak-refinement window_soft_argmax` and run it inside `sleap-nn predict` / `Predictor.from_export_dir` (see [Detector + box-scaled top-down](#detector-box-scaled-top-down-part-stage-network-only-exports))
 
 ---
 

@@ -534,10 +534,12 @@ trainer_config:
     # teacher_input_scale: 1.5     # other crop paths: the student crop upsampled
 ```
 
-The teacher stays frozen and outside the checkpoint; the distillation terms fade
-out linearly over the run. Box detectors (`bbox_*`, experimental, stage 1) learn
-from a box-detector teacher's detections instead of heatmaps
-(`teacher_score_threshold`, default `0.5`). See
+The teacher stays frozen and outside the checkpoint; stage-1 distillation weights
+support `linear`, `cosine` (with `min_weight` floor), or `none` decay, and pose
+distillation also supports Gram subspace and auxiliary head KD (`gram_kd_*`,
+`probpose_kd_weight`, `eoks_kd_weight`, `chirality_kd_weight`). Box detectors
+(`bbox_*`, experimental, stage 1) learn from a box-detector teacher's detections
+instead of heatmaps (`teacher_score_threshold`, default `0.5`). See
 [Distillation](../guides/distillation.md).
 
 ### Coordinate Losses (experimental)
@@ -683,7 +685,7 @@ trainer_config:
 | `reseed_on_resume` | bool | `false` | On resume, seed with `seed + epoch` so the resumed epochs do not repeat the first epochs' order and augmentation draws ([Resume & Fine-Tune](../guides/resume-finetune.md)) |
 | `freeze_schedule` | FreezeScheduleConfig | `null` | Freeze `targets` (selectors, default `[encoder]`) until `unfreeze_at_step` (`null` = whole run) |
 | `distillation` | DistillationConfig | `null` | **Experimental.** Teacher → student (`stage: 1`) or head self-distillation (`stage: 2`); box detectors: stage 1 from a box-detector teacher; see [Distillation](../guides/distillation.md) |
-| `chain_losses` | ChainLossesConfig | `null` | **Experimental**, `centered_instance`: S2HAND / BLAPose / TRACE / RSPose losses on named node chains (`keypoint_chains`, `scale_pairs`), each off by default. See [Chain losses](../guides/topdown-pose-options.md#chain-losses) |
+| `chain_losses` | ChainLossesConfig | `null` | **Experimental**, `centered_instance`: S2HAND / BLAPose / TRACE / RSPose losses on named node chains (`keypoint_chains`, `scale_pairs`) and `DiagonalFisherBlockSplit` (`fisher_split_enabled`, `fisher_split_weight`, `fisher_split_blocks`, `fisher_split_ema`), each off by default. See [Chain losses](../guides/topdown-pose-options.md#chain-losses) |
 | `coordinate_losses` | CoordinateLossesConfig | `null` | **Experimental.** Coordinate losses through a frozen linear keypoint autoencoder (`centered_instance` only); see [CoordinateLossesConfig](#coordinatelossesconfig). Left out of the saved `training_config.yaml` when unset |
 | `optimizer_name` | str | `Adam` | Optimizer: `Adam`, `AdamW` or (**experimental**) `SPDAdamW`, which projects the decayed weights of a `pretrained` backbone's encoder toward their pretrained values; on a model without a pretrained encoder (or without `optimizer.weight_decay`) it warns and trains as AdamW (see [Top-down pose options](../guides/topdown-pose-options.md#spdadamw-and-gram-anchoring)) |
 | `precision` | str | `"32"` | Lightning precision: `"32"`, `"bf16-mixed"`, `"16-mixed"` |
@@ -697,6 +699,8 @@ trainer_config:
 | `val_check_interval` | int/float | `null` | Validate every N training batches (int, across epochs) or epoch fraction (float) |
 | `throughput_log_every_n_steps` | int | `50` | `perf/*` throughput window (0 disables) |
 | `confmap_fg_bg_diagnostics` | bool | `null` | Log confmap fg/bg MSE split (`null` = centroid only) |
+| `dataset_residual_rank` | int | `0` | **Experimental**, `centered_instance`: low-rank width for the training-only per-dataset residual offset head (`0` = off; auto-sized from `len(train_labels_path)`, stripped on inference/safetensors export) |
+| `dataset_residual_l2` | float | `0.0` | L2 shrinkage penalty weight on the training-only per-dataset residual head (`0.0` = off) |
 | `ema` | EMAConfig | off | Weight EMA; see [EMAConfig](#emaconfig) |
 | `balanced_sampler` | BalancedSamplerConfig | `null` | Per-file batch composition for `crop_pipeline: warp`, the `bbox_*` models and (experimental) the `bottomup`, `centroid` and `single_instance` models (ignored with tiling, with a warning; see [Frame models on several skeletons](../guides/multi-skeleton-pool.md#balanced-batches)): fixed per-file `counts`, or `weights` rounded to the batch size; with `per_sample: true` each sample's file is drawn with probability `weights` instead (any number of files at any batch size); `bbox_*` with `per_sample`: `overlap_weight` (**experimental**; default `1.0`, off) draws frames whose labelled boxes overlap by at least `overlap_min` (default `0.25`) of the smaller box that many times as often within their file. Per-rank streams, resumed from checkpoints. See [Fast top-down data path](../guides/warp-data-path.md#mixing-datasets) |
 

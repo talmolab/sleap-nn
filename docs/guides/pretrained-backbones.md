@@ -307,8 +307,12 @@ reaches stride 2 itself. `output_stride` can be at most `s`: the decoder needs a
 least two pyramid levels.
 
 **Unused parameters.** Only the tapped layers feed the neck, and the encoder
-stops after the deepest tap (timm's `stop_early`; an HF encoder's block loop is
-cut short, with every block kept in the state dict). On the plain-ViT path (Case C and the Case B token path),
+stops after the deepest tap (for `timm` ViTs, unused tail blocks `blocks[last:]`
+are physically truncated from `timm_model.blocks` so inference and export carry
+no dead layers, with a `load_state_dict` pre-hook that drops dead
+`blocks.{>=last}.*` keys when loading older untruncated checkpoints under
+`strict=True`; an HF encoder's block loop is cut short with every block kept in
+the state dict). On the plain-ViT path (Case C and the Case B token path),
 encoder parameters that cannot receive a gradient — blocks after the deepest
 tap, final/pooler norms, pooling heads (CLIP's `post_layernorm`, SigLIP's
 attention-pool head), unused mask tokens — are found by a dummy backward pass at

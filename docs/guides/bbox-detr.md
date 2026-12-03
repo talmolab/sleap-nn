@@ -530,16 +530,23 @@ What it does:
   are written as missing; a detection with no point above it keeps its box but gets
   no instance. `visibility_threshold` is read from the model's
   `training_config.yaml` (edit it there; `sleap-nn predict` has no option for it).
+  Pass `--bbox_vis_beta` / `--bbox-vis-beta` (default `0.0`, off; Python:
+  `bbox_vis_beta=` / `PostprocessConfig.bbox_vis_beta`) to rescale detection
+  scores by `mean(kpt_vis) ** beta` before thresholding and NMS (works on both
+  checkpoints and exported models).
 
-Not supported yet: ONNX / TensorRT export of such a model (refused with a message;
-run it from its checkpoint; a detector and top-down model pair is not exportable as
-one bundle for any detector), box distillation into a keypoint student (refused),
-and keypoints in the training gallery
-and epoch-end evaluation (which score boxes only). With more than one category, the
-epoch-end box metrics (and the checkpoint they select) still decode (query,
-category) pairs as for a box detector, so one query can count as two detections
-there, while prediction gives one detection per query; with one category the two
-are the same.
+Keypoint `bbox_detr` models export to ONNX and TensorRT (`pred_logits`,
+`pred_boxes`, `pred_keypoints`, `pred_keypoint_logits`, plus optional
+`pred_query_features` with `--export-query-features`) and run natively via
+`sleap-nn predict` and `Predictor.from_export_dir` (including as stage 1 paired
+with a stage-2 pose export). Not supported yet: exporting a detector and
+top-down model pair as a single combined graph (export each stage separately),
+box distillation into a keypoint student (refused), and keypoints in the
+training gallery and epoch-end evaluation (which score boxes only). With more
+than one category, the epoch-end box metrics (and the checkpoint they select)
+still decode (query, category) pairs as for a box detector, so one query can
+count as two detections there, while prediction gives one detection per query;
+with one category the two are the same.
 
 ## More training options (experimental)
 
@@ -630,9 +637,22 @@ kept in fp32; see [TensorRT precision](export.md#tensorrt-precision).
 
 As for the other detectors ([Box detection](bbox-detection.md#export-onnx-tensorrt)),
 the graph holds the network only (`pred_logits`, `pred_boxes` of the final decoder
-layer) and the exported-model adapter rebuilds the set decoder (`num_select` top-k)
+layer, plus `pred_keypoints` / `pred_keypoint_logits` when the keypoint branch is
+enabled) and the exported-model adapter rebuilds the set decoder (`num_select` top-k)
 and the resize (`resize_mode`, `max_height` / `max_width`) from the copied
 `training_config.yaml`, so the host-side steps are the checkpoint path's own.
+
+- **Multi-resolution export:** pass `--input-height` and `--input-width` to export
+  at a resolution different from the training config (validated as positive
+  multiples of the detector token stride); the graph is traced and
+  TensorRT-profiled at that exact resolution, and the new size is written into
+  `export_metadata.json` and the copied `training_config.yaml`.
+- **Optional decoder query features:** pass `--export-query-features` (off by
+  default) to also emit slot-aligned final decoder query embeddings as
+  `pred_query_features` `(batch, num_queries, hidden_dim)` for external scorers.
+  In Python, pass `return_features=True` (`PostprocessConfig.return_features`)
+  to populate `Outputs.pred_query_features` `(B, I, D)` on both checkpoint and
+  exported `bbox_detr` predictors.
 
 A `bbox_detr` graph takes a **float32** input by default (`--input-dtype auto`): it
 receives the checkpoint path's own resized frame, so exported boxes match checkpoint

@@ -207,7 +207,10 @@ Unset values come from the model's training config.
 | `--part_prefix` | Part stage | Prefix for the part nodes in the merged skeleton | `STR` | None |
 | `--part_streaming` | Part stage | **Experimental.** Run `--part_model` on each batch right after the pose stage (no second read of the frames), with a running crop floor instead of the whole-video floor; with `session_floor`, results depend on `--batch_size` (see [Streaming part stage](../guides/part-stage.md#streaming-part-stage-part_streaming)) | Flag | `false` |
 
-Exported models do no sub-pixel refinement and refuse `--flip_test`. See
+Standard exported models bake grid peak finding into the graph and do no
+sub-pixel refinement; refined-peaks `centered_instance` exports
+(`--peak-refinement window_soft_argmax`) refine peaks in-graph and run natively
+in `sleap-nn predict`. Exported models refuse `--flip_test`. See
 [Sub-pixel refinement and flip-test](../guides/inference-guide.md#sub-pixel-refinement-and-flip-test).
 See [Predicting a subset of nodes](../guides/inference-guide.md#predicting-a-subset-of-nodes)
 for `--nodes` / `--node_prefix`.
@@ -344,11 +347,17 @@ shown). Giving a classic-only option to a MOT tracker, or a MOT-only option to
 directory containing `model.onnx` or `model.trt`, it runs the exported-model
 runtime instead of loading a trained checkpoint.
 
-On an exported model, the peak threshold and refinement, preprocessing
+On a standard exported model, the peak threshold and refinement, preprocessing
 overrides, checkpoint paths, `--anchor_part`, `--centroid_only`, the PAF options
 `--max_edge_length_ratio` / `--dist_penalty_weight` / `--n_points`, and the
 segmentation options and `--bbox_nms_iou` were baked in at export time or do not
-exist there: they are ignored without a warning. `--boxes`, `--nodes` / `--node_prefix` and
+exist there: they are ignored without a warning. Refined-peaks
+`centered_instance` exports (`--peak-refinement window_soft_argmax`, alone or
+paired with an exported detector/centroid directory) run natively and honor
+`--peak_threshold`, `--probpose_threshold`, `--chirality_view`,
+`--pose_nms_oks_threshold`, and `--pose_nms_box_iou` post-graph; exported
+keypoint `bbox_detr` detectors also honor `--bbox_vis_beta`, `--peak_threshold`,
+and `--bbox_nms_iou`. `--boxes`, `--nodes` / `--node_prefix` and
 `--flip_test` stop with an error on an exported model directory;
 `--upload_batches` and `--memory_format` are ignored with a warning (both work
 for network-only export folders passed as `--model_paths`). `--max_instances`, `--min_instance_peaks`,
@@ -518,7 +527,7 @@ sleap-nn export MODEL_PATH [MODEL_PATH_2] [-o OUTPUT_DIR] [OPTIONS]
 | `--format` | `-f` | Export format | `onnx`, `tensorrt`, `both`, `safetensors` | `onnx` |
 | `--precision` | | TensorRT precision | `fp32`, `fp16`, `tf32`, `bf16` | `fp16` |
 | `--max-instances` | | Max instances per frame | `INT` | `20` |
-| `--peak-refinement` | | **Experimental**, `centered_instance` (not `--network-only`): `window_soft_argmax` exports a float32 graph that refines each node's peak in the graph (`peaks_px`, `peak_vals`; no threshold applied). See [Refined-peaks graph](../guides/topdown-pose-options.md#refined-peaks-graph) | `none`, `window_soft_argmax` | `none` |
+| `--peak-refinement` | | **Experimental**, `centered_instance` (not `--network-only`): `window_soft_argmax` exports a float32 graph that refines each node's peak in the graph (`peaks_px`, `peak_vals`, plus `imcorr_xy`, `probpose`, `probpose_eoks`, `chirality` when present; no threshold applied in-graph). Runs natively in `sleap-nn predict` / `Predictor.from_export_dir`. See [Refined-peaks graph](../guides/topdown-pose-options.md#refined-peaks-graph) | `none`, `window_soft_argmax` | `none` |
 | `--soft-argmax-window` / `--soft-argmax-beta` | | Its window side and inverse temperature | `INT` / `FLOAT` | `5` / `8.0` |
 | `--fuse-bn` / `--no-fuse-bn` | | Fold `Conv2d`/`ConvTranspose2d` + `BatchNorm2d` pairs before ONNX tracing so exported graphs contain zero `BatchNormalization` nodes | Flag | `--fuse-bn` |
 | `--export-confmaps` | | With `--peak-refinement window_soft_argmax`: also emit raw confidence maps (`confmaps`) for external scorers | Flag | `false` |
@@ -535,7 +544,7 @@ sleap-nn export MODEL_PATH [MODEL_PATH_2] [-o OUTPUT_DIR] [OPTIONS]
 | `--verify` / `--no-verify` | | Validate the exported ONNX graph (`onnx.checker`) | Flag | `--verify` |
 | `--opset-version` | | ONNX opset | `INT` | `17` |
 | `--input-scale` | | Input scale (unset: training config) | `FLOAT` | None |
-| `--input-height` / `--input-width` | | Fixed input size | `INT` | None |
+| `--input-height` / `--input-width` | | Fixed input size (`bbox_detr`: validated as positive multiples of the detector token stride) | `INT` | None |
 | `--crop-size` | | Top-down crop size (unset: training config) | `INT` | None |
 | `--max-peaks-per-node` | | Bottom-up: peak candidates kept per node | `INT` | `20` |
 | `--n-line-points` | | Bottom-up: points sampled along each PAF line | `INT` | `10` |

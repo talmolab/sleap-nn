@@ -722,8 +722,9 @@ External HuggingFace / timm backbone (`backbone_config.pretrained`). See the
 | `vit_decoder_channels` | int | `256` | Channels of the `classic` deconv blocks |
 | `vit_decoder_norm` | str | `batch` | **Experimental**, `classic`: `batch` or `group` normalization (see [Top-down pose options](../guides/topdown-pose-options.md#vit-decoder-options)) |
 | `vit_decoder_upsample` | str | `deconv` | **Experimental**, `classic`: `deconv` or `pixelshuffle` |
-| `vit_decoder_pepa_tcsu` | bool | `false` | **Experimental**, `classic`: zero-initialized learned-offset upsampler |
-| `vit_detail_skip` | bool | `false` | **Experimental**, direct decoder with `output_stride: 4`: zero-initialized convolutional skip from the input (`vit_detail_skip_channels` (64), `vit_detail_skip_strip`, `vit_detail_skip_anchor_gate`) |
+| `vit_decoder_pepa_tcsu` | bool | `false` | **Experimental**, `classic`: zero-initialized learned-offset upsampler (`vit_decoder_pepa_tcsu_norm` overrides `vit_decoder_norm` with `batch` or `group`) |
+| `vit_detail_skip` | bool | `false` | **Experimental**, direct decoder with `output_stride: 4`: zero-initialized convolutional skip from the input (`vit_detail_skip_channels` (64), `vit_detail_skip_norm` (`batch`/`group`/`null`), `vit_detail_skip_strip`, `vit_detail_skip_anchor_gate`); also exposes stride-2 stem features (`detail_s2`) for `imcorr_head` |
+| `vit_sage_layers` | list[int] | `null` | **Experimental**, direct decoder: 1-indexed ViT layers (>=2) fused via `SAGEMultiDepthFusion` (`vit_sage_bottleneck` (64), `vit_sage_norm` (`batch`/`group`)); overrides `layers` when set |
 | `prompt_channels` | int | `0` | **Experimental.** Input channels of the zero-initialized spatial prompt adapter; must match the data config's prompt settings (see [Spatial prompts](../guides/topdown-pose-options.md#spatial-prompts)) |
 | `prompt_sigma` / `prompt_vis_power` | float | `16.0` / `1.0` | Prompt map width at inference, and the power applied to detector visibilities |
 | `vit_final_norm` | bool | `null` | Plain ViT: normalize a last-layer tap with the encoder's own pretrained final norm instead of a fresh LayerNorm. `null` = on for `classic`/`simple`, off for `unet` |
@@ -792,6 +793,8 @@ For pose estimation on cropped instances (top-down stage 2).
 | `probpose_eoks_loss_weight` | float | `0.002` | Weight of its loss |
 | `cosine_head` | bool | `false` | **Experimental.** Cosine-similarity output convolution |
 | `cosine_scale` | float | `1.5` | Its scale |
+| `imcorr_head` | bool | `false` | **Experimental.** Local stride-2 sub-pixel coordinate refinement head (`imcorr_proj_channels` `16`, `imcorr_window` `5`, `imcorr_hidden_dim` `32`, `imcorr_max_offset` `4.0`, `imcorr_loss_weight` `0.01`; see [ImCorr refinement](../guides/topdown-pose-options.md#imcorr-sub-pixel-refinement-head)) |
+| `chirality_head` | bool | `false` | **Experimental.** 1-logit 2D handedness head (`chirality_view_factored` `false`, `chirality_loss_weight` `0.0005`, `chirality_anterior_node`, `chirality_posterior_node`, `chirality_bilateral_pairs`; see [Chirality head](../guides/topdown-pose-options.md#chirality-head-and-view-factored-handedness)) |
 
 ```yaml
 head_configs:

@@ -2,8 +2,13 @@
 
 Options for the second stage of a top-down pipeline (`centered_instance`): spatial
 keypoint prompts from a keypoint detector, crops oriented along each instance, a
-ProbPose head, more ViT decoder choices, sub-pixel refinement, chain losses and
-per-file importance sampling. Every option is **off by default**: a config that sets
+ProbPose head, image-correlated sub-pixel refinement (`ImCorrRefinementHead`),
+a handedness head (`ChiralityHead`) with view-factored bilateral permutation,
+more ViT decoder choices (including SAGE multi-depth fusion, per-submodule norms,
+BatchNorm export folding, and physical `timm` ViT block truncation), sub-pixel
+refinement, chain and diagonal-Fisher regularizers, a training-only per-dataset
+residual head, Stage-2 Pose-OKS duplicate NMS, and per-file importance sampling.
+Every option is **off by default**: a config that sets
 none of them trains and predicts exactly as before. Configs saved by this version
 do not load in earlier versions (see
 [Upgrading](#upgrading-configs-written-for-earlier-versions-of-these-options)).
@@ -53,6 +58,12 @@ model_config:
 - `prompt_mode: keypoints_neighbors` adds the same channels for the other
   instances overlapping the crop (box IoU > 0.05, their element-wise maximum),
   doubling the channel count.
+- `prompt_symmetrize_pairs`: optional list of `[node_a, node_b]` pairs (by name
+  or index into `part_names`, matching entries in `prompt_nodes`) whose rendered
+  Gaussian channels are replaced by their element-wise maximum (`torch.maximum`)
+  on both target and neighbour channels, preserving the exact channel count.
+  Useful when left and right stage-1 prompt keypoints should be treated
+  symmetrically.
 - `model_config.backbone_config.pretrained.prompt_channels` must equal the number
   of channels drawn; a mismatch is an error at config load.
 - Training checks every `prompt_nodes` entry against the training files'
@@ -104,13 +115,20 @@ data_config:
   instances use the remaining nodes (or the fallback).
 - Training uses the ground-truth points, jittered (`oriented_crop_kpt_jitter`),
   forces the fallback with probability `oriented_crop_fallback_p` (then rotating a
-  full circle), and mirrors across the crop's axis. Validation samples carry the
-  crop's inverse affine, so their predictions map back to the frame exactly.
+  full circle), optionally rotates non-fallback oriented crops by 180 degrees
+  with probability `oriented_crop_heading_flip_180_p` (default `0.0`, updating
+  spatial prompt channels from `OrientedCropSpec`, `PromptSpec`, and skeleton
+  symmetries to make stage 2 robust to inverted stage-1 headings), and mirrors
+  across the crop's axis. Validation samples carry the crop's inverse affine, so
+  their predictions map back to the frame exactly.
 - Inference needs a keypoint detector (its points are matched to the configured
   nodes by name and used when their visibility is at least
   `oriented_crop_vis_threshold`). Training (`cv2.warpAffine`) and inference
-  (`grid_sample`) crops use the same pixel-center affine. A fallback crop gets an
-  all-zero spatial prompt (its keypoints were not usable).
+  (`grid_sample`) crops use the same pixel-center affine. By default a fallback
+  crop gets an all-zero spatial prompt (its keypoints were not usable); set
+  `oriented_crop_zero_target_prompt_on_fallback: true` to zero only the target
+  prompt channels while keeping neighbour prompt channels (applied identically in
+  warp training, checkpoint inference, and exported inference).
 
 ## Border-truncating crops
 
@@ -121,6 +139,20 @@ labelled points stay inside. With oriented crops the shift pushes the back of th
 instance out of the crop. Pairs with ProbPose, which learns which points are
 outside the crop.
 
+### Warp crop augmentations
+
+Two additional warp-path augmentations live under `augmentation_config.geometric`
+(both off by default, `crop_pipeline: warp` only):
+
+- `distractor_curve_p` (`0.0`), `distractor_curve_width_min` (`2`),
+  `distractor_curve_width_max` (`5`): draws an anti-aliased cubic Bezier
+  distractor curve across the crop (supports RGB, grayscale, and dual-resolution
+  distillation teacher crops).
+- `curled_chain_warp_p` (`0.0`), `curled_chain_warp_amp` (`0.14`): requires
+  `oriented_crop: true`; applies an invertible C1 bend warp to the distal half of
+  the crop (peak transverse displacement as a fraction of crop width), warping
+  both pixels and finite keypoints analytically.
+
 ## ProbPose head
 
 `head_configs.centered_instance.confmaps.probpose_head: true` adds a small head
@@ -129,12 +161,74 @@ the crop (ProbPose, Purkrabek and Matas, CVPR 2025), trained with a binary
 cross-entropy weighted by `probpose_loss_weight`. `probpose_eoks_head: true` also
 predicts each crop's expected OKS (`probpose_eoks_loss_weight`). The warp dataset
 emits the targets, so these heads need `crop_pipeline: warp`: with the legacy
-crop pipeline they get no targets and train with no loss (no warning yet). At inference the probabilities are returned per instance
-(`Outputs.pred_probpose`), and `PostprocessConfig.probpose_threshold > 0` drops the
-points whose in-crop probability is below it (Python API).
+crop pipeline they get no targets and train with no loss (no warning yet). At
+inference the probabilities are returned per instance (`Outputs.pred_probpose`
+and `Outputs.pred_probpose_eoks`), and `--probpose_threshold` /
+`--probpose-threshold` (Python: `PostprocessConfig.probpose_threshold > 0` or
+`probpose_threshold=`) drops points whose in-crop probability falls below the
+threshold on both checkpoints and exported models.
 
 `cosine_head: true` replaces the confidence-map head's output convolution with a
 cosine-similarity one (`cosine_scale`).
+
+## ImCorr sub-pixel refinement head
+
+`head_configs.centered_instance.confmaps.imcorr_head: true` adds
+`ImCorrRefinementHead` (`model.imcorr_head`), a local sub-pixel coordinate
+refinement head that samples a static `imcorr_window x imcorr_window` patch
+(default `5`, odd) from stride-2 detail features (`detail_s2` exposed by
+`vit_detail_skip`, with fallback to decoder-stride features) around detached
+coarse windowed soft-argmax peaks via a single
+`F.grid_sample(..., align_corners=False)` call, and predicts a bounded offset
+(`imcorr_max_offset`, default `4.0` crop pixels; `imcorr_proj_channels: 16`,
+`imcorr_hidden_dim: 32`).
+
+- Zero-initialized (preserved after Xavier initialization) so initial offsets are
+  zero.
+- Trained with a masked normalized Smooth-L1 coordinate loss weighted by
+  `imcorr_loss_weight` (default `0.01`).
+- Supports `--nodes` / `--node_prefix` slicing (`slice_nodes`).
+- At inference (both checkpoint and refined-peaks export), `ImCorrCoords`
+  (`imcorr_xy` in refined-peaks exports) replaces the coarse peaks in
+  `CenteredInstanceLayer.postprocess`.
+
+## Chirality head and view-factored handedness
+
+`head_configs.centered_instance.confmaps.chirality_head: true` adds a global
+average-plus-max pooled 1-logit 2D handedness head (`model.chirality_head`)
+supervised by BCE loss (`chirality_loss_weight`, default `0.0005`) from explicit
+config-driven geometry (nothing is inferred from node names):
+
+```yaml
+model_config:
+  head_configs:
+    centered_instance:
+      confmaps:
+        chirality_head: true
+        chirality_view_factored: true
+        chirality_loss_weight: 0.0005
+        chirality_anterior_node: a
+        chirality_posterior_node: d
+        chirality_bilateral_pairs: [[b, c]]
+```
+
+- `chirality_anterior_node` / `chirality_posterior_node`: directed axis nodes
+  (by name or index into `part_names`).
+- `chirality_bilateral_pairs`: explicit `[left, right]` node pairs (by name or
+  index into `part_names`) defining the signed cross-product handedness target
+  and bilateral channel swap.
+- With `chirality_view_factored: true`, training algebraically swaps targets
+  (heatmaps, keypoints, `node_weights`, and ProbPose targets/masks) into
+  canonical negative-handedness order while supervising `ChiralityHead` on the
+  original handedness.
+- At inference, `apply_view_factored_chirality_swap` permutes bilateral channels
+  on `CenteredInstanceConfmapsHead`, `ImCorrCoords`, `ImCorrDelta`, and
+  `ProbPoseHead` (and their refined-peaks export equivalents) according to
+  `--chirality_view` / `--chirality-view` (Python: `chirality_prior=`):
+  `auto` (default, follows predicted chirality), `positive`, or `negative`.
+  Predictions also expose `Outputs.pred_chirality`. In-graph permutation is
+  skipped during training and ONNX/JIT tracing so exported graphs stay
+  static-shape and caller-controllable post-graph.
 
 ## ViT decoder options
 
@@ -142,11 +236,35 @@ For `vit_decoder: classic` (ViTPose's deconvolution decoder):
 
 - `vit_decoder_norm`: `batch` (default) or `group` normalization.
 - `vit_decoder_upsample`: `deconv` (default) or `pixelshuffle`.
-- `vit_decoder_pepa_tcsu`: a zero-initialized learned-offset upsampler.
+- `vit_decoder_pepa_tcsu`: a zero-initialized learned-offset upsampler;
+  `vit_decoder_pepa_tcsu_norm` (`batch` | `group` | `null`, default `null`)
+  overrides its normalization independently of `vit_decoder_norm`.
 - `vit_detail_skip` (`output_stride: 4` only): a light convolutional skip from the
   input image added to the decoder output, zero-initialized
-  (`vit_detail_skip_channels`, `vit_detail_skip_strip` for 1x7 + 7x1 strip
-  convolutions, `vit_detail_skip_anchor_gate` for a learned scalar gate).
+  (`vit_detail_skip_channels`, `vit_detail_skip_norm` inheriting
+  `vit_decoder_norm` when `null`, `vit_detail_skip_strip` for 1x7 + 7x1 strip
+  convolutions, `vit_detail_skip_anchor_gate` for a learned scalar gate). Also
+  exposes intermediate stride-2 stem features (`detail_s2`) for
+  `ImCorrRefinementHead` without recomputing the stem.
+- **SAGE multi-depth token fusion** (`SAGEMultiDepthFusion`,
+  `model.backbone.sage_fusion`): `vit_sage_layers` (1-indexed list of at least
+  two ViT layers, e.g. `[6, 9, 12]` or `[3, 6, 9]`; overrides `layers` when set),
+  `vit_sage_bottleneck` (default `64`), and `vit_sage_norm` (`batch` | `group`,
+  default `batch`). Fuses shallower tapped layers into the deepest tap via
+  zero-initialized 1x1 bottleneck projections and learnable per-tap `tanh`
+  residual gates.
+- **Physical `timm` ViT block truncation**: when the deepest tapped layer is
+  shallower than the full ViT depth (for example `vit_sage_layers: [3, 6, 9]` on
+  a 12-layer ViT), unused tail blocks (`blocks[last:]`) are physically removed
+  from `timm_model.blocks` so inference and export carry no dead blocks. A
+  `load_state_dict` pre-hook ignores dead `blocks.{>=last}.*` keys when loading
+  older untruncated checkpoints under `strict=True`.
+- **Algebraic BatchNorm folding (`fuse_bn_for_export`)**:
+  `Conv2d`/`ConvTranspose2d + BatchNorm2d` pairs across `ViTPoseDecoder`,
+  `PEPATCSUUpsample`, `ViTDetailSkip`, and `SAGEMultiDepthFusion` fold in place
+  before ONNX tracing (`sleap-nn export --fuse-bn`, on by default; disable with
+  `--no-fuse-bn`), leaving zero `BatchNormalization` ops in exported direct
+  decoders.
 
 ## Window soft-argmax refinement
 
@@ -154,27 +272,68 @@ For `vit_decoder: classic` (ViTPose's deconvolution decoder):
 peak with a softmax-weighted mean over its 5 x 5 neighborhood (`beta = 8`). It uses
 static shapes only, so it also runs inside exported graphs (below).
 
+## Stage-2 Pose-OKS duplicate NMS
+
+Opt-in greedy Box-IoU + Pose-OKS duplicate suppression (`pose_oks_duplicate_nms`)
+on top-down inference outputs (off by default):
+
+```bash
+sleap-nn predict -i video.mp4 -m models/detector -m models/pose \
+    --pose_nms_oks_threshold 0.5 --pose_nms_box_iou 0.6
+```
+
+- `--pose_nms_oks_threshold` / `--pose-nms-oks-threshold` (default `None`, off;
+  in `[0, 1]`): enables Stage-2 duplicate suppression.
+- `--pose_nms_box_iou` / `--pose-nms-box-iou` (default `0.60`): unconditionally
+  suppresses lower-scoring overlapping detections whose box IoU exceeds this
+  threshold.
+- Lower-scoring detections with box IoU at least `pose_nms_min_box_iou` (`0.20`)
+  are also suppressed when Pose-OKS (scale `pose_nms_oks_sigma: 0.10`) over at
+  least `pose_nms_min_shared_kpts` (`3`) shared keypoints with confidence at
+  least `pose_nms_min_kpt_conf` (`0.25`) meets or exceeds
+  `pose_nms_oks_threshold` (all configurable on `PostprocessConfig`).
+- Works identically on checkpoint and exported top-down pipelines (see
+  [Post-Processing Filters](post-processing-filters.md#stage-2-pose-oks-duplicate-nms-top-down)).
+
 ## Chain losses
 
 `trainer_config.chain_losses` adds auxiliary losses on ordered node chains (for
-example a spine or a limb), all off by default and all requiring explicit node
-names:
+example a spine or a limb) and diagonal-Fisher regularization, all off by default
+and all requiring explicit node names where chains or scales are used:
 
 ```yaml
 trainer_config:
   chain_losses:
     keypoint_chains: [[d, e, f]]   # names or part indices, anchor node first
     scale_pairs: [[a, d]]
-    s2hand_enabled: true    # bone-vector directions along each chain
-    blapose_enabled: true   # penalties on too-long hops and sharp bends
-    trace_enabled: true     # a training-only polyline head on the decoder features
-    rspose_enabled: true    # ranking loss on the labelled channels
+    s2hand_enabled: true           # bone-vector directions along each chain
+    blapose_enabled: true          # penalties on too-long hops and sharp bends
+    trace_enabled: true            # a training-only polyline head on the decoder features
+    rspose_enabled: true           # ranking loss on the labelled channels
+    fisher_split_enabled: true     # diagonal-Fisher subspace decorrelation + stability anchor
+    fisher_split_weight: 0.01      # defaults to 0.0; set > 0 alongside fisher_split_enabled: true
+    fisher_split_blocks: 3         # final transformer blocks tracked
+    fisher_split_ema: 0.95
 ```
 
 S2HAND, BLAPose and TRACE need `keypoint_chains`; BLAPose also needs `scale_pairs`
-(node pairs whose distance is the body scale). The TRACE head is training-only: it
-is saved outside the model's `state_dict`, so the checkpoint loads into a plain
-model.
+(node pairs whose distance is the body scale). `DiagonalFisherBlockSplit`
+(`fisher_split_*`; `fisher_split_weight` defaults to `0.0`, so set a positive
+weight such as `0.01` alongside `fisher_split_enabled: true`) applies channel
+subspace decorrelation and a last-block Fisher-weighted parameter stability
+anchor updated before each optimizer step.
+The TRACE head, chain losses, and `DatasetResidualHead` below are all
+training-only: they are excluded from inference and stripped on safetensors
+export (`--format safetensors`), so checkpoints reload strictly (`strict=True`).
+
+**Training-only per-dataset residual head (`DatasetResidualHead`):** set
+`trainer_config.dataset_residual_rank > 0` (default `0`, off) and optional
+`trainer_config.dataset_residual_l2` (default `0.0`) on multi-dataset
+`centered_instance` runs to attach a low-rank per-dataset residual offset head
+(auto-sized from `len(data_config.train_labels_path)`) on the Lightning module
+only. Its weights are saved outside `state_dict` (in
+`checkpoint["dataset_residual_head"]`), restored on resume, and stripped on
+inference and safetensors export for zero inference overhead.
 
 ## Dynamic importance sampling
 
@@ -204,39 +363,55 @@ without `optimizer.weight_decay`, SPDAdamW warns and trains as AdamW.
 
 ## Export
 
-Every option above exports to ONNX (tested against onnxruntime at opset 17). A
-model with spatial prompts exports a two-input graph (`image`, `prompt_maps`) with
-`--network-only`; a model with a ProbPose head also returns the head's raw outputs
-(`ProbPoseHead`, `ProbPoseEOKS`) there, so `sleap-nn predict` with the exported
-network gets the same probabilities and applies `probpose_threshold` as with the
-checkpoint.
+Every option above exports to ONNX (tested against onnxruntime at opset 17), with
+`Conv2d`/`ConvTranspose2d + BatchNorm2d` folding enabled by default (`--fuse-bn`;
+pass `--no-fuse-bn` to disable). A model with spatial prompts exports a two-input
+graph (`image`, `prompt_maps`) with `--network-only`; auxiliary heads
+(`ProbPoseHead`, `ProbPoseEOKS`, `ImCorrCoords`, `ChiralityHead`) ride along
+there, so `sleap-nn predict` with the exported network gets the same head outputs
+and applies `--probpose_threshold`, `--chirality_view`, and Stage-2 Pose-NMS as
+with the checkpoint.
 
 ### Refined-peaks graph
 
 `sleap-nn export <centered_instance dir> --peak-refinement window_soft_argmax`
-exports a graph that finds and refines the peaks itself, for runtimes that
-cannot run the Python peak finder:
+exports a static-shape graph that finds and refines the peaks in-graph, runnable
+both from external runtimes and natively through `sleap-nn predict` /
+`Predictor.from_export_dir`:
 
 - inputs, `float32`, dynamic batch on every input, static height and width:
   `image` `(batch, C, H, W)` in `[0, 255]` (scaled in the graph), and, for a
   model with spatial prompts, `prompt_maps` `(batch, prompt_channels, H, W)`
   drawn by the caller;
-- outputs, `float32`: `peaks_px` `(batch, nodes, 2)`, each node's global
-  confidence-map maximum refined by a window soft-argmax
-  (`--soft-argmax-window`, default 5; `--soft-argmax-beta`, default 8), in crop
-  pixels; `peak_vals` `(batch, nodes)`, each node's maximum value; with a
-  ProbPose head, `probpose` `(batch, nodes, 3)` (sigmoid: in crop, labelled,
-  outside the crop) and, with its expected-OKS output, `probpose_eoks`
-  `(batch, 1)`.
+- outputs, `float32`:
+  - `peaks_px` `(batch, nodes, 2)`: each node's global confidence-map maximum
+    refined by a window soft-argmax (`--soft-argmax-window`, default 5;
+    `--soft-argmax-beta`, default 8), in crop pixels;
+  - `peak_vals` `(batch, nodes)`: each node's maximum confidence-map value;
+  - `imcorr_xy` `(batch, nodes, 2)`: image-correlated refined coordinates in crop
+    pixels (only when `imcorr_head: true`);
+  - `probpose` `(batch, nodes, 3)` (sigmoid: in crop, labelled, outside the crop)
+    and `probpose_eoks` `(batch, 1)` (sigmoid), when the ProbPose heads are
+    present;
+  - `chirality` `(batch, 1)` (sigmoid), when `chirality_head: true` (in-graph
+    view-factored chirality swapping is skipped so the graph stays static-shape
+    and caller-controllable via `--chirality_view` / `chirality_prior`);
+  - `confmaps` `(batch, nodes, H_cm, W_cm)`: optional raw confidence maps when
+    exported with `--export-confmaps` (off by default).
 
-**No threshold is applied in the graph**: drop peaks below your peak threshold,
-and points whose in-crop probability is below your ProbPose threshold, yourself
-(the PyTorch path applies `probpose_threshold`; this graph only reports the
-probabilities). The node count is static and the graph has no data-dependent ops.
-`export_metadata.json` records the layout under `peak_graph` (refinement,
-window, beta, stride, inputs, outputs, `thresholds_applied: false`). `--nodes` /
-`--node-prefix` slice the model first. `--opt-batch-size` / `--max-batch-size`
-shape the TensorRT profile of every input.
+**No threshold is applied in the graph**: peak-confidence thresholding,
+`probpose_threshold`, and view-factored bilateral channel swapping are applied
+post-graph by the caller (and automatically by `sleap-nn predict` /
+`Predictor.from_export_dir`). The node count is static and the graph has no
+data-dependent ops. `export_metadata.json` records the layout under `peak_graph`
+(refinement, window, beta, stride, inputs, outputs, auxiliary head flags,
+`bn_layers_fused`, `thresholds_applied: false`) as well as `chirality_flip_idx`,
+`prompt_symmetrize_pairs`, and `oriented_crop_zero_target_prompt_on_fallback`.
+`--nodes` / `--node-prefix` slice the model first. `--opt-batch-size` /
+`--max-batch-size` shape the TensorRT profile of every input. Under strongly
+typed `--precision fp16`, pose graphs with auxiliary or cosine heads use
+multi-scope FP16-E precision scoping (see
+[TensorRT precision](export.md#tensorrt-precision)).
 
 The graph's peaks match `sleap-nn predict --integral_refinement
 window_soft_argmax` except on exact ties of a node's maximum: the graph takes
@@ -244,9 +419,16 @@ the first maximum in row-major order, while the Python peak finder takes x and y
 from separate reductions, so with two tied maxima it can report the x of one and
 the y of the other.
 
-`sleap-nn predict` does not run this graph yet and refuses such an export
-directory (`sleap-nn track` runs no exported models); use it from your own
-runtime, or export without `--peak-refinement` to predict with sleap-nn. TensorRT engines of these graphs are not tested in CI.
+`sleap-nn predict` and `Predictor.from_export_dir` run refined-peaks ONNX and
+TensorRT exports natively — both alone (`Predictor.from_export_dir("exports/pose")`)
+and composed as a two-stage pipeline (`sleap-nn predict -m exports/detector -m
+exports/pose` or `Predictor.from_export_dir(["exports/detector", "exports/pose"])`).
+When `imcorr_xy` is present, it replaces `peaks_px` as the refined peak
+coordinates; `--peak_threshold`, `--probpose_threshold`, `--chirality_view`,
+`--pose_nms_oks_threshold`, and `--pose_nms_box_iou` all apply post-graph.
+`--flip_test` is refused for refined-peaks exports (use a checkpoint or
+`--network-only` export for flip-test), and the legacy `sleap-nn track` command
+runs no exported models. TensorRT engines of these graphs are not tested in CI.
 
 ## Upgrading configs written for earlier versions of these options
 
