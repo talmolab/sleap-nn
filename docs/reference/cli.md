@@ -193,6 +193,11 @@ Unset values come from the model's training config.
 | `--min_instance_peaks` | Bottom-up | Drop instances with fewer peaks than this | `FLOAT` | `0` |
 | `--min_line_scores` | Bottom-up | Minimum line score (−1 to 1) to connect two peaks | `FLOAT` | `0.25` |
 | `--bbox_nms_iou` | Box detectors | Class-wise IoU-NMS threshold; `1.0` disables. See [Bounding boxes](../guides/bbox-detection.md) | `FLOAT` | `0.45` (SSD), off (CenterNet) |
+| `--bbox_vis_beta` | Box detectors | Visibility rescoring exponent for keypoint DETR detectors: rescales detection scores by `mean(kpt_vis) ** beta` before thresholding and NMS (alias `--bbox-vis-beta`) | `FLOAT` | `0.0` (off) |
+| `--probpose_threshold` | Top-down | Minimum ProbPose in-crop probability to retain predicted keypoints for `centered_instance` models with a ProbPose head (alias `--probpose-threshold`) | `FLOAT` | `0.0` (off) |
+| `--chirality_view` | Top-down | Handedness prior for view-factored chirality models: `auto` uses the predicted chirality; `positive` or `negative` forces that view prior (alias `--chirality-view`) | `auto`, `positive`, `negative` | `auto` |
+| `--pose_nms_oks_threshold` | Top-down | Stage-2 Pose-OKS duplicate NMS threshold in `[0, 1]` for top-down inference (alias `--pose-nms-oks-threshold`) | `FLOAT` | None (off) |
+| `--pose_nms_box_iou` | Top-down | Box-IoU threshold in `[0, 1]` for unconditional duplicate suppression when `--pose_nms_oks_threshold` is enabled (alias `--pose-nms-box-iou`) | `FLOAT` | `0.60` |
 | `--boxes` | Top-down | Seed a top-down crop model (pass it alone) from boxes instead of a centroid model or detector: `gt`, a COCO detection results `.json`, or a `.slp` whose frames carry `PredictedBoundingBox`es (a `bbox_*` detector's output, or the input itself). Needs a `.slp` input. Without `--rescore`, a pose instance's score is its box's score (1 with `gt`); `--rescore` multiplies it by the mean keypoint score. See [COCO-Style Evaluation](../guides/coco-evaluation.md) | `gt`, `PATH` | None (off) |
 | `--box_score_threshold` | Top-down | With `--boxes <file>`: drop boxes scoring below this | `FLOAT` | `0` |
 | `--part_model` | Part stage | A part model (centered-instance crop model) run after the pose model on square crops built from each predicted instance's keypoints by `--part_crop_rule`; its points are appended to that instance. See [Part stage](../guides/part-stage.md) | `PATH` | None (no part stage) |
@@ -515,6 +520,9 @@ sleap-nn export MODEL_PATH [MODEL_PATH_2] [-o OUTPUT_DIR] [OPTIONS]
 | `--max-instances` | | Max instances per frame | `INT` | `20` |
 | `--peak-refinement` | | **Experimental**, `centered_instance` (not `--network-only`): `window_soft_argmax` exports a float32 graph that refines each node's peak in the graph (`peaks_px`, `peak_vals`; no threshold applied). See [Refined-peaks graph](../guides/topdown-pose-options.md#refined-peaks-graph) | `none`, `window_soft_argmax` | `none` |
 | `--soft-argmax-window` / `--soft-argmax-beta` | | Its window side and inverse temperature | `INT` / `FLOAT` | `5` / `8.0` |
+| `--fuse-bn` / `--no-fuse-bn` | | Fold `Conv2d`/`ConvTranspose2d` + `BatchNorm2d` pairs before ONNX tracing so exported graphs contain zero `BatchNormalization` nodes | Flag | `--fuse-bn` |
+| `--export-confmaps` | | With `--peak-refinement window_soft_argmax`: also emit raw confidence maps (`confmaps`) for external scorers | Flag | `false` |
+| `--export-query-features` | | `bbox_detr` only: also emit final decoder query embeddings (`pred_query_features`, shape `(batch, num_queries, hidden_dim)`) for external scorers | Flag | `false` |
 | `--max-batch-size` | | Max batch size | `INT` | `8` |
 | `--opt-batch-size` | | TensorRT: batch the engine's kernels are tuned for (profile `opt`; for throughput, the batch you run); ignored for `--format onnx` (noted in the metadata). Unset, the engine is tuned for batch 1 | `INT` | unset |
 | `--strongly-typed` | | **Experimental.** TensorRT 10.x: build fp16 / bf16 strongly typed, with the precision in the graph, as TensorRT 11 always does (see [Precision](../guides/export.md#tensorrt-precision)) | Flag | `false` |
