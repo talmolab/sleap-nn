@@ -542,7 +542,12 @@ def _check_decoded_compatible(config: DictConfig) -> None:
     confmaps = "model_config.head_configs.centered_instance.confmaps"
     unsupported = [
         key
-        for key in (f"{confmaps}.probpose_head", f"{confmaps}.probpose_eoks_head")
+        for key in (
+            f"{confmaps}.probpose_head",
+            f"{confmaps}.probpose_eoks_head",
+            f"{confmaps}.imcorr_head",
+            f"{confmaps}.chirality_head",
+        )
         if sel(key, False)
     ]
     if any(

@@ -82,6 +82,10 @@ class Outputs:
     pred_peak_values: Optional[torch.Tensor] = None  # (B, I, N)
     # Experimental ProbPose probabilities (B, I, N, 3): [in_crop, visible, oob].
     pred_probpose: Optional[torch.Tensor] = None
+    # Experimental ProbPose expected-OKS quality score (B, I, 1) in [0, 1].
+    pred_probpose_eoks: Optional[torch.Tensor] = None
+    # Experimental 2D handedness (chirality) probability (B, I, 1) in [0, 1].
+    pred_chirality: Optional[torch.Tensor] = None
     pred_confmaps: Optional[torch.Tensor] = None  # (B, N, H, W) — heavy
     pred_pafs: Optional[torch.Tensor] = None  # (B, 2E, H, W) — heavy
     pred_centroids: Optional[torch.Tensor] = None  # (B, I, 2)

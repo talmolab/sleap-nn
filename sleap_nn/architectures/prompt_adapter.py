@@ -211,11 +211,15 @@ class PromptSpec:
         nodes: Per point channel, the alternative node names.
         edges: Line channels.
         neighbors: Whether the neighbours' channels follow the target's.
+        symmetrize_pairs: Pairs ``(i, j)`` of prompt-node positions whose
+            rendered Gaussian channels are replaced with their element-wise
+            maximum on both target and neighbour prompts.
     """
 
     nodes: Tuple[Tuple[str, ...], ...]
     edges: Tuple[PromptEdge, ...] = ()
     neighbors: bool = False
+    symmetrize_pairs: Tuple[Tuple[int, int], ...] = ()
 
     @property
     def channels_per_instance(self) -> int:
@@ -234,12 +238,15 @@ class PromptSpec:
         prompt_edges: Optional[Sequence[Any]] = None,
         neighbors: bool = False,
         part_names: Optional[Sequence[str]] = None,
+        symmetrize_pairs: Optional[Sequence[Sequence[Any]]] = None,
     ) -> "PromptSpec":
-        """Parse ``prompt_nodes`` / ``prompt_edges`` config values.
+        """Parse ``prompt_nodes`` / ``prompt_edges`` / ``prompt_symmetrize_pairs``.
 
         Nodes are names or indices into ``part_names`` (the model's nodes); with
-        ``part_names`` indices become names. Without them, an edge must refer to
-        a node the way ``prompt_nodes`` does (both by name or both by index).
+        ``part_names`` indices become names. Without them, an edge or symmetry
+        pair refers to a node the way ``prompt_nodes`` does (or, for
+        ``symmetrize_pairs`` with string ``prompt_nodes`` and no ``part_names``,
+        an integer index directly addresses a position in ``prompt_nodes``).
         """
         if not prompt_nodes:
             raise ValueError("prompt_nodes must list at least one node.")
@@ -253,14 +260,21 @@ class PromptSpec:
                     )
                 lookup[name] = i
 
-        def position(name: Any) -> int:
+        def position(name: Any, what: str = "prompt_edges endpoint") -> int:
             ref = node_ref(name, part_names)
-            if ref not in lookup:
-                raise ValueError(
-                    f"prompt_edges endpoint {name!r} is not in prompt_nodes "
-                    f"{[list(a) for a in nodes]}."
-                )
-            return lookup[ref]
+            if ref in lookup:
+                return lookup[ref]
+            if (
+                what == "prompt_symmetrize_pairs entry"
+                and part_names is None
+                and isinstance(ref, int)
+                and all(isinstance(a, str) for alts in nodes for a in alts)
+                and 0 <= ref < len(nodes)
+            ):
+                return ref
+            raise ValueError(
+                f"{what} {name!r} is not in prompt_nodes {[list(a) for a in nodes]}."
+            )
 
         def endpoint(value: Any) -> Tuple[Tuple[int, ...], ...]:
             alts = [value] if _is_single(value) else list(value)
@@ -280,7 +294,28 @@ class PromptSpec:
             if len(e) != 2:
                 raise ValueError(f"Each prompt_edges entry is [start, end], got {e!r}.")
             edges.append(PromptEdge(start=endpoint(e[0]), end=endpoint(e[1])))
-        return cls(nodes=nodes, edges=tuple(edges), neighbors=bool(neighbors))
+
+        sym_pairs = []
+        for pair in symmetrize_pairs or ():
+            pair = list(pair)
+            if len(pair) != 2:
+                raise ValueError(
+                    f"Each prompt_symmetrize_pairs entry is [a, b], got {pair!r}."
+                )
+            i = position(pair[0], what="prompt_symmetrize_pairs entry")
+            j = position(pair[1], what="prompt_symmetrize_pairs entry")
+            if i == j:
+                raise ValueError(
+                    f"prompt_symmetrize_pairs entry {pair!r} refers to the same node."
+                )
+            sym_pairs.append((i, j))
+
+        return cls(
+            nodes=nodes,
+            edges=tuple(edges),
+            neighbors=bool(neighbors),
+            symmetrize_pairs=tuple(sym_pairs),
+        )
 
     def bind(self, part_names: Sequence[str]) -> "PromptSpec":
         """This spec with nodes given by index replaced by their names."""
@@ -330,6 +365,7 @@ class PromptSpec:
             get("prompt_edges"),
             neighbors=mode == "keypoints_neighbors",
             part_names=part_names,
+            symmetrize_pairs=get("prompt_symmetrize_pairs"),
         )
 
     def node_index(self, skeleton_node_names: Sequence[str]) -> np.ndarray:
@@ -418,6 +454,7 @@ def render_spatial_prompt(
     sigma: float = 16.0,
     line_sigma: Optional[float] = None,
     edges: Sequence[PromptEdge] = (),
+    symmetrize_pairs: Sequence[Tuple[int, int]] = (),
 ) -> torch.Tensor:
     """Draw prompted points and edge lines in crop space.
 
@@ -433,6 +470,9 @@ def render_spatial_prompt(
             ``<= 0`` uses ``0.0625 * min(H, W)``.
         line_sigma: Standard deviation of the edge channels (default ``sigma``).
         edges: The line channels (:class:`PromptEdge`), drawn after the points.
+        symmetrize_pairs: Optional pairs ``(i, j)`` of point channel indices
+            whose Gaussian maps are replaced with their element-wise maximum,
+            preserving channel count.
 
     Returns:
         ``(B, K + len(edges), H, W)`` float32 maps in ``[0, 1]``.
@@ -479,7 +519,19 @@ def render_spatial_prompt(
     dy = ys[None, None, :] - xy[:, :, 1:2]  # (B, K, H)
     gx = torch.exp((dx * dx) * inv_2s2)  # (B, K, W)
     gy = torch.exp((dy * dy) * inv_2s2)  # (B, K, H)
-    channels = [w[:, :, None, None] * (gy[:, :, :, None] * gx[:, :, None, :])]
+    ch_kpts = w[:, :, None, None] * (gy[:, :, :, None] * gx[:, :, None, :])
+    if symmetrize_pairs:
+        ch_kpts = ch_kpts.clone()
+        for i, j in symmetrize_pairs:
+            ii, jj = int(i), int(j)
+            if not (0 <= ii < K and 0 <= jj < K):
+                raise ValueError(
+                    f"symmetrize_pairs entry {(i, j)!r} is out of range for K={K}."
+                )
+            sym = torch.maximum(ch_kpts[:, ii : ii + 1], ch_kpts[:, jj : jj + 1])
+            ch_kpts[:, ii : ii + 1] = sym
+            ch_kpts[:, jj : jj + 1] = sym
+    channels = [ch_kpts]
 
     # Edge channels: a soft capsule around each segment.
     for edge in edges:
@@ -514,6 +566,7 @@ def render_spatial_prompt_with_neighbors(
     sigma: float = 16.0,
     line_sigma: Optional[float] = None,
     edges: Sequence[PromptEdge] = (),
+    symmetrize_pairs: Sequence[Tuple[int, int]] = (),
 ) -> torch.Tensor:
     """Target channels followed by the neighbours' (their element-wise maximum).
 
@@ -527,13 +580,21 @@ def render_spatial_prompt_with_neighbors(
         sigma: Point Gaussian standard deviation in crop pixels.
         line_sigma: Edge standard deviation (default ``sigma``).
         edges: The line channels.
+        symmetrize_pairs: Optional pairs ``(i, j)`` of point channel indices
+            symmetrized via element-wise maximum on both target and neighbours.
 
     Returns:
         ``(B, 2 * (K + len(edges)), H, W)`` float32 maps. Without neighbours
         the second half is exactly zero.
     """
     target_ch = render_spatial_prompt(
-        kpts, vis, hw, sigma=sigma, line_sigma=line_sigma, edges=edges
+        kpts,
+        vis,
+        hw,
+        sigma=sigma,
+        line_sigma=line_sigma,
+        edges=edges,
+        symmetrize_pairs=symmetrize_pairs,
     )
     squeeze_batch = target_ch.ndim == 3
     if squeeze_batch:
@@ -557,6 +618,7 @@ def render_spatial_prompt_with_neighbors(
             sigma=sigma,
             line_sigma=line_sigma,
             edges=edges,
+            symmetrize_pairs=symmetrize_pairs,
         )
         nbr_ch = rendered.reshape(B, M, C, H, W).amax(dim=1)
 
@@ -576,6 +638,8 @@ def render_frame_neighbor_prompts(
     max_neighbors: int = 8,
     sample_inds: Optional[torch.Tensor] = None,
     edges: Sequence[PromptEdge] = (),
+    symmetrize_pairs: Sequence[Tuple[int, int]] = (),
+    target_fallback_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Target + neighbour prompts for the detections of a batch.
 
@@ -596,6 +660,11 @@ def render_frame_neighbor_prompts(
         max_neighbors: Most neighbours drawn per crop.
         sample_inds: ``(N,)`` frame of each detection (default: one frame).
         edges: The line channels.
+        symmetrize_pairs: Optional pairs ``(i, j)`` of point channel indices
+            symmetrized via element-wise maximum on both target and neighbours.
+        target_fallback_mask: Optional ``(N,)`` boolean mask; where ``True``,
+            only the target prompt channels are zeroed while neighbour channels
+            are preserved.
 
     Returns:
         ``(N, 2 * (K + len(edges)), H, W)`` float32 maps.
@@ -656,8 +725,20 @@ def render_frame_neighbor_prompts(
             valid_nbr[:, :, None], raw_nv, torch.zeros_like(raw_nv)
         )
 
+    target_v = v
+    if target_fallback_mask is not None:
+        fb = target_fallback_mask.to(device=device, dtype=torch.bool).reshape(N)
+        target_v = torch.where(fb[:, None], torch.zeros_like(v), v)
+
     return render_spatial_prompt_with_neighbors(
-        target_kpts_crop, v, nbr_kpts, nbr_vis, (H, W), sigma=sigma, edges=edges
+        target_kpts_crop,
+        target_v,
+        nbr_kpts,
+        nbr_vis,
+        (H, W),
+        sigma=sigma,
+        edges=edges,
+        symmetrize_pairs=symmetrize_pairs,
     )
 
 

@@ -881,3 +881,118 @@ class SAGEMultiDepthFusion(nn.Module):
             g = torch.tanh(self.gates[idx]).to(dtype=out.dtype)
             out = out + g * proj(feat)
         return out
+
+
+class ImCorrRefinementHead(nn.Module):
+    """Local stride-2 sub-pixel refinement head (ImCorr).
+
+    Reads the stride-2 detail feature map ``feat_s2`` from :class:`ViTDetailSkip`
+    and coarse keypoint coordinates ``coarse_xy`` (in crop pixels), samples a
+    static ``window x window`` (default 5x5) local patch around every keypoint
+    with a single ``F.grid_sample(..., align_corners=False)`` call, and predicts
+    a bounded continuous sub-pixel offset ``(dx, dy)`` in crop pixels.
+    Zero-initialized final layer guarantees exact coarse-peak parity at step 0
+    while keeping static shapes for ONNX/TensorRT export.
+
+    Args:
+        in_channels: Channel width of the input detail feature map.
+        num_nodes: Number of keypoint channels ``K``.
+        proj_channels: Projected channel count before patch flattening.
+        window: Odd local patch side length (default 5).
+        hidden_dim: Hidden MLP dimension (default 32).
+        max_offset: Maximum predicted offset magnitude in crop pixels.
+        feature_stride: Spatial stride of ``feat_s2`` relative to crop pixels.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        num_nodes: int,
+        proj_channels: int = 16,
+        window: int = 5,
+        hidden_dim: int = 32,
+        max_offset: float = 4.0,
+        feature_stride: int = 2,
+    ) -> None:
+        """Initialize the 1x1 feature projection, patch offset grid, and MLP."""
+        super().__init__()
+        if int(window) < 1 or int(window) % 2 == 0:
+            raise ValueError(f"window must be a positive odd integer, got {window}.")
+        self.in_channels = int(in_channels)
+        self.num_nodes = int(num_nodes)
+        self.proj_channels = int(proj_channels)
+        self.window = int(window)
+        self.hidden_dim = int(hidden_dim)
+        self.max_offset = float(max_offset)
+        self.feature_stride = int(feature_stride)
+
+        self.feat_proj = nn.Conv2d(
+            self.in_channels, self.proj_channels, kernel_size=1, bias=True
+        )
+        patch_dim = self.proj_channels * self.window * self.window
+        self.mlp = nn.Sequential(
+            nn.Linear(patch_dim, self.hidden_dim),
+            nn.GELU(),
+            nn.Linear(self.hidden_dim, 2),
+        )
+        half = self.window // 2
+        offs = torch.arange(-half, half + 1, dtype=torch.float32)
+        gy, gx = torch.meshgrid(offs, offs, indexing="ij")
+        # Shape (1, 1, W*W, 2) in feature-stride cell units: (dx_cell, dy_cell).
+        self.register_buffer(
+            "patch_offsets",
+            torch.stack([gx.reshape(-1), gy.reshape(-1)], dim=-1).view(1, 1, -1, 2),
+            persistent=False,
+        )
+        self.reset_identity_init()
+
+    def reset_identity_init(self) -> None:
+        """Zero-init output offset projection for exact identity at initialization."""
+        last = self.mlp[-1]
+        nn.init.zeros_(last.weight)
+        if last.bias is not None:
+            nn.init.zeros_(last.bias)
+
+    def slice_nodes(self, idx: Sequence[int]) -> None:
+        """Update node metadata cleanly (shared MLP is node-count agnostic)."""
+        self.num_nodes = len(idx)
+
+    def forward(
+        self, feat_s2: torch.Tensor, coarse_xy: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Refine ``coarse_xy (B, K, 2)`` in crop pixels using ``feat_s2``.
+
+        Args:
+            feat_s2: ``(B, C, H/s, W/s)`` detail feature map at ``feature_stride``.
+            coarse_xy: ``(B, K, 2)`` coarse coordinates in crop pixels.
+
+        Returns:
+            ``(refined_xy, delta_xy)`` both of shape ``(B, K, 2)`` in crop pixels.
+        """
+        B, _, hs, ws = feat_s2.shape
+        K = coarse_xy.shape[1]
+        n_pts = self.window * self.window
+
+        f_p = self.feat_proj(feat_s2)  # (B, P, hs, ws)
+        # Convert crop pixels -> feature-stride cell coordinates.
+        c_s2 = coarse_xy.to(dtype=f_p.dtype) / float(self.feature_stride)
+        pts_s2 = c_s2.unsqueeze(2) + self.patch_offsets.to(
+            device=f_p.device, dtype=f_p.dtype
+        )  # (B, K, n_pts, 2)
+
+        # Normalize to [-1, 1] for align_corners=False: (x + 0.5) * 2 / W - 1.
+        gx = (pts_s2[..., 0] + 0.5) * (2.0 / float(ws)) - 1.0
+        gy = (pts_s2[..., 1] + 0.5) * (2.0 / float(hs)) - 1.0
+        grid = torch.stack([gx, gy], dim=-1)  # (B, K, n_pts, 2)
+
+        sampled = F.grid_sample(
+            f_p,
+            grid,
+            mode="bilinear",
+            padding_mode="border",
+            align_corners=False,
+        )  # (B, P, K, n_pts)
+        tokens = sampled.permute(0, 2, 1, 3).reshape(B * K, self.proj_channels * n_pts)
+        delta = torch.tanh(self.mlp(tokens)).reshape(B, K, 2) * self.max_offset
+        refined = coarse_xy.to(dtype=delta.dtype) + delta
+        return refined, delta

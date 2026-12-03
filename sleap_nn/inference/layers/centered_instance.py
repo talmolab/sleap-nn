@@ -27,6 +27,7 @@ from typing import Optional
 import attrs
 import torch
 
+from sleap_nn.architectures.model import chirality_prior_context
 from sleap_nn.inference.layers.backends.base import ModelBackend
 from sleap_nn.inference.layers.base import ImageInput, InferenceLayer
 from sleap_nn.inference.layers.configs import PostprocessConfig, PreprocessConfig
@@ -143,6 +144,18 @@ class CenteredInstanceLayer(InferenceLayer):
                 p = p4.unsqueeze(1)
         return torch.cat([x_f, p], dim=2)
 
+    def _run_backend(
+        self, x: torch.Tensor, chirality_prior: Optional[str] = None
+    ) -> dict:
+        """Run ``self.backend(x)`` under the effective ``chirality_prior`` context."""
+        prior = (
+            chirality_prior
+            if chirality_prior is not None
+            else self.postprocess_config.chirality_prior
+        )
+        with chirality_prior_context(prior):
+            return self.backend(x)
+
     def predict(
         self,
         crops: ImageInput,
@@ -150,6 +163,7 @@ class CenteredInstanceLayer(InferenceLayer):
         instances: Optional[torch.Tensor] = None,
         centroid_vals: Optional[torch.Tensor] = None,
         prompts: Optional[torch.Tensor] = None,
+        chirality_prior: Optional[str] = None,
     ) -> Outputs:
         """Run keypoint prediction.
 
@@ -168,10 +182,14 @@ class CenteredInstanceLayer(InferenceLayer):
                 falls back to all-ones when not provided.
             prompts: Optional ``(N, Cp, cH, cW)`` spatial prompt tensor for
                 prompt-conditioned ViT pose models.
+            chirality_prior: Optional override for
+                ``postprocess_config.chirality_prior`` (``"auto"``,
+                ``"positive"``, or ``"negative"``).
 
         Returns:
             ``Outputs`` populated with ``pred_keypoints`` and
-            ``pred_peak_values`` (and optionally ``pred_confmaps``).
+            ``pred_peak_values`` (and optionally ``pred_confmaps``,
+            ``pred_probpose``, ``pred_probpose_eoks``, ``pred_chirality``).
         """
         if self.use_gt_peaks:
             if centroids is None or instances is None:
@@ -181,12 +199,24 @@ class CenteredInstanceLayer(InferenceLayer):
                     "nearest GT instance)."
                 )
             return self._predict_from_gt(centroids, instances, centroid_vals)
+
+        prior = (
+            chirality_prior
+            if chirality_prior is not None
+            else self.postprocess_config.chirality_prior
+        )
+        flip_prior = {"positive": "negative", "negative": "positive"}.get(prior, prior)
+
         if prompts is None:
-            if not self.flip_test:
-                return super().predict(crops)
             x, info = self.preprocess(crops)
-            cms = self._extract_confmaps(self.backend(x))
-            cms_flipped = self._extract_confmaps(self.backend(torch.flip(x, dims=[-1])))
+            if not self.flip_test:
+                return self.postprocess(
+                    self._run_backend(x, chirality_prior=prior), info
+                )
+            cms = self._extract_confmaps(self._run_backend(x, chirality_prior=prior))
+            cms_flipped = self._extract_confmaps(
+                self._run_backend(torch.flip(x, dims=[-1]), chirality_prior=flip_prior)
+            )
             fused = fuse_flip_confmaps(
                 cms,
                 cms_flipped,
@@ -199,13 +229,17 @@ class CenteredInstanceLayer(InferenceLayer):
         x, info = self.preprocess(crops)
         packed = self._pack_with_prompts(x, prompts)
         if not self.flip_test:
-            return self.postprocess(self.backend(packed), info)
-        cms = self._extract_confmaps(self.backend(packed))
+            return self.postprocess(
+                self._run_backend(packed, chirality_prior=prior), info
+            )
+        cms = self._extract_confmaps(self._run_backend(packed, chirality_prior=prior))
         p_flip = torch.flip(prompts, dims=[-1])
         if p_flip.shape[-3] == 5:
             p_flip = p_flip[:, [0, 2, 1, 3, 4]]
         packed_flip = self._pack_with_prompts(torch.flip(x, dims=[-1]), p_flip)
-        cms_flipped = self._extract_confmaps(self.backend(packed_flip))
+        cms_flipped = self._extract_confmaps(
+            self._run_backend(packed_flip, chirality_prior=flip_prior)
+        )
         fused = fuse_flip_confmaps(
             cms,
             cms_flipped,
@@ -306,15 +340,29 @@ class CenteredInstanceLayer(InferenceLayer):
         :class:`ExportedCenteredInstanceLayer` (no double coord ladder; #584).
         """
         confmaps = self._extract_confmaps(raw_out)
-        peaks, vals = find_global_peaks(
-            confmaps.detach(),
-            threshold=self.postprocess_config.peak_threshold,
-            refinement=self.postprocess_config.resolve_refinement(auto="dark"),
-            dark_blur_sigma=self.postprocess_config.dark_blur_sigma,
-            integral_patch_size=self.postprocess_config.integral_patch_size,
-        )
+        if isinstance(raw_out, dict) and "ImCorrCoords" in raw_out:
+            # ImCorrCoords are already refined in model-input crop pixel units
+            # (stride already applied); apply peak_threshold via confmap maxima.
+            cm_det = confmaps.detach()
+            raw_max = cm_det.reshape(cm_det.shape[0], cm_det.shape[1], -1).amax(dim=-1)
+            below = raw_max < self.postprocess_config.peak_threshold
+            peaks = raw_out["ImCorrCoords"].detach().float()
+            peaks = torch.where(
+                below.unsqueeze(-1).expand_as(peaks),
+                torch.full_like(peaks, float("nan")),
+                peaks,
+            )
+            vals = torch.where(below, torch.zeros_like(raw_max), raw_max)
+        else:
+            peaks, vals = find_global_peaks(
+                confmaps.detach(),
+                threshold=self.postprocess_config.peak_threshold,
+                refinement=self.postprocess_config.resolve_refinement(auto="dark"),
+                dark_blur_sigma=self.postprocess_config.dark_blur_sigma,
+                integral_patch_size=self.postprocess_config.integral_patch_size,
+            )
+            peaks = undo_stride(peaks, info.output_stride)
 
-        peaks = undo_stride(peaks, info.output_stride)
         peaks = undo_input_scale(peaks, info.input_scale)
         peaks = undo_eff_scale(
             peaks, info.eff_scale, eff_scale_is_identity=info.eff_scale_is_identity
@@ -335,10 +383,26 @@ class CenteredInstanceLayer(InferenceLayer):
                 peaks_BIN2 = peaks_BIN2.masked_fill(absent.unsqueeze(-1), float("nan"))
                 vals_BIN = vals_BIN.masked_fill(absent, float("nan"))
 
+        pred_probpose_eoks = None
+        if isinstance(raw_out, dict) and "ProbPoseEOKS" in raw_out:
+            eoks_logits = raw_out["ProbPoseEOKS"].detach().float()
+            if eoks_logits.ndim == 1:
+                eoks_logits = eoks_logits.unsqueeze(-1)
+            pred_probpose_eoks = torch.sigmoid(eoks_logits).unsqueeze(1)  # (B, 1, 1)
+
+        pred_chirality = None
+        if isinstance(raw_out, dict) and "ChiralityHead" in raw_out:
+            ch_logits = raw_out["ChiralityHead"].detach().float()
+            if ch_logits.ndim == 1:
+                ch_logits = ch_logits.unsqueeze(-1)
+            pred_chirality = torch.sigmoid(ch_logits).unsqueeze(1)  # (B, 1, 1)
+
         outputs = Outputs(
             pred_keypoints=peaks_BIN2,
             pred_peak_values=vals_BIN,
             pred_probpose=pred_probpose,
+            pred_probpose_eoks=pred_probpose_eoks,
+            pred_chirality=pred_chirality,
             preprocess_info=info,
         )
         if self.postprocess_config.return_confmaps and confmaps is not None:

@@ -1,6 +1,6 @@
 """Model head definitions for defining model output types."""
 
-from typing import List, Optional, Sequence, Text, Tuple
+from typing import Any, List, Optional, Sequence, Text, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -331,6 +331,18 @@ class CenteredInstanceConfmapsHead(Head):
         probpose_eoks_loss_weight: float = 0.002,
         cosine_head: bool = False,
         cosine_scale: float = 1.5,
+        imcorr_head: bool = False,
+        imcorr_proj_channels: int = 16,
+        imcorr_window: int = 5,
+        imcorr_hidden_dim: int = 32,
+        imcorr_max_offset: float = 4.0,
+        imcorr_loss_weight: float = 0.01,
+        chirality_head: bool = False,
+        chirality_view_factored: bool = False,
+        chirality_loss_weight: float = 0.0005,
+        chirality_anterior_node: Optional[Any] = None,
+        chirality_posterior_node: Optional[Any] = None,
+        chirality_bilateral_pairs: Optional[Sequence[Sequence[Any]]] = None,
     ) -> None:
         """Initialize the object with the specified attributes."""
         super().__init__(output_stride, loss_weight)
@@ -347,6 +359,22 @@ class CenteredInstanceConfmapsHead(Head):
         self.probpose_eoks_loss_weight = float(probpose_eoks_loss_weight)
         self.cosine_head = bool(cosine_head)
         self.cosine_scale = float(cosine_scale)
+        self.imcorr_head = bool(imcorr_head)
+        self.imcorr_proj_channels = int(imcorr_proj_channels or 16)
+        self.imcorr_window = int(imcorr_window or 5)
+        self.imcorr_hidden_dim = int(imcorr_hidden_dim or 32)
+        self.imcorr_max_offset = float(imcorr_max_offset)
+        self.imcorr_loss_weight = float(imcorr_loss_weight)
+        self.chirality_head = bool(chirality_head)
+        self.chirality_view_factored = bool(chirality_view_factored)
+        self.chirality_loss_weight = float(chirality_loss_weight)
+        self.chirality_anterior_node = chirality_anterior_node
+        self.chirality_posterior_node = chirality_posterior_node
+        self.chirality_bilateral_pairs = (
+            [list(p) for p in chirality_bilateral_pairs]
+            if chirality_bilateral_pairs is not None
+            else None
+        )
 
     @property
     def channels(self) -> int:
@@ -410,6 +438,18 @@ class CenteredInstanceConfmapsHead(Head):
             ),
             cosine_head=bool(config.get("cosine_head", False)),
             cosine_scale=float(config.get("cosine_scale", 1.5)),
+            imcorr_head=bool(config.get("imcorr_head", False)),
+            imcorr_proj_channels=int(config.get("imcorr_proj_channels", 16) or 16),
+            imcorr_window=int(config.get("imcorr_window", 5) or 5),
+            imcorr_hidden_dim=int(config.get("imcorr_hidden_dim", 32) or 32),
+            imcorr_max_offset=float(config.get("imcorr_max_offset", 4.0)),
+            imcorr_loss_weight=float(config.get("imcorr_loss_weight", 0.01)),
+            chirality_head=bool(config.get("chirality_head", False)),
+            chirality_view_factored=bool(config.get("chirality_view_factored", False)),
+            chirality_loss_weight=float(config.get("chirality_loss_weight", 0.0005)),
+            chirality_anterior_node=config.get("chirality_anterior_node", None),
+            chirality_posterior_node=config.get("chirality_posterior_node", None),
+            chirality_bilateral_pairs=config.get("chirality_bilateral_pairs", None),
         )
 
 

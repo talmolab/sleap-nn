@@ -6,9 +6,11 @@ it is scheduled for deletion in #519.
 """
 
 from sleap_nn.inference.ops.filters import (
+    apply_pose_oks_nms_to_outputs,
     filter_by_node_confidence,
     filter_by_node_count,
     filter_overlapping_instances,
+    pose_oks_duplicate_nms,
 )
 
 # These leading-underscore names are imported by the predictor's per-frame
@@ -26,7 +28,9 @@ from sleap_nn.inference.ops.filters import (  # noqa: F401
 )
 
 __all__ = [
+    "apply_pose_oks_nms_to_outputs",
     "filter_by_node_confidence",
     "filter_by_node_count",
     "filter_overlapping_instances",
+    "pose_oks_duplicate_nms",
 ]

@@ -99,6 +99,8 @@ class TopDownLayer:
         prompt_vis_power: Optional[float] = None,
         oriented_crop: Optional[OrientedCropSpec] = None,
         prompt_spec: Optional[Any] = None,
+        zero_target_prompt_on_fallback: Optional[bool] = None,
+        chirality_prior: Optional[str] = None,
     ) -> None:
         """Stash the inner layers and crop knobs."""
         self.centroid_layer = centroid_layer
@@ -116,6 +118,8 @@ class TopDownLayer:
         self.prompt_vis_power = float(prompt_vis_power)
         self.oriented_crop = oriented_crop
         self.prompt_spec = prompt_spec
+        self.zero_target_prompt_on_fallback = zero_target_prompt_on_fallback
+        self.chirality_prior = chirality_prior
 
     # Defaults for subclasses whose __init__ does not take the box-stage knobs (the
     # predictor sets them on the instance when stage 1 is a box detector).
@@ -130,6 +134,8 @@ class TopDownLayer:
     oriented_point_idx: Optional[torch.Tensor] = None
     prompt_spec: Optional[Any] = None
     prompt_point_idx: Optional[torch.Tensor] = None
+    zero_target_prompt_on_fallback: Optional[bool] = None
+    chirality_prior: Optional[str] = None
 
     def predict(
         self,
@@ -298,6 +304,11 @@ class TopDownLayer:
                 ).to(device),
                 **extra,
             )
+        post_cfg = getattr(self.centered_instance_layer, "postprocess_config", None)
+        if post_cfg is not None and post_cfg.pose_nms_oks_threshold is not None:
+            from sleap_nn.inference.ops.filters import apply_pose_oks_nms_to_outputs
+
+            out = apply_pose_oks_nms_to_outputs(out, post_cfg)
         return out
 
     def _crop_device(self) -> Optional[torch.device]:
@@ -552,6 +563,20 @@ class TopDownLayer:
             full_probpose[valid_idx[:, 0], valid_idx[:, 1]] = (
                 stage2_out.pred_probpose.squeeze(1).to(device)
             )
+        full_probpose_eoks = None
+        if stage2_out.pred_probpose_eoks is not None:
+            full_probpose_eoks = torch.full(
+                (B, max_inst, 1), float("nan"), device=device
+            )
+            full_probpose_eoks[valid_idx[:, 0], valid_idx[:, 1]] = (
+                stage2_out.pred_probpose_eoks.squeeze(1).to(device)
+            )
+        full_chirality = None
+        if stage2_out.pred_chirality is not None:
+            full_chirality = torch.full((B, max_inst, 1), float("nan"), device=device)
+            full_chirality[valid_idx[:, 0], valid_idx[:, 1]] = (
+                stage2_out.pred_chirality.squeeze(1).to(device)
+            )
 
         # Reshape bboxes back to (B, max_inst, 4, 2) for downstream debug.
         full_bboxes = torch.full((B, max_inst, 4, 2), float("nan"), device=device)
@@ -649,6 +674,8 @@ class TopDownLayer:
             pred_crop_keypoints=full_crop_kpts,
             pred_peak_values=full_vals,
             pred_probpose=full_probpose,
+            pred_probpose_eoks=full_probpose_eoks,
+            pred_chirality=full_chirality,
             pred_centroids=centroids_in_image_space,
             pred_centroid_values=centroid_vals,
             instance_scores=full_instance_scores,
@@ -680,8 +707,9 @@ class TopDownLayer:
         (``prompt_point_idx``). With neighbour channels, the neighbours are the
         other crops of the same frame (detections that passed stage 1's score
         threshold, as the crops did). Where an oriented crop fell back to the
-        axis-aligned crop, the whole prompt is zeroed: the keypoints were not
-        usable, and training never pairs an empty target with neighbours.
+        axis-aligned crop, either the whole prompt is zeroed (default) or, when
+        ``zero_target_prompt_on_fallback`` is ``True``, only the target
+        channels are zeroed while neighbour channels are preserved.
         """
         from sleap_nn.architectures.prompt_adapter import (
             render_frame_neighbor_prompts,
@@ -703,6 +731,19 @@ class TopDownLayer:
             if vis_power != 1.0:
                 pv = pv.clamp(0.0, 1.0).pow(vis_power)
         sigma = self.centered_instance_layer.prompt_sigma
+
+        zero_target_only = self.zero_target_prompt_on_fallback
+        if zero_target_only is None:
+            zero_target_only = bool(
+                self.oriented_crop is not None
+                and getattr(self.oriented_crop, "zero_target_prompt_on_fallback", False)
+            )
+        fb_mask = (
+            is_fallback.to(device=device, dtype=torch.bool)
+            if is_fallback is not None
+            else None
+        )
+
         if spec.neighbors:
             if ori_M is not None:
                 M = ori_M.to(device=device, dtype=torch.float32)
@@ -725,7 +766,11 @@ class TopDownLayer:
                 iou_thr=0.05,
                 sample_inds=sample_inds.to(device=device),
                 edges=spec.edges,
+                symmetrize_pairs=spec.symmetrize_pairs,
+                target_fallback_mask=fb_mask if zero_target_only else None,
             )
+            if fb_mask is not None and not zero_target_only:
+                prompts = prompts.masked_fill(fb_mask[:, None, None, None], 0.0)
         else:
             if ori_M is not None:
                 crop_kpts = apply_affine_points(
@@ -742,12 +787,15 @@ class TopDownLayer:
                     device=device, dtype=torch.float32
                 )
             prompts = render_spatial_prompt(
-                crop_kpts, pv, crop_hw, sigma=sigma, edges=spec.edges
+                crop_kpts,
+                pv,
+                crop_hw,
+                sigma=sigma,
+                edges=spec.edges,
+                symmetrize_pairs=spec.symmetrize_pairs,
             )
-        if is_fallback is not None:
-            prompts = prompts.masked_fill(
-                is_fallback.to(device)[:, None, None, None], 0.0
-            )
+            if fb_mask is not None:
+                prompts = prompts.masked_fill(fb_mask[:, None, None, None], 0.0)
         return prompts
 
     def _predict_crops(
@@ -764,9 +812,12 @@ class TopDownLayer:
         again inside the backend so they never produce instances.
         """
         _ = valid_mask
+        kwargs: dict[str, Any] = {}
         if prompts is not None:
-            return self.centered_instance_layer.predict(crops, prompts=prompts)
-        return self.centered_instance_layer.predict(crops)
+            kwargs["prompts"] = prompts
+        if self.chirality_prior is not None:
+            kwargs["chirality_prior"] = self.chirality_prior
+        return self.centered_instance_layer.predict(crops, **kwargs)
 
     # ──────────────────────────────────────────────────────────────────
     # Stage B: optional centroid NMS

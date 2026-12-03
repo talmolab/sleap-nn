@@ -220,16 +220,34 @@ def slice_model_nodes(model: nn.Module, model_type: str, idx: Sequence[int]) -> 
 
     Slices the head's output convolution (:func:`slice_head_conv`; a
     :class:`~sleap_nn.architectures.heads.CosineConv2d` keeps its weight, bias and
-    scale rows) and, for a ``centered_instance`` model with a ProbPose head, that
-    head's per-node parameters, so both keep the same nodes. A ProbPose
-    expected-OKS output aggregates over the kept nodes, so it changes slightly;
-    the confidence maps and per-node ProbPose outputs of the kept nodes do not.
+    scale rows) and, for a ``centered_instance`` model with auxiliary heads
+    (``probpose_head``, ``imcorr_head``, ``chirality_flip_idx``), updates their
+    per-node parameters and channel metadata to match ``idx``.
     """
     from sleap_nn.architectures.model import Model
 
     slice_head_conv(model, NODE_FILTER_HEADS[model_type], idx)
-    if isinstance(model, Model) and model.probpose_head is not None:
-        model.probpose_head.slice_nodes(idx)
+    if isinstance(model, Model):
+        if model.probpose_head is not None:
+            model.probpose_head.slice_nodes(idx)
+        if getattr(model, "imcorr_head", None) is not None:
+            model.imcorr_head.slice_nodes(idx)
+        if getattr(model, "chirality_flip_idx", None) is not None:
+            old_flip = model.chirality_flip_idx.tolist()
+            old_to_new = {int(old_i): new_i for new_i, old_i in enumerate(idx)}
+            new_flip = [
+                old_to_new.get(old_flip[int(old_i)], new_i)
+                for new_i, old_i in enumerate(idx)
+            ]
+            model.register_buffer(
+                "chirality_flip_idx",
+                torch.as_tensor(
+                    new_flip,
+                    dtype=torch.long,
+                    device=model.chirality_flip_idx.device,
+                ),
+                persistent=False,
+            )
 
 
 def _head_target(assets, model_types: Sequence[str]) -> Tuple[str, nn.Module, object]:
@@ -322,6 +340,7 @@ def apply_node_filter(
 INDEXED_NODE_LIST_KEYS = (
     "prompt_nodes",
     "prompt_edges",
+    "prompt_symmetrize_pairs",
     "oriented_crop_anterior_indices",
     "oriented_crop_posterior_indices",
 )
@@ -415,11 +434,41 @@ def filter_training_config(
     skeletons[0] = entry
     cfg.data_config.skeletons = skeletons
     head_cfg.part_names = list(out_names)
+    rename = dict(zip(keep, out_names))
     anchor = head_cfg.get("anchor_part", None)
     if anchor is not None and anchor not in keep:
         # The anchor only places crops (stage 1 / GT centroids), which an export of
         # the crop network does not do; a dropped anchor has no channel to name.
         head_cfg.anchor_part = None
     elif anchor is not None:
-        head_cfg.anchor_part = dict(zip(keep, out_names))[anchor]
+        head_cfg.anchor_part = rename[anchor]
+
+    def _resolve_head_node(ref):
+        if isinstance(ref, int) and not isinstance(ref, bool):
+            if not 0 <= ref < len(channels):
+                raise ValueError(
+                    f"Node index {ref} is out of range for {len(channels)} part_names."
+                )
+            ref = channels[ref]
+        return rename.get(ref, ref) if ref in keep else None
+
+    for ch_key in ("chirality_anterior_node", "chirality_posterior_node"):
+        val = head_cfg.get(ch_key, None)
+        if val is not None:
+            head_cfg[ch_key] = _resolve_head_node(val)
+    ch_pairs = head_cfg.get("chirality_bilateral_pairs", None)
+    if ch_pairs is not None:
+        plain_pairs = (
+            OmegaConf.to_container(ch_pairs)
+            if OmegaConf.is_config(ch_pairs)
+            else ch_pairs
+        )
+        kept_pairs = []
+        for pair in plain_pairs:
+            if len(pair) == 2:
+                a = _resolve_head_node(pair[0])
+                b = _resolve_head_node(pair[1])
+                if a is not None and b is not None:
+                    kept_pairs.append([a, b])
+        head_cfg.chirality_bilateral_pairs = kept_pairs or None
     return cfg, idx

@@ -147,6 +147,18 @@ NEW_CONFMAPS_KEYS = (
     "probpose_eoks_loss_weight",
     "cosine_head",
     "cosine_scale",
+    "imcorr_head",
+    "imcorr_proj_channels",
+    "imcorr_window",
+    "imcorr_hidden_dim",
+    "imcorr_max_offset",
+    "imcorr_loss_weight",
+    "chirality_head",
+    "chirality_view_factored",
+    "chirality_loss_weight",
+    "chirality_anterior_node",
+    "chirality_posterior_node",
+    "chirality_bilateral_pairs",
 )
 NEW_PRETRAINED_KEYS = (
     "vit_decoder_norm",
@@ -184,7 +196,11 @@ def test_options_off_leave_the_model_unchanged(tmp_path, config):
         models.append(LightningModel.get_lightning_model_from_config(cfg).eval())
     plain, without = models
     assert plain.model.probpose_head is None and plain.chain_losses is None
-    assert not any("detail_skip" in n or "probpose" in n for n in plain.state_dict())
+    assert plain.model.imcorr_head is None and plain.model.chirality_head is None
+    assert not any(
+        any(tok in n for tok in ("detail_skip", "probpose", "imcorr", "chirality"))
+        for n in plain.state_dict()
+    )
     a, b = plain.state_dict(), without.state_dict()
     assert a.keys() == b.keys()
     assert all(torch.equal(a[k], b[k]) for k in a)
