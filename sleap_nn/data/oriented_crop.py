@@ -66,6 +66,8 @@ class OrientedCropSpec:
             the axis-aligned crop, zero only the target spatial prompt channels
             while preserving neighbour prompt channels. When ``False`` (default),
             fallback crops keep existing full-prompt zeroing at inference.
+        heading_flip_180_p: Training only: probability of rotating a
+            non-fallback oriented crop by 180 degrees.
     """
 
     nodes: Tuple[Any, ...]
@@ -81,6 +83,7 @@ class OrientedCropSpec:
     fallback_p: float = 0.15
     kpt_jitter: float = 0.08
     zero_target_prompt_on_fallback: bool = False
+    heading_flip_180_p: float = 0.0
 
     @classmethod
     def build(
@@ -171,6 +174,9 @@ class OrientedCropSpec:
             kpt_jitter=float(pre.get("oriented_crop_kpt_jitter", 0.08)),
             zero_target_prompt_on_fallback=bool(
                 pre.get("oriented_crop_zero_target_prompt_on_fallback", False)
+            ),
+            heading_flip_180_p=float(
+                pre.get("oriented_crop_heading_flip_180_p", 0.0) or 0.0
             ),
         )
 

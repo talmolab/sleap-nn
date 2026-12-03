@@ -2,7 +2,7 @@
 
 import torch
 import torch.nn.functional as F
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 
 def compute_ohkm_loss(
@@ -604,3 +604,65 @@ def get_contrastive_loss(name: str):
             f"{list(_CONTRASTIVE_LOSSES)}."
         )
     return _CONTRASTIVE_LOSSES[name]
+
+
+def compute_imcorr_loss(
+    refined_xy: torch.Tensor,
+    gt_kpts: torch.Tensor,
+    node_weights: Optional[torch.Tensor],
+    crop_hw: Tuple[int, int],
+    beta: float = 0.015,
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    """Masked Smooth-L1 coordinate loss for :class:`ImCorrRefinementHead`.
+
+    Coordinates are normalized by ``max(crop_h, crop_w, 1.0)`` prior to
+    Smooth-L1 regression over finite, in-crop, active keypoints. When no keypoint
+    in the batch is valid, returns a zero loss connected to ``refined_xy`` so
+    distributed training keeps every head parameter in the autograd graph.
+
+    Args:
+        refined_xy: ``(B, K, 2)`` refined coordinates in crop pixels.
+        gt_kpts: ``(B, K, 2)`` or ``(B, 1, K, 2)`` ground-truth keypoints.
+        node_weights: Optional ``(B, K)`` or ``(B, 1, K)`` per-node weights.
+        crop_hw: ``(crop_h, crop_w)`` crop spatial dimensions.
+        beta: Smooth-L1 transition threshold in normalized crop units.
+
+    Returns:
+        ``(loss, metrics)`` where ``metrics`` contains detached
+        ``"imcorr_px_err"`` (mean Euclidean pixel error over valid keypoints).
+    """
+    device = refined_xy.device
+    with torch.autocast(device_type=device.type, enabled=False):
+        B, K, _ = refined_xy.shape
+        H, W = float(crop_hw[0]), float(crop_hw[1])
+        scale = max(H, W, 1.0)
+        gt = gt_kpts.reshape(B, K, 2).to(device=device, dtype=torch.float32)
+        nw = (
+            node_weights.reshape(B, K).to(device=device, dtype=torch.float32)
+            if node_weights is not None
+            else torch.ones((B, K), device=device, dtype=torch.float32)
+        )
+        valid = (
+            torch.isfinite(gt).all(dim=-1)
+            & (nw > 0.0)
+            & (gt[..., 0] >= 0.0)
+            & (gt[..., 0] <= W - 1.0)
+            & (gt[..., 1] >= 0.0)
+            & (gt[..., 1] <= H - 1.0)
+        )
+        if not bool(valid.any()):
+            z = refined_xy.float().sum() * 0.0
+            return z, {"imcorr_px_err": z.detach()}
+        gt_safe = torch.nan_to_num(gt, nan=0.0)
+        pred_f = refined_xy.float()
+        err = F.smooth_l1_loss(
+            pred_f / scale, gt_safe / scale, beta=float(beta), reduction="none"
+        ).sum(
+            dim=-1
+        )  # (B, K)
+        wf = valid.float()
+        loss = (err * wf).sum() / wf.sum().clamp_min(1.0)
+        with torch.no_grad():
+            px_err = torch.linalg.vector_norm(pred_f - gt_safe, dim=-1)
+            mean_px = (px_err * wf).sum() / wf.sum().clamp_min(1.0)
+        return loss, {"imcorr_px_err": mean_px}

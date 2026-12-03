@@ -288,6 +288,125 @@ class CosineConv2d(nn.Module):
         return cos_map * s + b
 
 
+class DatasetResidualHead(nn.Module):
+    """Training-only low-rank per-dataset residual offset head.
+
+    Decomposes keypoint heatmap prediction into a shared canonical 1x1 head
+    (kept on ``Model.head_layers``) plus a zero-initialized, L2-regularized
+    per-dataset low-rank residual ``Delta_{d,k}(F) = W_{d,k} P(F) + b_{d,k}``
+    active strictly when ``dataset_id`` is provided during training.
+
+    At inference and export (``dataset_id=None``), this module is omitted/stripped
+    for zero inference overhead. Any individual dataset residual can also be
+    folded algebraically into a static 1x1 conv via :meth:`bake_to_conv`.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        num_nodes: int,
+        num_datasets: int,
+        rank: int = 16,
+    ) -> None:
+        """Initialize the projection conv and zero-initialized per-dataset offsets."""
+        super().__init__()
+        self.in_channels = int(in_channels)
+        self.num_nodes = int(num_nodes)
+        self.num_datasets = int(num_datasets)
+        self.rank = max(1, int(rank))
+        self.proj = nn.Conv2d(
+            self.in_channels, self.rank, kernel_size=1, stride=1, padding=0, bias=False
+        )
+        self.dataset_weight = nn.Parameter(
+            torch.zeros(self.num_datasets, self.num_nodes, self.rank)
+        )
+        self.dataset_bias = nn.Parameter(torch.zeros(self.num_datasets, self.num_nodes))
+        self.reset_zero_init()
+
+    def reset_zero_init(self) -> None:
+        """Zero-initialize per-dataset weights and biases for an exact canonical start."""
+        nn.init.zeros_(self.dataset_weight)
+        nn.init.zeros_(self.dataset_bias)
+
+    def slice_nodes(self, idx: Sequence[int]) -> None:
+        """Restrict per-node residual parameters in place to channel subset ``idx``."""
+        sel = torch.as_tensor(
+            list(idx), dtype=torch.long, device=self.dataset_weight.device
+        )
+        with torch.no_grad():
+            new_w = self.dataset_weight.index_select(1, sel).clone()
+            new_b = self.dataset_bias.index_select(1, sel).clone()
+        self.dataset_weight = nn.Parameter(new_w)
+        self.dataset_bias = nn.Parameter(new_b)
+        self.num_nodes = len(idx)
+
+    def residual_l2_loss(self) -> torch.Tensor:
+        """L2 shrinkage penalty keeping systematic signal in the canonical head."""
+        return (
+            self.dataset_weight.float().pow(2).mean()
+            + self.dataset_bias.float().pow(2).mean()
+            + 0.01 * self.proj.weight.float().pow(2).mean()
+        )
+
+    def bake_to_conv(
+        self,
+        canonical_conv: nn.Conv2d,
+        dataset_id: Optional[int] = None,
+    ) -> nn.Conv2d:
+        """Fold canonical 1x1 conv (and optional dataset residual) into a static Conv2d."""
+        if canonical_conv.kernel_size != (1, 1):
+            raise ValueError(
+                f"bake_to_conv requires a 1x1 canonical conv, got {canonical_conv.kernel_size}."
+            )
+        baked = nn.Conv2d(
+            canonical_conv.in_channels,
+            canonical_conv.out_channels,
+            kernel_size=1,
+            stride=1,
+            padding=0,
+            bias=True,
+            device=canonical_conv.weight.device,
+            dtype=canonical_conv.weight.dtype,
+        )
+        with torch.no_grad():
+            w = canonical_conv.weight.detach().clone()
+            b = (
+                canonical_conv.bias.detach().clone()
+                if canonical_conv.bias is not None
+                else torch.zeros(
+                    canonical_conv.out_channels,
+                    device=w.device,
+                    dtype=w.dtype,
+                )
+            )
+            if dataset_id is not None and 0 <= int(dataset_id) < self.num_datasets:
+                d = int(dataset_id)
+                p_mat = self.proj.weight.detach().reshape(self.rank, self.in_channels)
+                w_res = (self.dataset_weight[d].detach() @ p_mat).reshape_as(w)
+                w = w + w_res.to(dtype=w.dtype)
+                b = b + self.dataset_bias[d].detach().to(dtype=b.dtype)
+            baked.weight.copy_(w)
+            baked.bias.copy_(b)
+        return baked
+
+    def forward(
+        self, feat: torch.Tensor, dataset_id: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """Compute ``(B, K, h, w)`` per-dataset residual heatmaps (zeros if None/OOB)."""
+        if dataset_id is None:
+            return feat.new_zeros(
+                (feat.shape[0], self.num_nodes, feat.shape[-2], feat.shape[-1])
+            )
+        did = dataset_id.to(device=feat.device, dtype=torch.long).reshape(-1)
+        valid = (did >= 0) & (did < self.num_datasets)
+        did_safe = did.clamp(0, self.num_datasets - 1)
+        z = self.proj(feat)  # (B, R, h, w)
+        w_d = self.dataset_weight[did_safe].to(dtype=z.dtype)  # (B, K, R)
+        b_d = self.dataset_bias[did_safe].to(dtype=z.dtype)  # (B, K)
+        delta = torch.einsum("bkr,brhw->bkhw", w_d, z) + b_d[:, :, None, None]
+        return delta * valid.to(dtype=delta.dtype)[:, None, None, None]
+
+
 class CenteredInstanceConfmapsHead(Head):
     """Head for specifying centered instance confidence maps.
 

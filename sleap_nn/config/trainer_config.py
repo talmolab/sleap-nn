@@ -861,6 +861,15 @@ class ChainLossesConfig:
         rspose_k_neg: (int) Hardest background pixels per map. *Default*: `64`.
         rspose_inst_sort_weight: (float) Weight of the peak-height sorting term.
             *Default*: `0.25`.
+        fisher_split_enabled: (bool) Enable diagonal-Fisher channel subspace
+            decorrelation and last-block parameter stability regularization.
+            *Default*: `False`.
+        fisher_split_weight: (float) Loss weight for the diagonal-Fisher block
+            split regularizer. *Default*: `0.0`.
+        fisher_split_blocks: (int) Number of final transformer blocks tracked by
+            the diagonal-Fisher stability anchor. *Default*: `3`.
+        fisher_split_ema: (float) Online EMA decay for diagonal-Fisher
+            importance and parameter anchors in ``[0, 1]``. *Default*: `0.95`.
     """
 
     keypoint_chains: Optional[List[List[Any]]] = None
@@ -882,6 +891,12 @@ class ChainLossesConfig:
     rspose_k_pos: int = field(default=12, validator=validators.ge(1))
     rspose_k_neg: int = field(default=64, validator=validators.ge(1))
     rspose_inst_sort_weight: float = field(default=0.25, validator=validators.ge(0))
+    fisher_split_enabled: bool = False
+    fisher_split_weight: float = field(default=0.0, validator=validators.ge(0))
+    fisher_split_blocks: int = field(default=3, validator=validators.ge(1))
+    fisher_split_ema: float = field(
+        default=0.95, validator=[validators.ge(0), validators.le(1)]
+    )
 
     @property
     def any_enabled(self) -> bool:
@@ -891,6 +906,7 @@ class ChainLossesConfig:
             or self.blapose_enabled
             or self.trace_enabled
             or self.rspose_enabled
+            or self.fisher_split_enabled
         )
 
 
@@ -1037,10 +1053,14 @@ class DistillationConfig:
         gamma: (float) Heatmap loss weight (stage 2). *Default*: ``1.0``.
         supervised_weight: (float) Weight of the supervised loss. ``None`` = 1 at
             stage 1 and 0 at stage 2. *Default*: ``None``.
-        decay: (str) ``"linear"`` (``r(t) = 1 - t / T``, DWPose) or ``"none"``
+        decay: (str) ``"linear"`` (``max(min_weight, 1 - t / T)``), ``"cosine"``
+            (cosine decay from ``1.0`` to ``min_weight``), or ``"none"``
             (constant weights). ``None`` = ``"linear"`` at stage 1 and ``"none"``
             at stage 2 (where the distillation term is the whole loss).
             *Default*: ``None``.
+        min_weight: (float) Lower floor of the distillation weight schedule
+            ``r(t)`` for ``linear`` and ``cosine`` decay, in ``[0, 1]``.
+            *Default*: ``0.0``.
         teacher_input_scale: (float) The teacher sees the student's input crop
             resampled by this factor (e.g. ``1.5`` for a 384x288 teacher and a
             256x192 student). Its outputs are resized back to the student's
@@ -1072,6 +1092,24 @@ class DistillationConfig:
         teacher_score_threshold: (float) Box detectors only: the teacher's
             detections with at least this score are the student's distillation
             targets. *Default*: ``0.5``.
+        gram_kd_weight: (float) Stage-1 pose Gram subspace distillation weight
+            (``0.0`` disables it). *Default*: ``0.0``.
+        gram_spatial_weight: (float) Relative weight of the spatial Gram
+            (``F F^T``) term inside pose Gram KD. *Default*: ``1.0``.
+        gram_channel_weight: (float) Relative weight of the channel Gram
+            (``F^T F``) term inside pose Gram KD. *Default*: ``1.0``.
+        gram_max_tokens: (int) Maximum spatial tokens used for pose Gram KD
+            (strided subsampling when ``H * W > gram_max_tokens``).
+            *Default*: ``768``.
+        probpose_kd_weight: (float) Stage-1 pose distillation weight on
+            ``ProbPoseHead`` sigmoid probabilities (``0.0`` disables it).
+            *Default*: ``0.0``.
+        eoks_kd_weight: (float) Stage-1 pose distillation weight on
+            ``ProbPoseEOKS`` sigmoid predictions via Smooth-L1 (``0.0`` disables
+            it). *Default*: ``0.0``.
+        chirality_kd_weight: (float) Stage-1 pose distillation weight on
+            ``ChiralityHead`` raw logits via MSE (``0.0`` disables it).
+            *Default*: ``0.0``.
     """
 
     teacher: Optional[str] = None
@@ -1083,7 +1121,11 @@ class DistillationConfig:
         default=None, validator=validators.optional(validators.ge(0))
     )
     decay: Optional[str] = field(
-        default=None, validator=validators.optional(validators.in_(["linear", "none"]))
+        default=None,
+        validator=validators.optional(validators.in_(["linear", "cosine", "none"])),
+    )
+    min_weight: float = field(
+        default=0.0, validator=[validators.ge(0), validators.le(1)]
     )
     teacher_input_scale: float = field(
         default=1.0,
@@ -1114,6 +1156,13 @@ class DistillationConfig:
     teacher_score_threshold: float = field(
         default=0.5, validator=[validators.ge(0), validators.le(1)]
     )
+    gram_kd_weight: float = field(default=0.0, validator=validators.ge(0))
+    gram_spatial_weight: float = field(default=1.0, validator=validators.ge(0))
+    gram_channel_weight: float = field(default=1.0, validator=validators.ge(0))
+    gram_max_tokens: int = field(default=768, validator=validators.ge(1))
+    probpose_kd_weight: float = field(default=0.0, validator=validators.ge(0))
+    eoks_kd_weight: float = field(default=0.0, validator=validators.ge(0))
+    chirality_kd_weight: float = field(default=0.0, validator=validators.ge(0))
 
     def validate_canonical_node_indices(self, attr=None, value=None):
         """Validate ``canonical_node_indices``: None or a list of non-negative ints."""
@@ -1311,6 +1360,14 @@ class TrainerConfig:
         val_check_interval: (int or float) Run validation every N training batches (int, counted across epoch boundaries, so it may exceed `train_steps_per_epoch`) or every fraction of an epoch (float in `(0, 1]`). With an int, validation no longer runs at every epoch end, and early-stopping `patience` counts validation runs. `None` = once per epoch. *Default*: `None`.
         throughput_log_every_n_steps: (int) Window (in training batches) for the `ThroughputMonitor` callback, which logs train-only samples/s, iteration time, data-wait time and fraction, GPU idle fraction, peak GPU memory and the LR of every param group under `perf/*`. `0`/`None` disables it. *Default*: `50`.
         confmap_fg_bg_diagnostics: (bool) Log the confmap foreground/background MSE split (`{train,val}/confmap_loss_{fg,bg}`, `confmap_fg_frac`). `None` = only for `centroid` models. *Default*: `None`.
+        dataset_residual_rank: (int) Low-rank bottleneck width for the
+            training-only per-dataset residual head on ``centered_instance``
+            models (auto-sized from ``len(data_config.train_labels_path)`` and
+            stripped on inference/safetensors export). ``0`` disables it.
+            *Default*: ``0``.
+        dataset_residual_l2: (float) L2 shrinkage penalty weight on the
+            training-only per-dataset residual head. ``0.0`` disables the L2
+            penalty. *Default*: ``0.0``.
     """
 
     train_data_loader: TrainDataLoaderConfig = field(factory=TrainDataLoaderConfig)
@@ -1391,6 +1448,8 @@ class TrainerConfig:
         default=50, validator=validators.optional(validators.ge(0))
     )
     confmap_fg_bg_diagnostics: Optional[bool] = None
+    dataset_residual_rank: int = field(default=0, validator=validators.ge(0))
+    dataset_residual_l2: float = field(default=0.0, validator=validators.ge(0))
 
     @staticmethod
     def validate_precision(value):

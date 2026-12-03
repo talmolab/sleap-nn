@@ -58,6 +58,7 @@ strictly into a plain model, and resuming puts it back.
 """
 
 import copy
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -111,10 +112,22 @@ BOX_DISTILL_LOG_KEYS = (
 )
 
 
-def distillation_csv_log_keys(model_type: str) -> List[str]:
+def distillation_csv_log_keys(
+    model_type: str, distill_cfg: Optional[Any] = None
+) -> List[str]:
     """Return the ``training_log.csv`` distillation columns for ``model_type``."""
     if model_type in POSE_DISTILLATION_MODEL_TYPES:
-        return list(POSE_DISTILL_LOG_KEYS)
+        keys = list(POSE_DISTILL_LOG_KEYS)
+        if distill_cfg is not None:
+            for weight_key, log_key in (
+                ("gram_kd_weight", "train/distill_gram_loss"),
+                ("probpose_kd_weight", "train/distill_probpose_loss"),
+                ("eoks_kd_weight", "train/distill_eoks_loss"),
+                ("chirality_kd_weight", "train/distill_chirality_loss"),
+            ):
+                if float(_cfg_get(distill_cfg, weight_key, 0.0) or 0.0) > 0.0:
+                    keys.append(log_key)
+        return keys
     if model_type in BOX_DISTILLATION_MODEL_TYPES:
         return list(BOX_DISTILL_LOG_KEYS)
     return []
@@ -257,8 +270,10 @@ class Distiller(nn.Module):
         stage: ``1`` or ``2``.
         alpha, beta, gamma: Loss weights (see `DistillationConfig`).
         supervised_weight: Weight of the student's own (supervised) loss.
-        decay: ``"linear"`` or ``"none"`` (``None`` at construction: linear at
-            stage 1, none at stage 2).
+        decay: ``"linear"``, ``"cosine"``, or ``"none"`` (``None`` at
+            construction: linear at stage 1, none at stage 2).
+        min_weight: Lower floor of ``r(t)`` for ``"linear"`` and ``"cosine"``
+            schedules.
         teacher_input_scale: Student crop -> teacher input resampling factor.
         teacher_crop_size: ``(height, width)`` of the batch's ``teacher_image``
             (dual-resolution crops), which every training batch must then carry;
@@ -273,6 +288,13 @@ class Distiller(nn.Module):
         shared_features: Stage 2 with a frozen backbone: the teacher's heads run
             on the student's backbone outputs.
         frozen_backbone: The student's backbone is frozen and kept in eval mode.
+        probpose_kd_weight: Weight on ``ProbPoseHead`` sigmoid MSE distillation.
+        eoks_kd_weight: Weight on ``ProbPoseEOKS`` sigmoid Smooth-L1 distillation.
+        chirality_kd_weight: Weight on ``ChiralityHead`` logit MSE distillation.
+        gram_kd_weight: Weight on pose backbone Gram subspace distillation.
+        gram_spatial_weight: Relative weight of spatial Gram (``FF^T``) term.
+        gram_channel_weight: Relative weight of channel Gram (``F^T F``) term.
+        gram_max_tokens: Maximum spatial tokens kept for Gram KD.
     """
 
     def __init__(
@@ -288,6 +310,7 @@ class Distiller(nn.Module):
         gamma: float = 1.0,
         supervised_weight: Optional[float] = None,
         decay: Optional[str] = None,
+        min_weight: float = 0.0,
         teacher_input_scale: float = 1.0,
         teacher_crop_size: Optional[Tuple[int, int]] = None,
         mask_unlabeled_nodes: bool = True,
@@ -296,6 +319,13 @@ class Distiller(nn.Module):
         projector: Optional[nn.Module] = None,
         shared_features: bool = False,
         frozen_backbone: bool = False,
+        probpose_kd_weight: float = 0.0,
+        eoks_kd_weight: float = 0.0,
+        chirality_kd_weight: float = 0.0,
+        gram_kd_weight: float = 0.0,
+        gram_spatial_weight: float = 1.0,
+        gram_channel_weight: float = 1.0,
+        gram_max_tokens: int = 768,
     ):
         """Initialize from resolved settings (see `attach_distillation`)."""
         super().__init__()
@@ -313,6 +343,7 @@ class Distiller(nn.Module):
         if decay is None:
             decay = "linear" if self.stage == 1 else "none"
         self.decay = decay
+        self.min_weight = float(min_weight)
         self.teacher_input_scale = float(teacher_input_scale)
         self.teacher_crop_size = (
             None
@@ -341,6 +372,13 @@ class Distiller(nn.Module):
         self.projector = projector
         self.shared_features = bool(shared_features)
         self.frozen_backbone = bool(frozen_backbone)
+        self.probpose_kd_weight = float(probpose_kd_weight)
+        self.eoks_kd_weight = float(eoks_kd_weight)
+        self.chirality_kd_weight = float(chirality_kd_weight)
+        self.gram_kd_weight = float(gram_kd_weight)
+        self.gram_spatial_weight = float(gram_spatial_weight)
+        self.gram_channel_weight = float(gram_channel_weight)
+        self.gram_max_tokens = int(gram_max_tokens)
         self._total_steps: Optional[int] = None
 
     def _apply(self, fn, *args, **kwargs):
@@ -351,10 +389,14 @@ class Distiller(nn.Module):
     # ------------------------------------------------------------- schedule
 
     def weight(self, global_step: int, total_steps: Optional[int]) -> float:
-        """``r(t)``: ``1 - t / T`` (``decay: linear``) or ``1``."""
+        """``r(t)``: ``linear``, ``cosine`` (with ``min_weight`` floor) or ``none``."""
         if self.decay == "none" or not total_steps:
             return 1.0
-        return max(0.0, 1.0 - global_step / max(int(total_steps), 1))
+        progress = min(max(float(global_step) / max(int(total_steps), 1), 0.0), 1.0)
+        floor = float(self.min_weight)
+        if self.decay == "cosine":
+            return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
+        return max(floor, 1.0 - progress)
 
     def total_steps(self, trainer) -> Optional[int]:
         """The run's optimizer steps ``T`` (cached; ``None`` without a trainer)."""
@@ -411,9 +453,15 @@ class Distiller(nn.Module):
 
     @torch.no_grad()
     def run_teacher(
-        self, x: torch.Tensor, batch: Dict, backbone_outputs: Dict[str, Any]
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """Teacher confmaps (shared channels, float32) and feature (or ``None``)."""
+        self,
+        x: torch.Tensor,
+        batch: Dict,
+        backbone_outputs: Dict[str, Any],
+        *,
+        prompt: Optional[torch.Tensor] = None,
+        chirality_prior: Optional[Any] = None,
+    ) -> Tuple[Dict[str, torch.Tensor], Optional[torch.Tensor]]:
+        """Teacher output dict (confmaps + optional aux heads) and feature (or ``None``)."""
         use_bf16 = self.teacher_bf16 and x.is_cuda
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             if self.shared_features:
@@ -421,16 +469,79 @@ class Distiller(nn.Module):
                 out = self.teacher.forward_heads(backbone_outputs)
                 t_bb = None
             else:
-                out, t_bb = self.teacher(
-                    self.teacher_input(x, batch), return_backbone_outputs=True
+                t_img = self.teacher_input(x, batch)
+                t_kwargs: Dict[str, Any] = {"return_backbone_outputs": True}
+                t_prompt_ch = int(
+                    getattr(
+                        getattr(self.teacher, "backbone", None), "prompt_channels", 0
+                    )
+                    or 0
                 )
-        cms = out[self.teacher_head][:, self.teacher_idx].float()
+                if prompt is not None and t_prompt_ch > 0:
+                    t_prompt = prompt.to(device=t_img.device, dtype=t_img.dtype)
+                    if t_prompt.shape[-2:] != t_img.shape[-2:]:
+                        t_prompt = F.interpolate(
+                            t_prompt,
+                            size=t_img.shape[-2:],
+                            mode="bilinear",
+                            align_corners=False,
+                        )
+                    t_kwargs["prompt"] = t_prompt
+                if chirality_prior is not None:
+                    t_kwargs["chirality_prior"] = chirality_prior
+                out, t_bb = self.teacher(t_img, **t_kwargs)
         feat = None
-        if self.projector is not None and t_bb is not None:
+        if (
+            self.projector is not None or self.gram_kd_weight > 0.0
+        ) and t_bb is not None:
             feat = backbone_feature(t_bb).float()
-        return cms, feat
+        return out, feat
 
     # ------------------------------------------------------------------- loss
+
+    def _compute_pose_gram_kd(
+        self, s_feat: torch.Tensor, t_feat: torch.Tensor
+    ) -> torch.Tensor:
+        """Spatial (``F F^T``) + optional channel (``F^T F``) Gram subspace KD."""
+        sf = s_feat.float()
+        tf = t_feat.float()
+        if tf.shape[-2:] != sf.shape[-2:]:
+            tf = F.interpolate(
+                tf, size=sf.shape[-2:], mode="bilinear", align_corners=False
+            )
+        B, Cs, H, W = sf.shape
+        Ct = tf.shape[1]
+        P = H * W
+        s_tok = sf.reshape(B, Cs, P).transpose(1, 2)  # (B, P, Cs)
+        t_tok = tf.reshape(B, Ct, P).transpose(1, 2)  # (B, P, Ct)
+        if P > self.gram_max_tokens:
+            stride = max(1, P // self.gram_max_tokens)
+            s_tok = s_tok[:, ::stride, :]
+            t_tok = t_tok[:, ::stride, :]
+        s_norm = F.normalize(s_tok, p=2, dim=-1, eps=1e-6)
+        t_norm = F.normalize(t_tok, p=2, dim=-1, eps=1e-6)
+        loss = sf.new_zeros((), dtype=torch.float32)
+        if self.gram_spatial_weight > 0.0:
+            gs_s = torch.bmm(s_norm, s_norm.transpose(1, 2))
+            gs_t = torch.bmm(t_norm, t_norm.transpose(1, 2))
+            loss = loss + self.gram_spatial_weight * F.mse_loss(gs_s, gs_t)
+        if self.gram_channel_weight > 0.0:
+            s_ch = (
+                self.projector(s_feat).float()
+                if (Cs != Ct and self.projector is not None)
+                else (sf if Cs == Ct else None)
+            )
+            if s_ch is not None:
+                sc_tok = s_ch.reshape(B, Ct, P).transpose(1, 2)
+                if P > self.gram_max_tokens:
+                    stride = max(1, P // self.gram_max_tokens)
+                    sc_tok = sc_tok[:, ::stride, :]
+                sc_n = F.normalize(sc_tok, p=2, dim=1, eps=1e-6)
+                tc_n = F.normalize(t_tok, p=2, dim=1, eps=1e-6)
+                gc_s = torch.bmm(sc_n.transpose(1, 2), sc_n)
+                gc_t = torch.bmm(tc_n.transpose(1, 2), tc_n)
+                loss = loss + self.gram_channel_weight * F.mse_loss(gc_s, gc_t)
+        return loss
 
     def loss_terms(
         self,
@@ -439,8 +550,11 @@ class Distiller(nn.Module):
         backbone_outputs: Dict[str, Any],
         batch: Dict,
         node_weights: Optional[torch.Tensor],
+        *,
+        prompt: Optional[torch.Tensor] = None,
+        chirality_prior: Optional[Any] = None,
     ) -> Dict[str, torch.Tensor]:
-        """Unweighted distillation terms ``{"heatmap": ..., "feat": ...}``.
+        """Unweighted distillation terms ``{"heatmap": ..., "feat": ..., ...}``.
 
         Args:
             x: The student's normalized input.
@@ -449,8 +563,18 @@ class Distiller(nn.Module):
             batch: The training batch (for ``teacher_image``).
             node_weights: ``(B, n_student_nodes)`` per-node loss weights or
                 ``None``.
+            prompt: Optional ``(B, C_p, H, W)`` spatial prompt forwarded to the
+                teacher when prompt-conditioned.
+            chirality_prior: Optional chirality prior forwarded to the teacher.
         """
-        t_cms, t_feat = self.run_teacher(x, batch, backbone_outputs)
+        t_out, t_feat = self.run_teacher(
+            x,
+            batch,
+            backbone_outputs,
+            prompt=prompt,
+            chirality_prior=chirality_prior,
+        )
+        t_cms = t_out[self.teacher_head][:, self.teacher_idx].float()
         s_cms = outputs[self.student_head][:, self.student_idx]
         if t_cms.shape[-2:] != s_cms.shape[-2:]:
             t_cms = F.interpolate(
@@ -465,11 +589,42 @@ class Distiller(nn.Module):
         terms = {"heatmap": compute_weighted_mse_loss(s_cms.float(), t_cms, w)}
         if self.projector is not None and t_feat is not None:
             s_feat = backbone_feature(backbone_outputs)
-            if t_feat.shape[-2:] != s_feat.shape[-2:]:
-                t_feat = F.interpolate(
+            t_f_res = (
+                F.interpolate(
                     t_feat, size=s_feat.shape[-2:], mode="bilinear", align_corners=False
                 )
-            terms["feat"] = F.mse_loss(self.projector(s_feat).float(), t_feat)
+                if t_feat.shape[-2:] != s_feat.shape[-2:]
+                else t_feat
+            )
+            terms["feat"] = F.mse_loss(self.projector(s_feat).float(), t_f_res)
+        if self.gram_kd_weight > 0.0 and t_feat is not None:
+            terms["gram"] = self._compute_pose_gram_kd(
+                backbone_feature(backbone_outputs), t_feat
+            )
+        if (
+            self.probpose_kd_weight > 0.0
+            and "ProbPoseHead" in outputs
+            and "ProbPoseHead" in t_out
+        ):
+            s_pp = torch.sigmoid(outputs["ProbPoseHead"][:, self.student_idx].float())
+            t_pp = torch.sigmoid(t_out["ProbPoseHead"][:, self.teacher_idx].float())
+            terms["probpose"] = F.mse_loss(s_pp, t_pp)
+        if (
+            self.eoks_kd_weight > 0.0
+            and "ProbPoseEOKS" in outputs
+            and "ProbPoseEOKS" in t_out
+        ):
+            s_ek = torch.sigmoid(outputs["ProbPoseEOKS"].float())
+            t_ek = torch.sigmoid(t_out["ProbPoseEOKS"].float())
+            terms["eoks"] = F.smooth_l1_loss(s_ek, t_ek, beta=0.05)
+        if (
+            self.chirality_kd_weight > 0.0
+            and "ChiralityHead" in outputs
+            and "ChiralityHead" in t_out
+        ):
+            terms["chirality"] = F.mse_loss(
+                outputs["ChiralityHead"].float(), t_out["ChiralityHead"].float()
+            )
         return terms
 
     def combine(
@@ -482,6 +637,14 @@ class Distiller(nn.Module):
             kd = self.beta * terms["heatmap"]
             if "feat" in terms:
                 kd = kd + self.alpha * terms["feat"]
+            if "gram" in terms:
+                kd = kd + self.gram_kd_weight * terms["gram"]
+            if "probpose" in terms:
+                kd = kd + self.probpose_kd_weight * terms["probpose"]
+            if "eoks" in terms:
+                kd = kd + self.eoks_kd_weight * terms["eoks"]
+            if "chirality" in terms:
+                kd = kd + self.chirality_kd_weight * terms["chirality"]
         total = r * kd
         if self.supervised_weight:
             total = total + self.supervised_weight * supervised
@@ -598,6 +761,7 @@ class BoxDistiller(Distiller):
         beta: float = 1.0,
         supervised_weight: Optional[float] = None,
         decay: Optional[str] = None,
+        min_weight: float = 0.0,
         teacher_input_scale: float = 1.0,
         teacher_bf16: bool = True,
         projector: Optional[nn.Module] = None,
@@ -614,6 +778,7 @@ class BoxDistiller(Distiller):
             beta=beta,
             supervised_weight=supervised_weight,
             decay=decay,
+            min_weight=min_weight,
             teacher_input_scale=teacher_input_scale,
             teacher_bf16=teacher_bf16,
             projector=projector,
@@ -848,6 +1013,7 @@ def _attach_box_distillation(student: nn.Module, get) -> BoxDistiller:
         beta=get("beta", 1.0),
         supervised_weight=get("supervised_weight"),
         decay=get("decay"),
+        min_weight=float(get("min_weight", 0.0) or 0.0),
         teacher_input_scale=teacher_scale,
         teacher_bf16=get("teacher_precision", "bf16") == "bf16",
         projector=projector,
@@ -957,18 +1123,26 @@ def attach_distillation(
             beta=get("beta", 1.0),
             supervised_weight=get("supervised_weight"),
             decay=get("decay"),
+            min_weight=float(get("min_weight", 0.0) or 0.0),
             teacher_input_scale=1.0 if teacher_crop is not None else scale,
             teacher_crop_size=teacher_crop,
             mask_unlabeled_nodes=get("mask_unlabeled_nodes", True),
             canonical_node_indices=get("canonical_node_indices"),
             teacher_bf16=get("teacher_precision", "bf16") == "bf16",
             projector=projector,
+            probpose_kd_weight=float(get("probpose_kd_weight", 0.0) or 0.0),
+            eoks_kd_weight=float(get("eoks_kd_weight", 0.0) or 0.0),
+            chirality_kd_weight=float(get("chirality_kd_weight", 0.0) or 0.0),
+            gram_kd_weight=float(get("gram_kd_weight", 0.0) or 0.0),
+            gram_spatial_weight=float(get("gram_spatial_weight", 1.0)),
+            gram_channel_weight=float(get("gram_channel_weight", 1.0)),
+            gram_max_tokens=int(get("gram_max_tokens", 768) or 768),
         )
         logger.info(
             f"Distillation stage 1: {feat_note}, {len(s_idx)} shared nodes, "
             f"alpha={distiller.alpha}, beta={distiller.beta}, "
             f"supervised_weight={distiller.supervised_weight}, "
-            f"decay={distiller.decay}, "
+            f"decay={distiller.decay} (min_weight={distiller.min_weight}), "
             + (
                 f"teacher_crop_size={list(teacher_crop)}."
                 if teacher_crop is not None
@@ -1010,6 +1184,7 @@ def attach_distillation(
             gamma=get("gamma", 1.0),
             supervised_weight=get("supervised_weight"),
             decay=get("decay"),
+            min_weight=float(get("min_weight", 0.0) or 0.0),
             mask_unlabeled_nodes=get("mask_unlabeled_nodes", True),
             canonical_node_indices=get("canonical_node_indices"),
             teacher_bf16=get("teacher_precision", "bf16") == "bf16",

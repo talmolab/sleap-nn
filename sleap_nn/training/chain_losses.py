@@ -132,6 +132,180 @@ def _compact_visible_chain(
     return packed_pts, packed_vis, order
 
 
+class DiagonalFisherBlockSplit(nn.Module):
+    """Diagonal-Fisher channel-split and last-block stability regularizer.
+
+    Training-only anti-interference regularizer (zero inference overhead) that:
+      1. Partitions stride-4 decoder feature channels into three functional
+         subspaces (``core`` 45%, ``distal_chain`` 35%, ``shared`` 20%),
+         penalizing Fisher-weighted normalized cross-covariance between the
+         ``core`` and ``distal_chain`` partitions.
+      2. Maintains a non-persistent online EMA of diagonal squared gradients
+         and slow parameter anchors across the last ``num_blocks`` transformer
+         blocks' output projections, penalizing Fisher-weighted drift.
+    """
+
+    def __init__(
+        self,
+        feat_channels: int,
+        num_blocks: int = 3,
+        ema: float = 0.95,
+        core_frac: float = 0.45,
+        chain_frac: float = 0.35,
+    ) -> None:
+        """Initialize subspace split widths and non-persistent Fisher state."""
+        super().__init__()
+        self.feat_channels = int(feat_channels)
+        self.num_blocks = max(1, int(num_blocks))
+        self.ema = float(ema)
+        c_core = max(1, int(round(self.feat_channels * float(core_frac))))
+        c_chain = max(1, int(round(self.feat_channels * float(chain_frac))))
+        if c_core + c_chain > self.feat_channels:
+            c_chain = max(1, self.feat_channels - c_core)
+        self.c_core = c_core
+        self.c_chain = c_chain
+        # Non-persistent online diagonal Fisher state (never saved in inference weights).
+        self.register_buffer(
+            "feat_fisher_ema",
+            torch.ones(self.feat_channels, dtype=torch.float32),
+            persistent=False,
+        )
+        self._block_fisher: Dict[str, torch.Tensor] = {}
+        self._block_anchor: Dict[str, torch.Tensor] = {}
+        self._updates: int = 0
+
+    @staticmethod
+    def _last_block_projections(
+        model: Optional[nn.Module], num_blocks: int
+    ) -> List[Tuple[str, nn.Parameter]]:
+        """Locate output projection weights on the last ``num_blocks`` ViT blocks."""
+        if model is None:
+            return []
+        bb = getattr(model, "backbone", None)
+        enc = getattr(bb, "enc", None) if bb is not None else None
+        if enc is None:
+            return []
+        timm_m = getattr(enc, "timm_model", enc)
+        blocks = getattr(timm_m, "blocks", None)
+        if blocks is None:
+            encoder_mod = getattr(enc, "encoder", None)
+            if encoder_mod is None:
+                vision_model = getattr(enc, "vision_model", None)
+                encoder_mod = (
+                    getattr(vision_model, "encoder", None)
+                    if vision_model is not None
+                    else None
+                )
+            if encoder_mod is not None:
+                blocks = getattr(encoder_mod, "layer", None)
+                if blocks is None:
+                    blocks = getattr(encoder_mod, "layers", None)
+        if blocks is None or len(blocks) == 0:
+            return []
+        selected = list(blocks)[-int(num_blocks) :]
+        out: List[Tuple[str, nn.Parameter]] = []
+        for idx, blk in enumerate(selected):
+            for name, p in blk.named_parameters():
+                if not p.requires_grad or p.ndim < 2:
+                    continue
+                if any(
+                    k in name for k in ("proj.weight", "fc2.weight", "out_proj.weight")
+                ):
+                    out.append((f"b{idx}.{name}", p))
+        return out
+
+    @torch.no_grad()
+    def update_fisher(self, model: Optional[nn.Module]) -> None:
+        """Update diagonal-Fisher EMA and slow parameter anchors from ``.grad``."""
+        decay = self.ema
+        projs = self._last_block_projections(model, self.num_blocks)
+        updated_any = False
+        for key, param in projs:
+            if param.grad is None:
+                continue
+            g2 = (
+                param.grad.detach().float().pow(2).mean(dim=tuple(range(1, param.ndim)))
+            )
+            if (
+                key not in self._block_fisher
+                or self._block_fisher[key].device != param.device
+            ):
+                self._block_fisher[key] = g2.clone()
+                self._block_anchor[key] = param.detach().float().clone()
+            else:
+                self._block_fisher[key].mul_(decay).add_(g2, alpha=1.0 - decay)
+                self._block_anchor[key].mul_(decay).add_(
+                    param.detach().float(), alpha=1.0 - decay
+                )
+            updated_any = True
+        if updated_any:
+            self._updates += 1
+
+    def forward(
+        self,
+        decoder_feat: Optional[torch.Tensor],
+        model: Optional[nn.Module] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """Compute Fisher-split subspace decorrelation + last-block stability penalty."""
+        device = (
+            decoder_feat.device
+            if decoder_feat is not None
+            else self.feat_fisher_ema.device
+        )
+        zero = torch.zeros((), device=device, dtype=torch.float32)
+        logs: Dict[str, torch.Tensor] = {
+            "fisher_decorr": zero.detach(),
+            "fisher_block": zero.detach(),
+        }
+        total = zero
+
+        with torch.autocast(device_type=device.type, enabled=False):
+            if (
+                decoder_feat is not None
+                and decoder_feat.shape[1] >= self.c_core + self.c_chain
+            ):
+                f = decoder_feat.float()
+                B, C, h, w = f.shape
+                f_flat = f.reshape(B, C, h * w)
+                f_centered = f_flat - f_flat.mean(dim=-1, keepdim=True)
+                f_norm = F.normalize(f_centered, p=2, dim=-1, eps=1e-6)
+                f_core = f_norm[:, : self.c_core, :]  # (B, C1, S)
+                f_chain = f_norm[
+                    :, self.c_core : self.c_core + self.c_chain, :
+                ]  # (B, C2, S)
+                corr = torch.bmm(f_core, f_chain.transpose(1, 2))  # (B, C1, C2)
+                w_diag = self.feat_fisher_ema.to(device=device)
+                w_core = w_diag[: self.c_core]
+                w_chain = w_diag[self.c_core : self.c_core + self.c_chain]
+                w_mat = torch.sqrt((w_core[:, None] * w_chain[None, :]).clamp_min(1e-6))
+                w_mat = w_mat / w_mat.mean().clamp_min(1e-6)
+                decorr = (corr.pow(2) * w_mat.unsqueeze(0)).mean()
+                total = total + decorr
+                logs["fisher_decorr"] = decorr.detach()
+
+            if self._updates >= 1 and model is not None:
+                projs = self._last_block_projections(model, self.num_blocks)
+                blk_terms = []
+                for key, param in projs:
+                    if key not in self._block_fisher:
+                        continue
+                    f_diag = self._block_fisher[key].to(device=param.device)
+                    anchor = self._block_anchor[key].to(device=param.device)
+                    f_normed = f_diag / f_diag.mean().clamp_min(1e-8)
+                    diff2 = (
+                        (param.float() - anchor)
+                        .pow(2)
+                        .mean(dim=tuple(range(1, param.ndim)))
+                    )
+                    blk_terms.append((f_normed * diff2).mean())
+                if blk_terms:
+                    blk_loss = torch.stack(blk_terms).mean()
+                    total = total + blk_loss
+                    logs["fisher_block"] = blk_loss.detach()
+
+        return total, logs
+
+
 def _resolve_scale_lengths(
     gt_kpts: torch.Tensor,
     node_weights: torch.Tensor,
@@ -822,10 +996,14 @@ class ChainLossSuite(nn.Module):
         rspose_k_pos: int = 12,
         rspose_k_neg: int = 64,
         rspose_inst_sort_weight: float = 0.25,
+        fisher_split_enabled: bool = False,
+        fisher_split_weight: float = 0.0,
+        fisher_split_blocks: int = 3,
+        fisher_split_ema: float = 0.95,
         keypoint_chains: Optional[Sequence[Sequence[str]]] = None,
         scale_pairs: Optional[Sequence[Sequence[str]]] = None,
     ) -> None:
-        """Compile the chains and build the TRACE head (when enabled)."""
+        """Compile the chains and build the TRACE head and Fisher split (when enabled)."""
         super().__init__()
         needs_chains = [
             name
@@ -866,6 +1044,8 @@ class ChainLossSuite(nn.Module):
         self.rspose_k_pos = int(rspose_k_pos)
         self.rspose_k_neg = int(rspose_k_neg)
         self.rspose_inst_sort_weight = float(rspose_inst_sort_weight)
+        self.fisher_split_enabled = bool(fisher_split_enabled)
+        self.fisher_split_weight = float(fisher_split_weight)
 
         chain_mat, chain_lens, uniq_ch, ch_to_comp, pairs = compile_chains(
             part_names, keypoint_chains, scale_pairs
@@ -896,6 +1076,20 @@ class ChainLossSuite(nn.Module):
         self.trace_head: Optional[TracePolylineAuxHead] = (
             TracePolylineAuxHead(feat_channels) if self.trace_enabled else None
         )
+        self.fisher_split: Optional[DiagonalFisherBlockSplit] = (
+            DiagonalFisherBlockSplit(
+                feat_channels=feat_channels,
+                num_blocks=fisher_split_blocks,
+                ema=fisher_split_ema,
+            )
+            if self.fisher_split_enabled
+            else None
+        )
+
+    def update_fisher(self, model: Optional[nn.Module]) -> None:
+        """Update online diagonal-Fisher stats after backward (before optimizer step)."""
+        if self.fisher_split is not None:
+            self.fisher_split.update_fisher(model)
 
     def forward(
         self,
@@ -905,6 +1099,7 @@ class ChainLossSuite(nn.Module):
         node_weights: Optional[torch.Tensor],
         crop_hw: Tuple[int, int],
         decoder_feat: Optional[torch.Tensor] = None,
+        model: Optional[nn.Module] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """All enabled chain and active-channel losses of one batch."""
         B, K, gh, gw = y_preds.shape
@@ -987,5 +1182,14 @@ class ChainLossSuite(nn.Module):
             total = total + rs_loss
             logs["rspose_loss"] = rs_loss.detach()
             logs["rspose_raw"] = rs_raw.detach()
+
+        if self.fisher_split is not None and (
+            decoder_feat is not None or model is not None
+        ):
+            fs_raw, fs_logs = self.fisher_split(decoder_feat, model=model)
+            fs_loss = float(self.fisher_split_weight) * fs_raw
+            total = total + fs_loss
+            logs["fisher_split_loss"] = fs_loss.detach()
+            logs.update(fs_logs)
 
         return total, logs
