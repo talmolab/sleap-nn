@@ -21,7 +21,7 @@ to the output stride as in ViTPose.
 """
 
 import math
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -220,6 +220,134 @@ def _make_norm2d(
     )
 
 
+def fold_conv2d_bn(conv: nn.Conv2d, bn: nn.BatchNorm2d) -> nn.Conv2d:
+    """Return a bias-fused ``Conv2d`` algebraically equal to ``bn(conv(x))``."""
+    fused = nn.Conv2d(
+        conv.in_channels,
+        conv.out_channels,
+        kernel_size=conv.kernel_size,
+        stride=conv.stride,
+        padding=conv.padding,
+        dilation=conv.dilation,
+        groups=conv.groups,
+        bias=True,
+        padding_mode=conv.padding_mode,
+        device=conv.weight.device,
+        dtype=conv.weight.dtype,
+    )
+    with torch.no_grad():
+        w = conv.weight.detach().float()
+        mean = bn.running_mean.detach().float()
+        var = bn.running_var.detach().float()
+        gamma = (
+            bn.weight.detach().float()
+            if bn.weight is not None
+            else torch.ones_like(mean)
+        )
+        beta = (
+            bn.bias.detach().float() if bn.bias is not None else torch.zeros_like(mean)
+        )
+        scale = gamma * torch.rsqrt(var + float(bn.eps))
+        fused.weight.copy_((w * scale.view(-1, 1, 1, 1)).to(dtype=conv.weight.dtype))
+        b0 = (
+            conv.bias.detach().float()
+            if conv.bias is not None
+            else torch.zeros_like(mean)
+        )
+        fused.bias.copy_(((b0 - mean) * scale + beta).to(dtype=conv.weight.dtype))
+    return fused
+
+
+def fold_conv_transpose2d_bn(
+    deconv: nn.ConvTranspose2d, bn: nn.BatchNorm2d
+) -> nn.ConvTranspose2d:
+    """Return a bias-fused ``ConvTranspose2d`` algebraically equal to ``bn(deconv(x))``."""
+    fused = nn.ConvTranspose2d(
+        deconv.in_channels,
+        deconv.out_channels,
+        kernel_size=deconv.kernel_size,
+        stride=deconv.stride,
+        padding=deconv.padding,
+        output_padding=deconv.output_padding,
+        groups=deconv.groups,
+        bias=True,
+        dilation=deconv.dilation,
+        padding_mode=deconv.padding_mode,
+        device=deconv.weight.device,
+        dtype=deconv.weight.dtype,
+    )
+    with torch.no_grad():
+        w = deconv.weight.detach().float()
+        mean = bn.running_mean.detach().float()
+        var = bn.running_var.detach().float()
+        gamma = (
+            bn.weight.detach().float()
+            if bn.weight is not None
+            else torch.ones_like(mean)
+        )
+        beta = (
+            bn.bias.detach().float() if bn.bias is not None else torch.zeros_like(mean)
+        )
+        scale = gamma * torch.rsqrt(var + float(bn.eps))
+        if deconv.groups == 1:
+            fused_w = w * scale.view(1, -1, 1, 1)
+        else:
+            g = int(deconv.groups)
+            w_g = w.view(
+                g,
+                deconv.in_channels // g,
+                deconv.out_channels // g,
+                w.shape[2],
+                w.shape[3],
+            )
+            s_g = scale.view(g, 1, deconv.out_channels // g, 1, 1)
+            fused_w = (w_g * s_g).reshape_as(w)
+        fused.weight.copy_(fused_w.to(dtype=deconv.weight.dtype))
+        b0 = (
+            deconv.bias.detach().float()
+            if deconv.bias is not None
+            else torch.zeros_like(mean)
+        )
+        fused.bias.copy_(((b0 - mean) * scale + beta).to(dtype=deconv.weight.dtype))
+    return fused
+
+
+def fold_all_conv_bn_for_export(module: nn.Module) -> int:
+    """Recursively fold ``Conv2d/ConvTranspose2d + BatchNorm2d`` pairs in ``module``.
+
+    Replaces folded ``BatchNorm2d`` slots inside ``nn.Sequential`` containers
+    with ``nn.Identity()`` so positional indexing (such as
+    :meth:`ViTDetailSkip.forward_with_stride2`) stays intact while emitting zero
+    normalization ops on export. Call only on an ``eval()`` module prior to
+    export or inference.
+
+    Returns:
+        Total number of ``BatchNorm2d`` layers algebraically folded.
+    """
+    n_folded = 0
+    for child in module.modules():
+        if not isinstance(child, nn.Sequential):
+            continue
+        keys = list(child._modules.keys())
+        i = 0
+        while i + 1 < len(keys):
+            m0 = child._modules[keys[i]]
+            m1 = child._modules[keys[i + 1]]
+            if isinstance(m0, nn.Conv2d) and isinstance(m1, nn.BatchNorm2d):
+                child._modules[keys[i]] = fold_conv2d_bn(m0, m1)
+                child._modules[keys[i + 1]] = nn.Identity()
+                n_folded += 1
+                i += 2
+            elif isinstance(m0, nn.ConvTranspose2d) and isinstance(m1, nn.BatchNorm2d):
+                child._modules[keys[i]] = fold_conv_transpose2d_bn(m0, m1)
+                child._modules[keys[i + 1]] = nn.Identity()
+                n_folded += 1
+                i += 2
+            else:
+                i += 1
+    return n_folded
+
+
 class PEPATCSUUpsample(nn.Module):
     """Target-conditioned "snake" refinement of a 2x upsampling stage.
 
@@ -290,6 +418,10 @@ class PEPATCSUUpsample(nn.Module):
         nn.init.zeros_(self.gate_head.weight)
         if self.gate_head.bias is not None:
             nn.init.constant_(self.gate_head.bias, -2.0)
+
+    def fuse_bn_for_export(self) -> int:
+        """Fold all ``Conv2d + BatchNorm2d`` pairs inside ``PEPATCSUUpsample``."""
+        return fold_all_conv_bn_for_export(self)
 
     def forward(self, x_low: torch.Tensor, x_up: torch.Tensor) -> torch.Tensor:
         """Fuse snake-resampled stride-8 features ``x_low`` into 2x map ``x_up``.
@@ -370,6 +502,8 @@ class ViTPoseDecoder(nn.Module):
         upsample_type: ``"deconv"`` (default) or ``"pixelshuffle"``.
         use_pepa_tcsu: If ``True``, attach :class:`PEPATCSUUpsample` at the final
             2x upsampling stage (stride 8 -> 4).
+        pepa_tcsu_norm_type: Optional norm override for :class:`PEPATCSUUpsample`
+            (``"batch"`` or ``"group"``). ``None`` inherits ``norm_type``.
     """
 
     def __init__(
@@ -381,6 +515,7 @@ class ViTPoseDecoder(nn.Module):
         norm_type: str = "batch",
         upsample_type: str = "deconv",
         use_pepa_tcsu: bool = False,
+        pepa_tcsu_norm_type: Optional[str] = None,
     ) -> None:
         """Initialize the decoder."""
         super().__init__()
@@ -391,6 +526,14 @@ class ViTPoseDecoder(nn.Module):
         if norm_type not in VIT_DECODER_NORMS:
             raise ValueError(
                 f"Unknown norm_type {norm_type!r}; use one of {VIT_DECODER_NORMS}."
+            )
+        tcsu_norm = (
+            norm_type if pepa_tcsu_norm_type is None else str(pepa_tcsu_norm_type)
+        )
+        if tcsu_norm not in VIT_DECODER_NORMS:
+            raise ValueError(
+                f"Unknown pepa_tcsu_norm_type {tcsu_norm!r}; use one of "
+                f"{VIT_DECODER_NORMS}."
             )
         if upsample_type not in VIT_DECODER_UPSAMPLES:
             raise ValueError(
@@ -407,6 +550,7 @@ class ViTPoseDecoder(nn.Module):
         self.kind = kind
         self.upsample = upsample
         self.norm_type = norm_type
+        self.pepa_tcsu_norm_type = tcsu_norm
         self.upsample_type = upsample_type
         self.use_pepa_tcsu = bool(use_pepa_tcsu)
         self.pepa_tcsu: Optional[PEPATCSUUpsample] = None
@@ -471,7 +615,7 @@ class ViTPoseDecoder(nn.Module):
                 if self.use_pepa_tcsu:
                     self.pepa_tcsu = PEPATCSUUpsample(
                         channels=channels,
-                        norm_type=norm_type,
+                        norm_type=tcsu_norm,
                     )
             self.out_channels = int(channels)
             self.head_kernel_size = 1
@@ -484,6 +628,10 @@ class ViTPoseDecoder(nn.Module):
         """Restore zero-init offsets on optional PEPA TCSU block."""
         if self.pepa_tcsu is not None:
             self.pepa_tcsu.reset_identity_init()
+
+    def fuse_bn_for_export(self) -> int:
+        """Fold all ``Conv2d/ConvTranspose2d + BatchNorm2d`` pairs in-place."""
+        return fold_all_conv_bn_for_export(self)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Upsample a ``(B, C, h, w)`` token map by ``self.upsample``."""
@@ -562,6 +710,7 @@ class ViTDetailSkip(nn.Module):
         self.use_strip_conv = bool(use_strip_conv)
         self.anchor_gate = bool(anchor_gate)
         self.anchor_gamma_init = float(anchor_gamma_init)
+        self.stride2_channels = c1
         act_cls = nn.GELU if norm_type == "group" else lambda: nn.ReLU(inplace=True)
         self.stem = nn.Sequential(
             nn.Conv2d(in_channels, c1, kernel_size=3, stride=2, padding=1, bias=False),
@@ -611,17 +760,124 @@ class ViTDetailSkip(nn.Module):
             if self.proj.bias is not None:
                 nn.init.zeros_(self.proj.bias)
 
+    def fuse_bn_for_export(self) -> int:
+        """Fold all ``Conv2d + BatchNorm2d`` pairs inside ``ViTDetailSkip``."""
+        return fold_all_conv_bn_for_export(self)
+
+    def forward_with_stride2(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(stride4_detail_map, stride2_stem_feat)`` without extra stem ops."""
+        h2 = self.stem[2](self.stem[1](self.stem[0](x)))
+        h4 = self.stem[5](self.stem[4](self.stem[3](h2)))
+        if self.strip_h is not None and self.strip_v is not None:
+            h4 = h4 + self.strip_h(h4) + self.strip_v(h4)
+        return self.proj(h4), h2
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return stride-4 detail map ``(B, out_channels, H/4, W/4)``."""
-        h = self.stem(x)
-        if self.strip_h is not None and self.strip_v is not None:
-            h = h + self.strip_h(h) + self.strip_v(h)
-        return self.proj(h)
+        f_skip, _ = self.forward_with_stride2(x)
+        return f_skip
+
+    def fuse_with_stride2(
+        self, f_vit: torch.Tensor, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Fuse detail skip extracted from ``x`` with ``f_vit`` and return stride-2 features."""
+        f_skip, h2 = self.forward_with_stride2(x)
+        if self.anchor_gate and self.anchor_gamma is not None:
+            gate = torch.sigmoid(self.anchor_gamma.to(dtype=f_vit.dtype))
+            return f_vit + gate * (f_skip - f_vit), h2
+        return f_vit + f_skip, h2
 
     def fuse(self, f_vit: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """Fuse detail skip extracted from ``x`` with ``f_vit``."""
-        f_skip = self.forward(x)
-        if self.anchor_gate and self.anchor_gamma is not None:
-            gate = torch.sigmoid(self.anchor_gamma.to(dtype=f_vit.dtype))
-            return f_vit + gate * (f_skip - f_vit)
-        return f_vit + f_skip
+        out, _ = self.fuse_with_stride2(f_vit, x)
+        return out
+
+
+class SAGEMultiDepthFusion(nn.Module):
+    """Lightweight multi-depth ViT token fusion (SAGE).
+
+    Fuses shallower/intermediate ViT token taps (e.g., layers 6 and 9) into the
+    deepest tapped token map (e.g., layer 12) via zero-initialized 1x1
+    bottleneck projections with learnable per-tap residual gates. Identity-
+    preserving at initialization and static-shape compatible for ONNX/TensorRT
+    export.
+
+    Args:
+        in_channels: Channel width of the ViT token maps.
+        num_aux_taps: Number of auxiliary (non-final) tapped layers to fuse.
+        bottleneck_channels: Hidden channel width of each 1x1 bottleneck.
+        norm_type: ``"batch"`` (default) or ``"group"`` (``GroupNorm(16, C)``).
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        num_aux_taps: int = 2,
+        bottleneck_channels: int = 64,
+        norm_type: str = "batch",
+    ) -> None:
+        """Initialize the bottleneck projections and residual gates."""
+        super().__init__()
+        if norm_type not in VIT_DECODER_NORMS:
+            raise ValueError(
+                f"Unknown norm_type {norm_type!r}; use one of {VIT_DECODER_NORMS}."
+            )
+        if int(num_aux_taps) < 1:
+            raise ValueError(f"num_aux_taps must be >= 1, got {num_aux_taps}.")
+        if int(bottleneck_channels) < 1:
+            raise ValueError(
+                f"bottleneck_channels must be >= 1, got {bottleneck_channels}."
+            )
+        self.in_channels = int(in_channels)
+        self.num_aux_taps = int(num_aux_taps)
+        self.bottleneck_channels = int(bottleneck_channels)
+        self.norm_type = norm_type
+        self.projs = nn.ModuleList()
+        for _ in range(self.num_aux_taps):
+            self.projs.append(
+                nn.Sequential(
+                    nn.Conv2d(
+                        self.in_channels,
+                        self.bottleneck_channels,
+                        kernel_size=1,
+                        bias=False,
+                    ),
+                    _make_norm2d(self.bottleneck_channels, norm_type),
+                    nn.GELU(),
+                    nn.Conv2d(
+                        self.bottleneck_channels,
+                        self.in_channels,
+                        kernel_size=1,
+                        bias=True,
+                    ),
+                )
+            )
+        self.gates = nn.Parameter(torch.zeros(self.num_aux_taps))
+        self.reset_identity_init()
+
+    def reset_identity_init(self) -> None:
+        """Zero-init output projections and gates so step 0 equals the deepest tap."""
+        for proj in self.projs:
+            last = proj[-1]
+            nn.init.zeros_(last.weight)
+            if last.bias is not None:
+                nn.init.zeros_(last.bias)
+        nn.init.zeros_(self.gates)
+
+    def fuse_bn_for_export(self) -> int:
+        """Fold all ``Conv2d + BatchNorm2d`` pairs inside ``SAGEMultiDepthFusion``."""
+        return fold_all_conv_bn_for_export(self)
+
+    def forward(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:
+        """Fuse ``taps[:-1]`` into ``taps[-1]``; expects ``len(taps) == num_aux_taps + 1``."""
+        if len(taps) != self.num_aux_taps + 1:
+            raise ValueError(
+                f"Expected {self.num_aux_taps + 1} token taps, got {len(taps)}."
+            )
+        out = taps[-1]
+        for idx, (feat, proj) in enumerate(zip(taps[:-1], self.projs)):
+            g = torch.tanh(self.gates[idx]).to(dtype=out.dtype)
+            out = out + g * proj(feat)
+        return out

@@ -79,6 +79,7 @@ from sleap_nn.architectures.vit_neck import (
     PYRAMID_SCALES,
     VIT_DIRECT_DECODERS,
     DetailStem,
+    SAGEMultiDepthFusion,
     ViTDetailSkip,
     ViTPoseDecoder,
     ViTPyramidNeck,
@@ -162,6 +163,33 @@ class _LeadingBlocks(nn.ModuleList):
         """Iterate over the active (leading) blocks only."""
         blocks = list(self._modules.values())
         return iter(blocks if self.num_active is None else blocks[: self.num_active])
+
+
+def _drop_truncated_block_keys(
+    module: nn.Module,
+    state_dict: Dict[str, Any],
+    prefix: str,
+    local_metadata: Dict[str, Any],
+    strict: bool,
+    missing_keys: List[str],
+    unexpected_keys: List[str],
+    error_msgs: List[str],
+) -> None:
+    """Drop dead tail-block keys when loading an untruncated checkpoint into a truncated ViT."""
+    n_kept = len(module)
+    dropped = 0
+    for key in list(state_dict.keys()):
+        if not key.startswith(prefix):
+            continue
+        blk_id = key[len(prefix) :].split(".", 1)[0]
+        if blk_id.isdigit() and int(blk_id) >= n_kept:
+            state_dict.pop(key)
+            dropped += 1
+    if dropped:
+        logger.info(
+            f"Dropped {dropped} unused tail block parameter(s) (index >= {n_kept}) "
+            "while loading checkpoint into truncated ViT."
+        )
 
 
 def _warn_ignored(knobs: Dict[str, Any], why: str) -> None:
@@ -575,14 +603,27 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             ``"deconv"`` (default) or ``"pixelshuffle"``.
         vit_decoder_pepa_tcsu: Refine the ``"classic"`` decoder's last 2x stage
             with :class:`~sleap_nn.architectures.vit_neck.PEPATCSUUpsample`.
+        vit_decoder_pepa_tcsu_norm: Optional norm override (``"batch"`` or
+            ``"group"``) for ``PEPATCSUUpsample``; ``None`` inherits
+            ``vit_decoder_norm``.
         vit_detail_skip: Add a stride-4 detail skip from the image
             (:class:`~sleap_nn.architectures.vit_neck.ViTDetailSkip`, module
             ``vit_detail_skip_net``) to a direct decoder's output; needs
             ``output_stride`` 4.
         vit_detail_skip_channels: Hidden channels of the detail skip.
+        vit_detail_skip_norm: Optional norm override (``"batch"`` or
+            ``"group"``) for ``ViTDetailSkip``; ``None`` inherits
+            ``vit_decoder_norm``.
         vit_detail_skip_strip: Detail skip strip convolutions.
         vit_detail_skip_anchor_gate: Fuse the detail skip through a learned
             scalar gate instead of a zero-initialized sum.
+        vit_sage_layers: Optional 1-indexed ViT layer taps fused via
+            :class:`~sleap_nn.architectures.vit_neck.SAGEMultiDepthFusion`
+            before a direct ViT decoder (requires >= 2 taps; overrides
+            ``layers`` when set).
+        vit_sage_bottleneck: Bottleneck channels of ``SAGEMultiDepthFusion``.
+        vit_sage_norm: Norm type (``"batch"`` or ``"group"``) inside
+            ``SAGEMultiDepthFusion``.
         spatial_heads: Whether the model has a spatial head; decides what
             ``mode="auto"`` means for a plain ViT (see ``_resolve_mode``). Set by
             `Model`, not by the config.
@@ -629,10 +670,15 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         vit_decoder_norm: str = "batch",
         vit_decoder_upsample: str = "deconv",
         vit_decoder_pepa_tcsu: bool = False,
+        vit_decoder_pepa_tcsu_norm: Optional[str] = None,
         vit_detail_skip: bool = False,
         vit_detail_skip_channels: int = 64,
+        vit_detail_skip_norm: Optional[str] = None,
         vit_detail_skip_strip: bool = False,
         vit_detail_skip_anchor_gate: bool = False,
+        vit_sage_layers: Optional[List[int]] = None,
+        vit_sage_bottleneck: int = 64,
+        vit_sage_norm: str = "batch",
         spatial_heads: bool = False,
         drop_path_rate: Optional[float] = None,
         prompt_channels: int = 0,
@@ -681,11 +727,25 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         self.vit_decoder_norm = str(vit_decoder_norm or "batch")
         self.vit_decoder_upsample = str(vit_decoder_upsample or "deconv")
         self.vit_decoder_pepa_tcsu = bool(vit_decoder_pepa_tcsu)
+        self.vit_decoder_pepa_tcsu_norm = (
+            str(vit_decoder_pepa_tcsu_norm)
+            if vit_decoder_pepa_tcsu_norm is not None
+            else None
+        )
         self.vit_detail_skip = bool(vit_detail_skip)
         self.vit_detail_skip_channels = int(vit_detail_skip_channels)
+        self.vit_detail_skip_norm = (
+            str(vit_detail_skip_norm) if vit_detail_skip_norm is not None else None
+        )
         self.vit_detail_skip_strip = bool(vit_detail_skip_strip)
         self.vit_detail_skip_anchor_gate = bool(vit_detail_skip_anchor_gate)
+        self.vit_sage_layers = (
+            [int(x) for x in vit_sage_layers] if vit_sage_layers else None
+        )
+        self.vit_sage_bottleneck = int(vit_sage_bottleneck or 64)
+        self.vit_sage_norm = str(vit_sage_norm or "batch")
         self.vit_detail_skip_net: Optional[ViTDetailSkip] = None
+        self.sage_fusion: Optional[SAGEMultiDepthFusion] = None
         self.prompt_channels = int(prompt_channels or 0)
         self.prompt_sigma = float(prompt_sigma)
         self.prompt_vis_power = float(prompt_vis_power or 1.0)
@@ -763,7 +823,10 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                 ("vit_decoder_norm", self.vit_decoder_norm, "batch"),
                 ("vit_decoder_upsample", self.vit_decoder_upsample, "deconv"),
                 ("vit_decoder_pepa_tcsu", self.vit_decoder_pepa_tcsu, False),
+                ("vit_decoder_pepa_tcsu_norm", self.vit_decoder_pepa_tcsu_norm, None),
                 ("vit_detail_skip", self.vit_detail_skip, False),
+                ("vit_detail_skip_norm", self.vit_detail_skip_norm, None),
+                ("vit_sage_layers", self.vit_sage_layers, None),
             )
             if value != default
         ]
@@ -1076,7 +1139,17 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             sc for sc in PYRAMID_SCALES if self.token_stride / sc >= self.output_stride
         ]
         direct = getattr(self, "direct_decoder", False)
-        if layers is None:
+        sage_layers = getattr(self, "vit_sage_layers", None) if direct else None
+        if sage_layers is not None:
+            if len(sage_layers) < 2:
+                message = (
+                    "vit_sage_layers requires at least 2 layer taps "
+                    f"(e.g. [6, 9, 12]), got {sage_layers}."
+                )
+                logger.error(message)
+                raise ValueError(message)
+            layers = list(sage_layers)
+        elif layers is None:
             dpt = self.mode == "decoder" and self.vit_neck == "dpt" and not direct
             if self.mode == "tokens":
                 num_taps = 4
@@ -1201,15 +1274,31 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
     def _skip_blocks_after_last_tap(self) -> None:
         """Stop the encoder after the last tapped layer instead of running them all.
 
-        timm takes ``stop_early`` in ``forward_intermediates``. An HF encoder loops
-        over its block list, so that list (the one ``nn.ModuleList`` with one entry
-        per layer) is swapped for a `_LeadingBlocks` over the same blocks -- kept
-        only if a test forward shows the encoder then runs exactly those leading
-        blocks and returns one hidden state per run block. Left alone when the
-        last layer is tapped or the list cannot be found or confirmed.
+        For timm ViTs with a ``blocks`` ``nn.ModuleList``, physically truncates
+        unused tail blocks in-place so checkpoints and exports drop dead
+        parameters (``stop_early`` also remains active), and attaches a
+        ``load_state_dict`` pre-hook so untruncated checkpoints with dead
+        ``blocks.{>=last}.*`` keys still load cleanly. For HF encoders, wraps
+        the block list in ``_LeadingBlocks`` when verified by a dummy forward.
+        Left alone when the last layer is tapped or the list cannot be found or
+        confirmed.
         """
         last = max(self.layers)
-        if self.is_timm or last == self.num_layers:
+        if last == self.num_layers:
+            return
+        if self.is_timm:
+            timm_model = getattr(self.enc, "timm_model", None)
+            blocks = getattr(timm_model, "blocks", None)
+            if isinstance(blocks, nn.ModuleList) and len(blocks) > last:
+                n_drop = len(blocks) - last
+                truncated = nn.ModuleList(list(blocks)[:last])
+                truncated.register_load_state_dict_pre_hook(_drop_truncated_block_keys)
+                timm_model.blocks = truncated
+                self.num_layers = last
+                logger.info(
+                    f"Truncated '{self.model_name}' to first {last} blocks "
+                    f"(dropped {n_drop} unused tail blocks after last tap {last})."
+                )
             return
         found = [
             (name, m)
@@ -1610,6 +1699,13 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             logger.error(message)
             raise ValueError(message)
         self._probe_tokens()
+        if self.vit_sage_layers and len(self.layers) >= 2:
+            self.sage_fusion = SAGEMultiDepthFusion(
+                in_channels=self.hidden_size,
+                num_aux_taps=len(self.layers) - 1,
+                bottleneck_channels=self.vit_sage_bottleneck,
+                norm_type=self.vit_sage_norm,
+            )
         try:
             self.vit_dec = ViTPoseDecoder(
                 in_channels=self.hidden_size,
@@ -1619,6 +1715,7 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                 norm_type=self.vit_decoder_norm,
                 upsample_type=self.vit_decoder_upsample,
                 use_pepa_tcsu=self.vit_decoder_pepa_tcsu,
+                pepa_tcsu_norm_type=self.vit_decoder_pepa_tcsu_norm,
             )
         except ValueError as e:
             logger.error(str(e))
@@ -1637,7 +1734,7 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                 in_channels=self.in_channels,
                 out_channels=self.vit_dec.out_channels,
                 mid_channels=self.vit_detail_skip_channels,
-                norm_type=self.vit_decoder_norm,
+                norm_type=self.vit_detail_skip_norm or self.vit_decoder_norm,
                 use_strip_conv=self.vit_detail_skip_strip,
                 anchor_gate=self.vit_detail_skip_anchor_gate,
             )
@@ -1656,14 +1753,32 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
 
     # ---------------------------------------------------------------- weights
 
+    def fuse_bn_for_export(self) -> int:
+        """Algebraically fold ``Conv2d/ConvTranspose2d + BatchNorm2d`` in decoder/neck.
+
+        Folds :attr:`vit_dec` (including ``PEPATCSUUpsample``),
+        :attr:`vit_detail_skip_net`, and :attr:`sage_fusion` in-place so
+        exported ONNX/TensorRT graphs emit zero ``BatchNormalization`` ops.
+        Call only in ``eval()`` mode prior to export or inference.
+
+        Returns:
+            Total number of ``BatchNorm2d`` layers folded.
+        """
+        n_folded = 0
+        for attr in ("vit_dec", "vit_detail_skip_net", "sage_fusion"):
+            sub = getattr(self, attr, None)
+            if sub is not None and hasattr(sub, "fuse_bn_for_export"):
+                n_folded += int(sub.fuse_bn_for_export())
+        return n_folded
+
     def reload_pretrained_weights(self) -> None:
         """Re-apply the snapshotted pretrained weights to the encoder.
 
         The LightningModule applies xavier init to the whole model (clobbering the
         encoder), then calls this to restore the pretrained weights — mirroring the
         convnext/swint ImageNet-load ordering. Also re-zeroes any zero-initialized
-        spatial prompt adapter so ``init_weights='xavier'`` never breaks identity
-        parity at initialization.
+        spatial prompt adapter, detail skip, PEPA-TCSU, and SAGE fusion modules so
+        ``init_weights='xavier'`` never breaks identity parity at initialization.
         """
         if getattr(self, "prompt_adapter", None) is not None:
             self.prompt_adapter.reset_zero_init()
@@ -1673,6 +1788,8 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             self.vit_dec, "reset_identity_init"
         ):
             self.vit_dec.reset_identity_init()
+        if getattr(self, "sage_fusion", None) is not None:
+            self.sage_fusion.reset_identity_init()
         if self._pretrained_sd is None:
             return
         self.enc.load_state_dict(self._pretrained_sd)
@@ -1796,10 +1913,15 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             vit_decoder_norm=get("vit_decoder_norm", "batch"),
             vit_decoder_upsample=get("vit_decoder_upsample", "deconv"),
             vit_decoder_pepa_tcsu=get("vit_decoder_pepa_tcsu", False),
+            vit_decoder_pepa_tcsu_norm=get("vit_decoder_pepa_tcsu_norm", None),
             vit_detail_skip=get("vit_detail_skip", False),
             vit_detail_skip_channels=get("vit_detail_skip_channels", 64),
+            vit_detail_skip_norm=get("vit_detail_skip_norm", None),
             vit_detail_skip_strip=get("vit_detail_skip_strip", False),
             vit_detail_skip_anchor_gate=get("vit_detail_skip_anchor_gate", False),
+            vit_sage_layers=get("vit_sage_layers", None),
+            vit_sage_bottleneck=get("vit_sage_bottleneck", 64),
+            vit_sage_norm=get("vit_sage_norm", "batch"),
             spatial_heads=spatial_heads,
             drop_path_rate=get("drop_path_rate", None),
             prompt_channels=get("prompt_channels", 0),
@@ -2113,16 +2235,27 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
 
         if self.direct_decoder:
             tokens = feats[-1]
-            dec_out = self.vit_dec(tokens)
+            dec_in = (
+                self.sage_fusion(feats)
+                if self.sage_fusion is not None and len(feats) >= 2
+                else tokens
+            )
+            dec_out = self.vit_dec(dec_in)
+            detail_s2 = None
             if self.vit_detail_skip_net is not None:
-                dec_out = self.vit_detail_skip_net.fuse(dec_out, x)
-            return {
+                dec_out, detail_s2 = self.vit_detail_skip_net.fuse_with_stride2(
+                    dec_out, x
+                )
+            out_dict: Dict[str, Any] = {
                 "outputs": [dec_out],
                 "strides": [self.output_stride],
                 "middle_output": tokens,
                 "intermediate_feat": tokens,
                 "last_tap": tokens,
             }
+            if detail_s2 is not None:
+                out_dict["detail_s2"] = detail_s2
+            return out_dict
 
         if self.token_path:
             # Case C: the neck turns the tapped token maps into the pyramid.
