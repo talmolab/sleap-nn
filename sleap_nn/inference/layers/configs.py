@@ -99,6 +99,24 @@ class PostprocessConfig:
             bottom-up; heavy).
         return_class_vectors: Keep ``(B, I, N, C)`` class logits
             (multi-class top-down).
+        chirality_prior: Handedness prior for view-factored chirality models
+            (``"auto"``, ``"positive"``, or ``"negative"``). Default: ``"auto"``.
+        pose_nms_oks_threshold: Optional Stage-2 Pose-OKS duplicate suppression
+            threshold in ``[0, 1]`` for top-down inference. ``None`` (default)
+            disables Pose-NMS completely. When set, instances are suppressed
+            greedily by score if box IoU exceeds ``pose_nms_box_iou``, or if
+            box IoU is at least ``pose_nms_min_box_iou`` and Pose-OKS over at
+            least ``pose_nms_min_shared_kpts`` confident keypoints meets or
+            exceeds this threshold.
+        pose_nms_box_iou: Box-IoU threshold for unconditional duplicate
+            suppression when Pose-NMS is active. Default: ``0.60``.
+        pose_nms_min_box_iou: Minimum box IoU required before checking Pose-OKS
+            between two instances. Default: ``0.20``.
+        pose_nms_min_kpt_conf: Minimum per-keypoint peak confidence required
+            for a keypoint to contribute to Pose-OKS. Default: ``0.25``.
+        pose_nms_min_shared_kpts: Minimum number of shared confident finite
+            keypoints required to evaluate Pose-OKS. Default: ``3``.
+        pose_nms_oks_sigma: OKS scale constant ``sigma``. Default: ``0.10``.
     """
 
     peak_threshold: float = 0.2
@@ -108,12 +126,58 @@ class PostprocessConfig:
     max_instances: Optional[int] = None
     bbox_vis_beta: Optional[float] = None
     probpose_threshold: float = 0.0
+    chirality_prior: Literal["auto", "positive", "negative"] = "auto"
+
+    pose_nms_oks_threshold: Optional[float] = None
+    pose_nms_box_iou: float = 0.60
+    pose_nms_min_box_iou: float = 0.20
+    pose_nms_min_kpt_conf: float = 0.25
+    pose_nms_min_shared_kpts: int = 3
+    pose_nms_oks_sigma: float = 0.10
 
     return_confmaps: bool = False
     return_pafs: bool = False
     return_paf_graph: bool = False
     return_class_maps: bool = False
     return_class_vectors: bool = False
+
+    def __attrs_post_init__(self) -> None:
+        """Validate chirality and Pose-NMS configuration knobs."""
+        if self.chirality_prior not in ("auto", "positive", "negative"):
+            raise ValueError(
+                "chirality_prior must be 'auto', 'positive', or 'negative'; "
+                f"got {self.chirality_prior!r}."
+            )
+        if self.pose_nms_oks_threshold is not None and not (
+            0.0 <= float(self.pose_nms_oks_threshold) <= 1.0
+        ):
+            raise ValueError(
+                "pose_nms_oks_threshold must be None or in [0, 1]; "
+                f"got {self.pose_nms_oks_threshold!r}."
+            )
+        if not (0.0 <= float(self.pose_nms_box_iou) <= 1.0):
+            raise ValueError(
+                f"pose_nms_box_iou must be in [0, 1]; got {self.pose_nms_box_iou!r}."
+            )
+        if not (0.0 <= float(self.pose_nms_min_box_iou) <= 1.0):
+            raise ValueError(
+                "pose_nms_min_box_iou must be in [0, 1]; "
+                f"got {self.pose_nms_min_box_iou!r}."
+            )
+        if float(self.pose_nms_min_kpt_conf) < 0.0:
+            raise ValueError(
+                "pose_nms_min_kpt_conf must be >= 0; "
+                f"got {self.pose_nms_min_kpt_conf!r}."
+            )
+        if int(self.pose_nms_min_shared_kpts) < 1:
+            raise ValueError(
+                "pose_nms_min_shared_kpts must be >= 1; "
+                f"got {self.pose_nms_min_shared_kpts!r}."
+            )
+        if float(self.pose_nms_oks_sigma) <= 0.0:
+            raise ValueError(
+                f"pose_nms_oks_sigma must be > 0; got {self.pose_nms_oks_sigma!r}."
+            )
 
     def resolve_refinement(
         self, auto: str = "integral", peaks: str = "global"

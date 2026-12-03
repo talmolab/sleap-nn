@@ -4,10 +4,16 @@ This module provides filters that run after model inference but before tracking.
 These filters are independent of tracking configuration and can be used standalone.
 """
 
-from typing import List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
+import attrs
 import numpy as np
 import sleap_io as sio
+import torch
+
+if TYPE_CHECKING:
+    from sleap_nn.inference.layers.configs import PostprocessConfig
+    from sleap_nn.inference.outputs import Outputs
 
 
 def filter_by_node_count(
@@ -493,3 +499,313 @@ def _compute_oks(
     oks_per_kpt = np.exp(-d_sq / (2 * scale_sq * kappa**2))
 
     return float(np.mean(oks_per_kpt))
+
+
+def pose_oks_duplicate_nms(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    keypoints: Optional[np.ndarray],
+    keypoint_scores: Optional[np.ndarray],
+    *,
+    box_iou_thr: float = 0.60,
+    pose_oks_thr: Optional[float] = 0.65,
+    min_box_iou_for_pose_nms: float = 0.20,
+    min_kpt_conf: float = 0.25,
+    min_shared_kpts: int = 3,
+    oks_sigma: float = 0.10,
+) -> np.ndarray:
+    """Greedy Box-IoU + Pose-OKS duplicate suppression for one frame.
+
+    Sorts detections by descending score (stable mergesort) and suppresses any
+    lower-scoring detection ``i`` against an already-kept detection ``k`` if:
+
+    1. ``box_iou_thr > 0`` and ``IoU(box_i, box_k) > box_iou_thr``, OR
+    2. ``0 < pose_oks_thr <= 1``, ``IoU(box_i, box_k) >= min_box_iou_for_pose_nms``,
+       at least ``min_shared_kpts`` keypoints are finite with confidence
+       ``>= min_kpt_conf`` in both ``i`` and ``k``, and the mean OKS
+       ``mean(exp(-d^2 / (2 * oks_sigma^2))) >= pose_oks_thr`` where
+       ``d = hypot(dx, dy) / min(sqrt(area_i), sqrt(area_k))``.
+
+    Args:
+        boxes: ``(N, 4)`` xyxy bounding boxes in image pixels.
+        scores: ``(N,)`` detection/instance confidence scores.
+        keypoints: Optional ``(N, K, 2)`` predicted keypoints in image pixels.
+        keypoint_scores: Optional ``(N, K)`` per-keypoint peak confidences.
+        box_iou_thr: Unconditional box-IoU suppression threshold. ``<= 0``
+            disables unconditional box-IoU suppression.
+        pose_oks_thr: Pose-OKS suppression threshold in ``(0, 1]``. ``None`` or
+            ``<= 0`` disables the Pose-OKS criterion.
+        min_box_iou_for_pose_nms: Minimum box IoU required to evaluate Pose-OKS.
+        min_kpt_conf: Minimum per-keypoint confidence for a keypoint to count.
+        min_shared_kpts: Minimum shared confident finite keypoints required.
+        oks_sigma: OKS scale constant ``sigma`` (must be ``> 0``).
+
+    Returns:
+        1D ``int64`` array of kept indices (in descending score order).
+    """
+    if float(oks_sigma) <= 0.0:
+        raise ValueError(f"oks_sigma must be > 0, got {oks_sigma!r}.")
+    boxes_arr = np.asarray(boxes, dtype=np.float64)
+    scores_arr = np.asarray(scores, dtype=np.float64)
+    n = len(boxes_arr)
+    if n <= 1:
+        return np.arange(n, dtype=np.int64)
+
+    order = np.argsort(-scores_arr, kind="mergesort")
+    x1, y1, x2, y2 = (
+        boxes_arr[:, 0],
+        boxes_arr[:, 1],
+        boxes_arr[:, 2],
+        boxes_arr[:, 3],
+    )
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    scales = np.sqrt(np.maximum(areas, 1.0))
+
+    use_pose = (
+        pose_oks_thr is not None
+        and 0.0 < float(pose_oks_thr) <= 1.0
+        and keypoints is not None
+        and keypoint_scores is not None
+        and len(keypoints) == n
+        and len(keypoint_scores) == n
+    )
+    kpts_arr = np.asarray(keypoints, dtype=np.float64) if use_pose else None
+    pvals_arr = np.asarray(keypoint_scores, dtype=np.float64) if use_pose else None
+    denom = 2.0 * (float(oks_sigma) ** 2)
+
+    keep: List[int] = []
+    for idx_raw in order:
+        i = int(idx_raw)
+        drop = False
+        for k in keep:
+            xx1 = max(float(x1[i]), float(x1[k]))
+            yy1 = max(float(y1[i]), float(y1[k]))
+            xx2 = min(float(x2[i]), float(x2[k]))
+            yy2 = min(float(y2[i]), float(y2[k]))
+            inter = max(0.0, xx2 - xx1) * max(0.0, yy2 - yy1)
+            iou = inter / max(float(areas[i] + areas[k] - inter), 1e-6)
+            if float(box_iou_thr) > 0.0 and iou > float(box_iou_thr):
+                drop = True
+                break
+            if use_pose and iou >= float(min_box_iou_for_pose_nms):
+                assert kpts_arr is not None and pvals_arr is not None
+                ok = (
+                    (pvals_arr[i] >= float(min_kpt_conf))
+                    & (pvals_arr[k] >= float(min_kpt_conf))
+                    & np.isfinite(kpts_arr[i]).all(axis=-1)
+                    & np.isfinite(kpts_arr[k]).all(axis=-1)
+                )
+                if int(ok.sum()) >= int(min_shared_kpts):
+                    sc_ref = min(float(scales[i]), float(scales[k]))
+                    d = (
+                        np.hypot(
+                            kpts_arr[i, ok, 0] - kpts_arr[k, ok, 0],
+                            kpts_arr[i, ok, 1] - kpts_arr[k, ok, 1],
+                        )
+                        / sc_ref
+                    )
+                    if float(np.mean(np.exp(-(d**2) / denom))) >= float(pose_oks_thr):
+                        drop = True
+                        break
+        if not drop:
+            keep.append(i)
+    return np.array(keep, dtype=np.int64)
+
+
+# Per-instance (B, I, ...) fields on Outputs masked out when Pose-NMS drops a slot.
+_INSTANCE_FLOAT_FIELDS = (
+    "pred_keypoints",
+    "pred_crop_keypoints",
+    "pred_peak_values",
+    "pred_probpose",
+    "pred_probpose_eoks",
+    "pred_chirality",
+    "pred_centroids",
+    "pred_centroid_values",
+    "pred_bboxes",
+    "pred_bbox_scores",
+    "pred_bbox_keypoints",
+    "pred_bbox_keypoint_vis",
+    "instance_scores",
+    "instance_bboxes",
+    "instance_tracking_scores",
+    "pred_class_vectors",
+    "pred_class_probs",
+    "pred_embeddings",
+)
+_INSTANCE_INT_FIELDS = ("pred_bbox_classes", "pred_class_inds")
+
+
+def _derive_instance_boxes_xyxy(
+    kpts_frame: np.ndarray,
+    pred_bboxes_frame: Optional[np.ndarray],
+    inst_bboxes_frame: Optional[np.ndarray],
+) -> np.ndarray:
+    """Resolve ``(M, 4)`` xyxy boxes for active instances in one frame."""
+    m = len(kpts_frame)
+    out = np.zeros((m, 4), dtype=np.float64)
+    for j in range(m):
+        if pred_bboxes_frame is not None and np.isfinite(pred_bboxes_frame[j]).all():
+            out[j] = pred_bboxes_frame[j]
+            continue
+        pts = kpts_frame[j]
+        fin = np.isfinite(pts).all(axis=-1)
+        if int(fin.sum()) >= 2:
+            valid = pts[fin]
+            out[j] = [
+                valid[:, 0].min(),
+                valid[:, 1].min(),
+                valid[:, 0].max(),
+                valid[:, 1].max(),
+            ]
+            continue
+        if inst_bboxes_frame is not None and np.isfinite(inst_bboxes_frame[j]).all():
+            corners = inst_bboxes_frame[j]  # (4, 2)
+            out[j] = [
+                corners[:, 0].min(),
+                corners[:, 1].min(),
+                corners[:, 0].max(),
+                corners[:, 1].max(),
+            ]
+    return out
+
+
+def apply_pose_oks_nms_to_outputs(
+    outputs: "Outputs",
+    cfg: "PostprocessConfig",
+) -> "Outputs":
+    """Apply optional Pose-OKS duplicate NMS to a top-down ``Outputs`` batch.
+
+    Returns ``outputs`` unchanged when ``cfg.pose_nms_oks_threshold is None``,
+    when ``outputs.pred_keypoints is None``, or when no instance is suppressed.
+    Suppressed slots are masked to NaN (float fields), ``-1`` (class indices),
+    ``False`` (``instance_valid``), or ``0`` (``crops``), preserving the
+    ``(B, I, ...)`` slot contract.
+
+    Args:
+        outputs: Top-down inference ``Outputs`` container.
+        cfg: :class:`~sleap_nn.inference.layers.configs.PostprocessConfig`.
+
+    Returns:
+        Filtered ``Outputs`` container.
+    """
+    if (
+        cfg.pose_nms_oks_threshold is None
+        or outputs.pred_keypoints is None
+        or outputs.pred_keypoints.ndim < 4
+        or outputs.pred_keypoints.shape[1] <= 1
+    ):
+        return outputs
+
+    kpts_all = outputs.pred_keypoints.detach().cpu().numpy()  # (B, I, N, 2)
+    B, max_inst, n_nodes, _ = kpts_all.shape
+    pvals_all = (
+        outputs.pred_peak_values.detach().cpu().numpy()
+        if outputs.pred_peak_values is not None
+        else np.ones((B, max_inst, n_nodes), dtype=np.float32)
+    )
+    pred_bboxes_all = (
+        outputs.pred_bboxes.detach().cpu().numpy()
+        if outputs.pred_bboxes is not None
+        else None
+    )
+    inst_bboxes_all = (
+        outputs.instance_bboxes.detach().cpu().numpy()
+        if outputs.instance_bboxes is not None
+        else None
+    )
+    bbox_scores_all = (
+        outputs.pred_bbox_scores.detach().cpu().numpy()
+        if outputs.pred_bbox_scores is not None
+        else None
+    )
+    inst_scores_all = (
+        outputs.instance_scores.detach().cpu().numpy()
+        if outputs.instance_scores is not None
+        else None
+    )
+
+    drop_mask_np = np.zeros((B, max_inst), dtype=bool)
+    any_dropped = False
+
+    for b in range(B):
+        has_kpt = np.isfinite(kpts_all[b]).all(axis=-1).any(axis=-1)  # (I,)
+        if pred_bboxes_all is not None:
+            has_box = np.isfinite(pred_bboxes_all[b]).all(axis=-1)
+            active = np.flatnonzero(has_kpt | has_box)
+        else:
+            active = np.flatnonzero(has_kpt)
+        if len(active) <= 1:
+            continue
+
+        kpts_b = kpts_all[b, active]
+        pvals_b = pvals_all[b, active]
+        boxes_b = _derive_instance_boxes_xyxy(
+            kpts_b,
+            pred_bboxes_all[b, active] if pred_bboxes_all is not None else None,
+            inst_bboxes_all[b, active] if inst_bboxes_all is not None else None,
+        )
+
+        scores_b = np.full((len(active),), np.nan, dtype=np.float64)
+        if bbox_scores_all is not None:
+            scores_b = np.where(
+                np.isfinite(bbox_scores_all[b, active]),
+                bbox_scores_all[b, active],
+                scores_b,
+            )
+        if inst_scores_all is not None:
+            scores_b = np.where(
+                np.isfinite(scores_b), scores_b, inst_scores_all[b, active]
+            )
+        missing_score = ~np.isfinite(scores_b)
+        if missing_score.any():
+            for idx_m in np.flatnonzero(missing_score):
+                pv = pvals_b[idx_m]
+                fin_pv = pv[np.isfinite(pv)]
+                scores_b[idx_m] = float(fin_pv.mean()) if len(fin_pv) else -1e9
+
+        kept_local = pose_oks_duplicate_nms(
+            boxes_b,
+            scores_b,
+            kpts_b,
+            pvals_b,
+            box_iou_thr=cfg.pose_nms_box_iou,
+            pose_oks_thr=cfg.pose_nms_oks_threshold,
+            min_box_iou_for_pose_nms=cfg.pose_nms_min_box_iou,
+            min_kpt_conf=cfg.pose_nms_min_kpt_conf,
+            min_shared_kpts=cfg.pose_nms_min_shared_kpts,
+            oks_sigma=cfg.pose_nms_oks_sigma,
+        )
+        if len(kept_local) < len(active):
+            kept_set = set(kept_local.tolist())
+            for local_i, slot in enumerate(active.tolist()):
+                if local_i not in kept_set:
+                    drop_mask_np[b, slot] = True
+                    any_dropped = True
+
+    if not any_dropped:
+        return outputs
+
+    drop_mask_cpu = torch.from_numpy(drop_mask_np)
+    updates: Dict[str, Any] = {}
+
+    def _mask_tensor(t: torch.Tensor, fill_val: Any) -> torch.Tensor:
+        if t.ndim < 2 or t.shape[0] != B or t.shape[1] != max_inst:
+            return t
+        dm = drop_mask_cpu.to(device=t.device).view(B, max_inst, *([1] * (t.ndim - 2)))
+        return t.masked_fill(dm, fill_val)
+
+    for fname in _INSTANCE_FLOAT_FIELDS:
+        val = getattr(outputs, fname, None)
+        if isinstance(val, torch.Tensor):
+            updates[fname] = _mask_tensor(val, float("nan"))
+    for fname in _INSTANCE_INT_FIELDS:
+        val = getattr(outputs, fname, None)
+        if isinstance(val, torch.Tensor):
+            updates[fname] = _mask_tensor(val, -1)
+    if isinstance(outputs.instance_valid, torch.Tensor):
+        updates["instance_valid"] = _mask_tensor(outputs.instance_valid, False)
+    if isinstance(outputs.crops, torch.Tensor):
+        updates["crops"] = _mask_tensor(outputs.crops, 0)
+
+    return attrs.evolve(outputs, **updates)

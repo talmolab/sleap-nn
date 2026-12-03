@@ -6,7 +6,8 @@ model configuration without actually instantiating the model itself.
 """
 
 import contextlib
-from typing import Dict, List, Optional, Tuple, Union
+import threading
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import torch
 from omegaconf.dictconfig import DictConfig
@@ -37,7 +38,13 @@ from sleap_nn.architectures.heads import (
 )
 from sleap_nn.architectures.common import run_encoder
 from sleap_nn.architectures.unet import UNet
-from sleap_nn.architectures.probpose import ProbPoseHead
+from sleap_nn.architectures.probpose import (
+    ChiralityHead,
+    ProbPoseHead,
+    apply_view_factored_chirality_swap,
+    window_soft_argmax_static,
+)
+from sleap_nn.architectures.vit_neck import ImCorrRefinementHead
 from sleap_nn.architectures.convnext import ConvNextWrapper
 from sleap_nn.architectures.swint import SwinTWrapper
 from sleap_nn.architectures.pretrained import PretrainedBackbone
@@ -55,6 +62,40 @@ _STRIDE_PADDED_BACKBONES = ("unet", "convnext", "swint", "pretrained")
 
 
 _PAD_EAGER_LIKE_EXPORT = False
+_CHIRALITY_PRIOR_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def chirality_prior_context(
+    prior: Optional[Union[str, torch.Tensor]],
+):
+    """Set thread-local default ``chirality_prior`` for eval-time view-factored swaps.
+
+    Allows inference layers calling ``TorchBackend(model)(x)`` to govern
+    :meth:`Model.forward`'s view-factored bilateral permutation without altering
+    the single-tensor backend protocol. An explicit ``chirality_prior`` argument
+    passed directly to :meth:`Model.forward` always takes precedence.
+    """
+    previous = getattr(_CHIRALITY_PRIOR_LOCAL, "prior", None)
+    _CHIRALITY_PRIOR_LOCAL.prior = prior
+    try:
+        yield
+    finally:
+        _CHIRALITY_PRIOR_LOCAL.prior = previous
+
+
+def _drop_training_only_dataset_residual_keys(
+    module: nn.Module,
+    state_dict: Dict[str, torch.Tensor],
+    prefix: str,
+    *_args,
+) -> None:
+    """Drop training-only ``dataset_residual_head.*`` keys when the module has none."""
+    if getattr(module, "dataset_residual_head", None) is not None:
+        return
+    head_prefix = f"{prefix}dataset_residual_head."
+    for k in [k for k in state_dict if k.startswith(head_prefix)]:
+        state_dict.pop(k, None)
 
 
 @contextlib.contextmanager
@@ -405,23 +446,146 @@ class Model(nn.Module):
                 head_kwargs = {"kernel_size": head_kernel_size}
             self.head_layers.append(head.make_head(x_in=in_channels, **head_kwargs))
 
-        # Experimental ProbPose head of a centered-instance model (`probpose_head`
-        # on its confmaps head config): built after the heads, so a model
-        # without it draws the same weights as before.
+        # Auxiliary centered-instance heads (`probpose_head`, `imcorr_head`,
+        # `chirality_head`): built after `head_layers`, so a model with all of
+        # them off draws the exact same weights as before.
         self.probpose_head: Optional[ProbPoseHead] = None
         self._probpose_stride: Optional[int] = None
+        self._confmap_stride: Optional[int] = None
+        self.imcorr_head: Optional[ImCorrRefinementHead] = None
+        self.chirality_head: Optional[ChiralityHead] = None
+        self.chirality_view_factored: bool = False
+        self.register_buffer("chirality_flip_idx", None, persistent=False)
         if self.model_type == "centered_instance":
             for head in self.heads:
+                if not isinstance(head, CenteredInstanceConfmapsHead):
+                    continue
+                in_ch = int(self.backbone.decoder_stride_to_filters[head.output_stride])
+                self._confmap_stride = int(head.output_stride)
                 if getattr(head, "probpose_head", False):
                     self.probpose_head = ProbPoseHead(
-                        in_channels=int(
-                            self.backbone.decoder_stride_to_filters[head.output_stride]
-                        ),
+                        in_channels=in_ch,
                         num_nodes=head.channels,
                         predict_eoks=bool(getattr(head, "probpose_eoks_head", False)),
                     )
                     self._probpose_stride = int(head.output_stride)
-                    break
+                if getattr(head, "imcorr_head", False):
+                    detail_net = getattr(self.backbone, "vit_detail_skip_net", None)
+                    if detail_net is not None:
+                        s2_ch = int(detail_net.stride2_channels)
+                        f_stride = 2
+                    else:
+                        s2_ch = in_ch
+                        f_stride = int(head.output_stride)
+                    self.imcorr_head = ImCorrRefinementHead(
+                        in_channels=s2_ch,
+                        num_nodes=head.channels,
+                        proj_channels=int(
+                            getattr(head, "imcorr_proj_channels", 16) or 16
+                        ),
+                        window=int(getattr(head, "imcorr_window", 5) or 5),
+                        hidden_dim=int(getattr(head, "imcorr_hidden_dim", 32) or 32),
+                        max_offset=float(getattr(head, "imcorr_max_offset", 4.0)),
+                        feature_stride=f_stride,
+                    )
+                if getattr(head, "chirality_head", False):
+                    self.chirality_head = ChiralityHead(in_channels=in_ch)
+                self.chirality_view_factored = bool(
+                    getattr(head, "chirality_view_factored", False)
+                )
+                bilateral_pairs = getattr(head, "chirality_bilateral_pairs", None)
+                if self.chirality_view_factored:
+                    if self.chirality_head is None:
+                        raise ValueError(
+                            "chirality_view_factored=True requires chirality_head=True."
+                        )
+                    if not bilateral_pairs:
+                        raise ValueError(
+                            "chirality_view_factored=True requires explicit "
+                            "chirality_bilateral_pairs."
+                        )
+                flip_perm = None
+                if bilateral_pairs:
+                    flip_perm = self._build_chirality_flip_idx(
+                        getattr(head, "part_names", None) or [],
+                        bilateral_pairs,
+                    )
+                if self.chirality_view_factored and flip_perm is None:
+                    raise ValueError(
+                        "chirality_view_factored=True requires at least one "
+                        "chirality_bilateral_pairs entry matching part_names."
+                    )
+                if flip_perm is not None:
+                    self.register_buffer(
+                        "chirality_flip_idx",
+                        torch.as_tensor(flip_perm, dtype=torch.long),
+                        persistent=False,
+                    )
+                break
+        self.register_load_state_dict_pre_hook(
+            _drop_training_only_dataset_residual_keys
+        )
+
+    @staticmethod
+    def _build_chirality_flip_idx(
+        part_names: Sequence[str],
+        bilateral_pairs: Optional[Sequence[Sequence[Union[str, int]]]] = None,
+    ) -> Optional[List[int]]:
+        """Build bilateral channel permutation from explicit ``bilateral_pairs``."""
+        names = list(part_names)
+        if not names or not bilateral_pairs:
+            return None
+        pos = {n: i for i, n in enumerate(names)}
+        short: Dict[str, List[int]] = {}
+        for i, n in enumerate(names):
+            if "/" in n:
+                short.setdefault(n.split("/", 1)[1], []).append(i)
+
+        def _resolve(ref: Union[str, int]) -> Optional[int]:
+            if isinstance(ref, bool):
+                raise ValueError(
+                    "chirality_bilateral_pairs entries must be node names or "
+                    f"indices, got {ref!r}."
+                )
+            if isinstance(ref, int):
+                if not 0 <= ref < len(names):
+                    raise ValueError(
+                        f"chirality_bilateral_pairs index {ref} is out of range for "
+                        f"{len(names)} part_names."
+                    )
+                return ref
+            ref_s = str(ref)
+            if ref_s in pos:
+                return pos[ref_s]
+            hits = short.get(ref_s)
+            if hits and len(hits) == 1:
+                return hits[0]
+            return None
+
+        perm = list(range(len(names)))
+        any_pair = False
+        for pair in bilateral_pairs:
+            if len(pair) != 2:
+                raise ValueError(
+                    "Each chirality_bilateral_pairs entry must have 2 nodes, "
+                    f"got {pair!r}."
+                )
+            li = _resolve(pair[0])
+            ri = _resolve(pair[1])
+            if li is not None and ri is not None and li != ri:
+                if perm[li] not in (li, ri) or perm[ri] not in (ri, li):
+                    raise ValueError(
+                        "chirality_bilateral_pairs must be disjoint; overlapping "
+                        f"pair {pair!r} conflicts with an earlier pair."
+                    )
+                perm[li], perm[ri] = ri, li
+                any_pair = True
+        return perm if any_pair else None
+
+    def reset_zero_init_heads(self) -> None:
+        """Restore exact zero-init identity on residual auxiliary heads."""
+        if getattr(self, "imcorr_head", None) is not None:
+            self.imcorr_head.reset_identity_init()
 
     @classmethod
     def from_config(
@@ -457,6 +621,8 @@ class Model(nn.Module):
         return_backbone_outputs: bool = False,
         prompt: Optional[torch.Tensor] = None,
         detr_targets: Optional[list] = None,
+        chirality_prior: Optional[Union[str, torch.Tensor]] = None,
+        apply_chirality_swap: bool = True,
     ) -> Union[Dict[str, torch.Tensor], Tuple[Dict[str, torch.Tensor], dict]]:
         """Forward pass through the model.
 
@@ -470,6 +636,12 @@ class Model(nn.Module):
                 prompt-conditioned top-down backbones.
             detr_targets: ``bbox_detr`` only: per-image training target dicts for
                 the head's denoising queries (``dn_enabled``); ``None`` otherwise.
+            chirality_prior: Optional eval-time handedness prior (``"auto"``,
+                ``"positive"``, ``"negative"``, or a ``(B,)`` signed tensor) for
+                view-factored chirality permutation.
+            apply_chirality_swap: When ``False``, skip the eval-time in-graph
+                bilateral channel permutation even if ``chirality_view_factored``
+                is enabled (useful for static-shape export wrappers).
 
         Returns:
             ``{head name: output}``, or ``(that, backbone outputs)`` when
@@ -522,13 +694,55 @@ class Model(nn.Module):
             else:
                 outputs = self.detr(backbone_outputs, targets=detr_targets)
         else:
-            outputs = self.forward_heads(backbone_outputs)
+            outputs = self.forward_heads(
+                backbone_outputs,
+                chirality_prior=chirality_prior,
+                apply_chirality_swap=apply_chirality_swap,
+            )
         if return_backbone_outputs:
             return outputs, backbone_outputs
         return outputs
 
+    def _apply_view_factored_chirality_swap(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        chirality_prior: Optional[Union[str, torch.Tensor]] = None,
+        apply_chirality_swap: bool = True,
+    ) -> Dict[str, torch.Tensor]:
+        """Exact 0-ms bilateral channel permutation for view-factored chirality at eval.
+
+        Skipped during training (where targets are factored into viewer-canonical
+        order), during ONNX/JIT export (keeping exported graphs static-shape), or
+        when ``apply_chirality_swap=False``.
+        """
+        if (
+            not apply_chirality_swap
+            or not getattr(self, "chirality_view_factored", False)
+            or self.training
+            or torch.onnx.is_in_onnx_export()
+            or torch.jit.is_tracing()
+            or self.chirality_flip_idx is None
+            or "CenteredInstanceConfmapsHead" not in outputs
+        ):
+            return outputs
+
+        effective_prior = (
+            chirality_prior
+            if chirality_prior is not None
+            else getattr(_CHIRALITY_PRIOR_LOCAL, "prior", None)
+        )
+        return apply_view_factored_chirality_swap(
+            outputs,
+            self.chirality_flip_idx,
+            chirality_prior=effective_prior,
+        )
+
     def forward_heads(
-        self, backbone_outputs: dict, head_layers: Optional[nn.ModuleList] = None
+        self,
+        backbone_outputs: dict,
+        head_layers: Optional[nn.ModuleList] = None,
+        chirality_prior: Optional[Union[str, torch.Tensor]] = None,
+        apply_chirality_swap: bool = True,
     ) -> Dict[str, torch.Tensor]:
         """Run the heads on the backbone's output dict.
 
@@ -536,6 +750,10 @@ class Model(nn.Module):
             backbone_outputs: The backbone's output dict.
             head_layers: Head modules to run in place of ``self.head_layers`` (one
                 per head, same layout), e.g. a frozen copy acting as a teacher.
+            chirality_prior: Optional eval-time handedness prior for
+                view-factored bilateral permutation.
+            apply_chirality_swap: Whether to apply eval-time bilateral channel
+                permutation when ``chirality_view_factored`` is enabled.
         """
         if head_layers is None:
             head_layers = self.head_layers
@@ -558,6 +776,9 @@ class Model(nn.Module):
                     idx = backbone_outputs["strides"].index(head.output_stride)
                     outputs[head.name] = head_layer(backbone_outputs["outputs"][idx])
 
+        cm_stride = getattr(self, "_confmap_stride", None) or getattr(
+            self, "_probpose_stride", None
+        )
         if (
             getattr(self, "probpose_head", None) is not None
             and "CenteredInstanceConfmapsHead" in outputs
@@ -568,6 +789,36 @@ class Model(nn.Module):
                 outputs["ProbPoseHead"], outputs["ProbPoseEOKS"] = pp_out
             else:
                 outputs["ProbPoseHead"] = pp_out
+
+        if (
+            getattr(self, "chirality_head", None) is not None
+            and "CenteredInstanceConfmapsHead" in outputs
+            and cm_stride is not None
+        ):
+            feat = _feature_at_stride(backbone_outputs, cm_stride)
+            outputs["ChiralityHead"] = self.chirality_head(feat)
+
+        if (
+            getattr(self, "imcorr_head", None) is not None
+            and "CenteredInstanceConfmapsHead" in outputs
+            and cm_stride is not None
+        ):
+            cm = outputs["CenteredInstanceConfmapsHead"]
+            coarse_xy = window_soft_argmax_static(
+                cm.detach(), output_stride=int(cm_stride)
+            )
+            f_s2 = backbone_outputs.get("detail_s2")
+            if f_s2 is None:
+                f_s2 = _feature_at_stride(backbone_outputs, cm_stride)
+            refined_xy, delta_xy = self.imcorr_head(f_s2, coarse_xy)
+            outputs["ImCorrDelta"] = delta_xy
+            outputs["ImCorrCoords"] = refined_xy
+
+        outputs = self._apply_view_factored_chirality_swap(
+            outputs,
+            chirality_prior=chirality_prior,
+            apply_chirality_swap=apply_chirality_swap,
+        )
         return outputs
 
 

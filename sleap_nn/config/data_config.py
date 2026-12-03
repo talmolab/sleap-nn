@@ -305,6 +305,10 @@ class PreprocessingConfig:
             endpoint is a prompted node, or a list of alternatives tried in order;
             an alternative that is a list is the midpoint of those nodes (all
             must be present). *Default*: `None` (no line channels).
+        prompt_symmetrize_pairs: (list) Pairs `[node_a, node_b]` of prompted
+            nodes (by name or index) whose rendered Gaussian channels are
+            replaced with their element-wise maximum on both target and
+            neighbour prompts (preserving exact channel count). *Default*: `None`.
         prompt_sigma: (float) Gaussian width of the prompt maps in crop pixels.
             *Default*: `16.0`.
         prompt_dropout_p: (float) Training: probability of dropping the whole
@@ -363,6 +367,10 @@ class PreprocessingConfig:
         oriented_crop_kpt_jitter: (float) Training: point jitter before the axis
             is computed, as a fraction of the box's longer side.
             *Default*: `0.08`.
+        oriented_crop_zero_target_prompt_on_fallback: (bool) When `True` and an
+            oriented crop falls back to an axis-aligned crop, zero only the
+            target spatial prompt channels while preserving neighbour prompt
+            channels. *Default*: `False`.
     """
 
     ensure_rgb: bool = False
@@ -416,6 +424,7 @@ class PreprocessingConfig:
     )
     prompt_nodes: Optional[List[Any]] = None
     prompt_edges: Optional[List[Any]] = None
+    prompt_symmetrize_pairs: Optional[List[List[Any]]] = None
     prompt_sigma: float = field(default=16.0, validator=validators.ge(0))
     prompt_dropout_p: float = field(
         default=0.30, validator=[validators.ge(0), validators.le(1)]
@@ -461,6 +470,7 @@ class PreprocessingConfig:
         default=0.15, validator=[validators.ge(0), validators.le(1)]
     )
     oriented_crop_kpt_jitter: float = field(default=0.08, validator=validators.ge(0))
+    oriented_crop_zero_target_prompt_on_fallback: bool = False
     tiling: TilingConfig = field(factory=TilingConfig)
     burn_in: bool = False
     background_fill: str = "black"

@@ -397,6 +397,8 @@ class LightningModel(L.LightningModule):
         # Initialization for encoder and decoder stacks.
         if self.init_weights == "xavier":
             self.model.apply(xavier_init_weights)
+            if hasattr(self.model, "reset_zero_init_heads"):
+                self.model.reset_zero_init_heads()
 
         # Pre-trained weights for the encoder stack - only for swint and convnext
         if self.backbone_type == "convnext" or self.backbone_type == "swint":
@@ -674,8 +676,14 @@ class LightningModel(L.LightningModule):
                 lightning_model._prompt_vis_power = float(pre_vp)
             from sleap_nn.architectures.prompt_adapter import PromptSpec
 
+            part_names = OmegaConf.select(
+                config,
+                "model_config.head_configs.centered_instance.confmaps.part_names",
+                default=None,
+            )
             lightning_model.prompt_spec = PromptSpec.from_preprocessing(
-                OmegaConf.select(config, "data_config.preprocessing", default=None)
+                OmegaConf.select(config, "data_config.preprocessing", default=None),
+                part_names=list(part_names) if part_names is not None else None,
             )
 
         lightning_model.confmap_fg_bg_diagnostics = OmegaConf.select(
@@ -758,10 +766,22 @@ class LightningModel(L.LightningModule):
         """
         self._restore_online_weights(checkpoint)
         self._restore_chain_losses(checkpoint)
+        self._drop_unused_dataset_residual_keys(checkpoint)
         if self.distiller is not None:
             self.distiller.restore_state(checkpoint, prefix_root="distiller.")
         else:
             drop_distiller_keys(checkpoint)
+
+    def _drop_unused_dataset_residual_keys(self, checkpoint: Dict[str, Any]) -> None:
+        """Drop training-only ``*.dataset_residual_head.*`` keys not owned by ``self``."""
+        from sleap_nn.checkpoints import is_dataset_residual_key
+
+        sd = checkpoint.get("state_dict")
+        if not isinstance(sd, dict):
+            return
+        own_keys = set(self.state_dict().keys())
+        for k in [k for k in sd if is_dataset_residual_key(k) and k not in own_keys]:
+            sd.pop(k, None)
 
     def _restore_chain_losses(self, checkpoint: Dict[str, Any]) -> None:
         """Put the chain-loss weights where this module expects them.
@@ -2426,7 +2446,12 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         plot_peaks(data.gt_instances, data.pred_peaks, paired=data.is_paired)
         return fig
 
-    def forward(self, img, prompt: Optional[torch.Tensor] = None):
+    def forward(
+        self,
+        img,
+        prompt: Optional[torch.Tensor] = None,
+        chirality_prior: Optional[Union[str, torch.Tensor]] = None,
+    ):
         """Forward pass of the model."""
         img = torch.squeeze(img, dim=1).to(self.device)
         in_ch = int(self.model.backbone_config.in_channels)
@@ -2445,11 +2470,14 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             prompt = img[:, -prompt_ch:].float()
             img = img[:, :-prompt_ch]
         img = normalize_on_gpu(img)
-        outputs = (
-            self.model(img, prompt=prompt) if prompt is not None else self.model(img)
-        )
-        if "ProbPoseHead" in outputs:
-            # The inference layer reads the ProbPose probabilities too.
+        fwd_kwargs: Dict[str, Any] = {}
+        if prompt is not None:
+            fwd_kwargs["prompt"] = prompt
+        if chirality_prior is not None:
+            fwd_kwargs["chirality_prior"] = chirality_prior
+        outputs = self.model(img, **fwd_kwargs)
+        if any(k in outputs for k in ("ProbPoseHead", "ImCorrCoords", "ChiralityHead")):
+            # The inference layer reads ProbPose, ImCorr, and Chirality outputs too.
             return outputs
         return outputs["CenteredInstanceConfmapsHead"]
 
@@ -2506,6 +2534,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 tuple(X.shape[-2:]),
                 sigma=sigma,
                 edges=spec.edges,
+                symmetrize_pairs=spec.symmetrize_pairs,
             )
         return render_spatial_prompt(
             kpts,
@@ -2513,6 +2542,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             tuple(X.shape[-2:]),
             sigma=sigma,
             edges=spec.edges,
+            symmetrize_pairs=spec.symmetrize_pairs,
         )
 
     def _confmap_targets(self, batch, X):

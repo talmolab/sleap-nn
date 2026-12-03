@@ -885,6 +885,39 @@ class CenteredInstanceConfMapsConfig:
             of a plain convolution. *Default*: ``False``.
         cosine_scale: (float) Initial per-node scale of the cosine head.
             *Default*: ``1.5``.
+        imcorr_head: (bool) Experimental. Add a local stride-2 sub-pixel
+            coordinate refinement head (``imcorr_head``) sampling a small patch
+            around coarse windowed soft-argmax peaks. *Default*: ``False``.
+        imcorr_proj_channels: (int) Projected feature channels for the ImCorr
+            head. *Default*: ``16``.
+        imcorr_window: (int) Odd patch window side length for the ImCorr head.
+            *Default*: ``5``.
+        imcorr_hidden_dim: (int) Hidden MLP dimension for the ImCorr head.
+            *Default*: ``32``.
+        imcorr_max_offset: (float) Maximum predicted refinement offset magnitude
+            in crop pixels. *Default*: ``4.0``.
+        imcorr_loss_weight: (float) Weight of the ImCorr coordinate refinement
+            loss during training. *Default*: ``0.01``.
+        chirality_head: (bool) Experimental. Add a 1-logit 2D handedness
+            (chirality) head (``chirality_head``) pooled from stride-4 decoder
+            features. *Default*: ``False``.
+        chirality_view_factored: (bool) Experimental, with ``chirality_head``
+            and ``chirality_bilateral_pairs``: factor training targets into
+            canonical negative-handedness order and apply exact eval-time
+            bilateral channel permutation governed by ``chirality_prior``.
+            *Default*: ``False``.
+        chirality_loss_weight: (float) Weight of the chirality BCE loss during
+            training. *Default*: ``0.0005``.
+        chirality_anterior_node: (str or int) Front-axis node (by name or index
+            into ``part_names``) defining the directed body axis for chirality
+            supervision. *Default*: ``None``.
+        chirality_posterior_node: (str or int) Back-axis node (by name or index
+            into ``part_names``) defining the directed body axis for chirality
+            supervision. *Default*: ``None``.
+        chirality_bilateral_pairs: (List[List[str or int]]) Explicit symmetric
+            ``[left_node, right_node]`` pairs (by name or index into
+            ``part_names``) used for chirality supervision and view-factored
+            bilateral channel permutation. *Default*: ``None``.
     """
 
     part_names: Optional[List[str]] = None
@@ -900,6 +933,18 @@ class CenteredInstanceConfMapsConfig:
     probpose_eoks_loss_weight: float = field(default=0.002, validator=validators.ge(0))
     cosine_head: bool = False
     cosine_scale: float = field(default=1.5, validator=validators.gt(0))
+    imcorr_head: bool = False
+    imcorr_proj_channels: int = field(default=16, validator=validators.gt(0))
+    imcorr_window: int = field(default=5, validator=validators.gt(0))
+    imcorr_hidden_dim: int = field(default=32, validator=validators.gt(0))
+    imcorr_max_offset: float = field(default=4.0, validator=validators.gt(0))
+    imcorr_loss_weight: float = field(default=0.01, validator=validators.ge(0))
+    chirality_head: bool = False
+    chirality_view_factored: bool = False
+    chirality_loss_weight: float = field(default=0.0005, validator=validators.ge(0))
+    chirality_anterior_node: Optional[Any] = None
+    chirality_posterior_node: Optional[Any] = None
+    chirality_bilateral_pairs: Optional[List[List[Any]]] = None
 
 
 @define

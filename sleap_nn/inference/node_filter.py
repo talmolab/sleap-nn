@@ -220,16 +220,57 @@ def slice_model_nodes(model: nn.Module, model_type: str, idx: Sequence[int]) -> 
 
     Slices the head's output convolution (:func:`slice_head_conv`; a
     :class:`~sleap_nn.architectures.heads.CosineConv2d` keeps its weight, bias and
-    scale rows) and, for a ``centered_instance`` model with a ProbPose head, that
-    head's per-node parameters, so both keep the same nodes. A ProbPose
-    expected-OKS output aggregates over the kept nodes, so it changes slightly;
-    the confidence maps and per-node ProbPose outputs of the kept nodes do not.
+    scale rows) and, for a ``centered_instance`` model with auxiliary heads
+    (``probpose_head``, ``imcorr_head``, ``chirality_flip_idx``), updates their
+    per-node parameters and channel metadata to match ``idx``.
+
+    Raises:
+        ValueError: If ``model`` has ``chirality_view_factored=True`` and ``idx``
+            keeps one node of a bilateral pair while dropping its partner.
     """
     from sleap_nn.architectures.model import Model
 
+    if (
+        isinstance(model, Model)
+        and getattr(model, "chirality_view_factored", False)
+        and getattr(model, "chirality_flip_idx", None) is not None
+    ):
+        old_flip = model.chirality_flip_idx.tolist()
+        kept_set = {int(old_i) for old_i in idx}
+        unpaired = [
+            (int(old_i), old_flip[int(old_i)])
+            for old_i in idx
+            if old_flip[int(old_i)] != int(old_i)
+            and old_flip[int(old_i)] not in kept_set
+        ]
+        if unpaired:
+            raise ValueError(
+                "chirality_view_factored=True requires both nodes of every kept "
+                f"bilateral pair; unpaired channel indices: {unpaired}."
+            )
+
     slice_head_conv(model, NODE_FILTER_HEADS[model_type], idx)
-    if isinstance(model, Model) and model.probpose_head is not None:
-        model.probpose_head.slice_nodes(idx)
+    if isinstance(model, Model):
+        if model.probpose_head is not None:
+            model.probpose_head.slice_nodes(idx)
+        if getattr(model, "imcorr_head", None) is not None:
+            model.imcorr_head.slice_nodes(idx)
+        if getattr(model, "chirality_flip_idx", None) is not None:
+            old_flip = model.chirality_flip_idx.tolist()
+            old_to_new = {int(old_i): new_i for new_i, old_i in enumerate(idx)}
+            new_flip = [
+                old_to_new.get(old_flip[int(old_i)], new_i)
+                for new_i, old_i in enumerate(idx)
+            ]
+            model.register_buffer(
+                "chirality_flip_idx",
+                torch.as_tensor(
+                    new_flip,
+                    dtype=torch.long,
+                    device=model.chirality_flip_idx.device,
+                ),
+                persistent=False,
+            )
 
 
 def _head_target(assets, model_types: Sequence[str]) -> Tuple[str, nn.Module, object]:
@@ -322,6 +363,7 @@ def apply_node_filter(
 INDEXED_NODE_LIST_KEYS = (
     "prompt_nodes",
     "prompt_edges",
+    "prompt_symmetrize_pairs",
     "oriented_crop_anterior_indices",
     "oriented_crop_posterior_indices",
 )
@@ -415,11 +457,73 @@ def filter_training_config(
     skeletons[0] = entry
     cfg.data_config.skeletons = skeletons
     head_cfg.part_names = list(out_names)
+    rename = dict(zip(keep, out_names))
     anchor = head_cfg.get("anchor_part", None)
     if anchor is not None and anchor not in keep:
         # The anchor only places crops (stage 1 / GT centroids), which an export of
         # the crop network does not do; a dropped anchor has no channel to name.
         head_cfg.anchor_part = None
     elif anchor is not None:
-        head_cfg.anchor_part = dict(zip(keep, out_names))[anchor]
+        head_cfg.anchor_part = rename[anchor]
+
+    channel_set = set(channels)
+    short: Dict[str, List[str]] = {}
+    for ch_name in channels:
+        if "/" in ch_name:
+            short.setdefault(ch_name.split("/", 1)[1], []).append(ch_name)
+
+    def _resolve_head_node(ref):
+        if isinstance(ref, bool):
+            raise ValueError(
+                f"Head node reference must be a name or index, got {ref!r}."
+            )
+        if isinstance(ref, int):
+            if not 0 <= ref < len(channels):
+                raise ValueError(
+                    f"Node index {ref} is out of range for {len(channels)} part_names."
+                )
+            resolved = channels[ref]
+        else:
+            ref_s = str(ref)
+            if ref_s in channel_set:
+                resolved = ref_s
+            else:
+                hits = short.get(ref_s)
+                resolved = hits[0] if hits and len(hits) == 1 else None
+        return rename[resolved] if resolved is not None and resolved in rename else None
+
+    for ch_key in ("chirality_anterior_node", "chirality_posterior_node"):
+        val = head_cfg.get(ch_key, None)
+        if val is not None:
+            head_cfg[ch_key] = _resolve_head_node(val)
+    ch_pairs = head_cfg.get("chirality_bilateral_pairs", None)
+    if ch_pairs is not None:
+        plain_pairs = (
+            OmegaConf.to_container(ch_pairs)
+            if OmegaConf.is_config(ch_pairs)
+            else ch_pairs
+        )
+        view_factored = bool(head_cfg.get("chirality_view_factored", False))
+        kept_pairs = []
+        unpaired = []
+        for pair in plain_pairs:
+            if len(pair) != 2:
+                continue
+            a = _resolve_head_node(pair[0])
+            b = _resolve_head_node(pair[1])
+            if (a is None) != (b is None):
+                unpaired.append(list(pair))
+            elif a is not None and b is not None:
+                kept_pairs.append([a, b])
+        if view_factored and unpaired:
+            raise ValueError(
+                "chirality_view_factored=True requires both nodes of every kept "
+                f"bilateral pair; unpaired pairs: {unpaired}."
+            )
+        if kept_pairs:
+            head_cfg.chirality_bilateral_pairs = kept_pairs
+        else:
+            head_cfg.chirality_bilateral_pairs = None
+            if view_factored:
+                head_cfg.chirality_view_factored = False
     return cfg, idx

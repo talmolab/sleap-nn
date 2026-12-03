@@ -62,6 +62,10 @@ class OrientedCropSpec:
         fallback_p: Training only: probability of forcing the fallback crop.
         kpt_jitter: Training only: Gaussian jitter of the points, as a fraction
             of ``max(box_w, box_h)``, before the axis is computed.
+        zero_target_prompt_on_fallback: When ``True`` and a crop falls back to
+            the axis-aligned crop, zero only the target spatial prompt channels
+            while preserving neighbour prompt channels. When ``False`` (default),
+            fallback crops keep existing full-prompt zeroing at inference.
     """
 
     nodes: Tuple[Any, ...]
@@ -76,6 +80,7 @@ class OrientedCropSpec:
     vis_threshold: float = 0.25
     fallback_p: float = 0.15
     kpt_jitter: float = 0.08
+    zero_target_prompt_on_fallback: bool = False
 
     @classmethod
     def build(
@@ -164,6 +169,9 @@ class OrientedCropSpec:
             vis_threshold=float(pre.get("oriented_crop_vis_threshold", 0.25)),
             fallback_p=float(pre.get("oriented_crop_fallback_p", 0.15)),
             kpt_jitter=float(pre.get("oriented_crop_kpt_jitter", 0.08)),
+            zero_target_prompt_on_fallback=bool(
+                pre.get("oriented_crop_zero_target_prompt_on_fallback", False)
+            ),
         )
 
     def bind(self, part_names: Sequence[str]) -> "OrientedCropSpec":

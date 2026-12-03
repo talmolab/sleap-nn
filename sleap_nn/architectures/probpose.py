@@ -30,7 +30,7 @@ OKS (:func:`compute_eoks_loss`).
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -328,3 +328,340 @@ def compute_probpose_loss(
             "oob_bce": oob_bce.detach(),
         }
     return loss, metrics
+
+
+class ChiralityHead(nn.Module):
+    """Generic 1-logit 2D handedness (chirality) head from stride-4 features.
+
+    Supervised by the signed 2D cross product
+    ``sign((p_ant - p_post) x (p_L - p_R))`` derived from configured bilateral
+    node pairs, enabling viewpoint-aware chirality discrimination without input
+    mirroring. Node-count invariant.
+
+    Args:
+        in_channels: Channels of the stride-4 decoder feature map (e.g. 256).
+        hidden_dim: Hidden MLP dimension (default 64).
+    """
+
+    def __init__(self, in_channels: int, hidden_dim: int = 64) -> None:
+        """Build the global-pooled MLP producing a single handedness logit."""
+        super().__init__()
+        self.in_channels = int(in_channels)
+        self.hidden_dim = int(hidden_dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(self.in_channels * 2, self.hidden_dim),
+            nn.LayerNorm(self.hidden_dim),
+            nn.GELU(),
+            nn.Linear(self.hidden_dim, 1),
+        )
+
+    def forward(self, feat: torch.Tensor) -> torch.Tensor:
+        """Predict ``(B, 1)`` raw logit for positive 2D handedness."""
+        g_mean = F.adaptive_avg_pool2d(feat, 1).flatten(1)
+        g_max = F.adaptive_max_pool2d(feat, 1).flatten(1)
+        return self.mlp(torch.cat([g_mean, g_max], dim=-1))
+
+
+def compute_chirality_targets(
+    gt_kpts: torch.Tensor,
+    node_weights: Optional[torch.Tensor],
+    anterior_idx: Optional[int],
+    posterior_idx: Optional[int],
+    bilateral_pairs: Sequence[Tuple[int, int]],
+    metadata_sign: Optional[torch.Tensor] = None,
+    sin_min: float = 0.15,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Derive binary chirality targets and signed prior from GT geometry + metadata.
+
+    Computes the signed 2D cross product
+    ``c = sign((p_ant - p_post) x (p_L - p_R))`` averaged across visible
+    bilateral symmetry pairs. Falls back to ``metadata_sign`` (when non-zero) if
+    required keypoints are missing or occluded.
+
+    Args:
+        gt_kpts: ``(B, K, 2)`` or ``(B, 1, K, 2)`` ground-truth keypoints.
+        node_weights: Optional ``(B, K)`` or ``(B, 1, K)`` node visibility mask.
+        anterior_idx: Channel index of the front-axis node.
+        posterior_idx: Channel index of the back-axis node.
+        bilateral_pairs: Sequence of ``(left_idx, right_idx)`` channel pairs.
+        metadata_sign: Optional ``(B,)`` fallback signed prior in ``{-1, 0, +1}``.
+        sin_min: Minimum absolute mean sine required for an unambiguous geometric sign.
+
+    Returns:
+        ``(targets_01 (B,), valid_mask (B,), signed_prior (B,))`` where
+        ``targets_01`` is ``1.0`` for positive handedness and ``0.0`` for
+        negative, and ``signed_prior`` lies in ``{-1.0, 0.0, +1.0}``.
+    """
+    device = gt_kpts.device
+    B = gt_kpts.shape[0]
+    K = gt_kpts.shape[-2]
+    kpts = gt_kpts.reshape(B, K, 2).float()
+    nw = (
+        node_weights.reshape(B, K).to(device=device, dtype=torch.float32)
+        if node_weights is not None
+        else torch.ones((B, K), device=device, dtype=torch.float32)
+    )
+    vis = torch.isfinite(kpts).all(dim=-1) & (nw > 0.0)
+    k_safe = torch.nan_to_num(kpts, nan=0.0)
+
+    geom_sum = torch.zeros((B,), device=device, dtype=torch.float32)
+    geom_cnt = torch.zeros((B,), device=device, dtype=torch.float32)
+
+    if (
+        anterior_idx is not None
+        and posterior_idx is not None
+        and 0 <= int(anterior_idx) < K
+        and 0 <= int(posterior_idx) < K
+        and len(bilateral_pairs) > 0
+    ):
+        ai, pi = int(anterior_idx), int(posterior_idx)
+        axis_ok = vis[:, ai] & vis[:, pi]
+        u = k_safe[:, ai] - k_safe[:, pi]  # (B, 2)
+        u_norm = torch.linalg.vector_norm(u, dim=-1)
+        axis_ok = axis_ok & (u_norm > 2.0)
+
+        for li, ri in bilateral_pairs:
+            if not (0 <= int(li) < K and 0 <= int(ri) < K):
+                continue
+            pair_ok = axis_ok & vis[:, li] & vis[:, ri]
+            v = k_safe[:, li] - k_safe[:, ri]
+            v_norm = torch.linalg.vector_norm(v, dim=-1)
+            pair_ok = pair_ok & (v_norm > 1.0)
+            cross = u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]
+            sin_val = cross / (u_norm * v_norm).clamp_min(1e-6)
+            geom_sum = geom_sum + torch.where(
+                pair_ok, sin_val, torch.zeros_like(sin_val)
+            )
+            geom_cnt = geom_cnt + pair_ok.float()
+
+    has_geom = geom_cnt > 0.5
+    mean_sin = geom_sum / geom_cnt.clamp_min(1.0)
+    geom_valid = has_geom & (mean_sin.abs() >= float(sin_min))
+    geom_sign = torch.where(
+        geom_valid,
+        torch.where(
+            mean_sin > 0.0, torch.ones_like(mean_sin), -torch.ones_like(mean_sin)
+        ),
+        torch.zeros_like(mean_sin),
+    )
+
+    if metadata_sign is not None:
+        ms = metadata_sign.to(device=device, dtype=torch.float32).reshape(B)
+        meta_valid = ms.abs() > 0.5
+        meta_sign = torch.where(
+            meta_valid,
+            torch.where(ms > 0.0, torch.ones_like(ms), -torch.ones_like(ms)),
+            torch.zeros_like(ms),
+        )
+        signed = torch.where(geom_valid, geom_sign, meta_sign)
+    else:
+        signed = geom_sign
+
+    valid = signed.abs() > 0.5
+    targets = (signed > 0.0).float()
+    return targets, valid, signed
+
+
+def compute_chirality_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    valid_mask: torch.Tensor,
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    """Compute masked BCE loss for :class:`ChiralityHead`.
+
+    Args:
+        logits: ``(B, 1)`` or ``(B,)`` predicted handedness logits.
+        targets: ``(B,)`` binary handedness targets in ``{0, 1}``.
+        valid_mask: ``(B,)`` boolean mask of samples with valid targets.
+
+    Returns:
+        ``(loss, metrics)`` with detached ``chirality_acc``.
+    """
+    device = logits.device
+    with torch.autocast(device_type=device.type, enabled=False):
+        lg = logits.float().reshape(-1)
+        tg = targets.to(device=device, dtype=torch.float32).reshape(-1)
+        vm = valid_mask.to(device=device, dtype=torch.bool).reshape(-1)
+        if not bool(vm.any()):
+            z = lg.sum() * 0.0
+            return z, {"chirality_acc": z.detach()}
+        bce = F.binary_cross_entropy_with_logits(lg, tg, reduction="none")
+        wf = vm.float()
+        loss = (bce * wf).sum() / wf.sum().clamp_min(1.0)
+        with torch.no_grad():
+            pred = (lg >= 0.0).float()
+            acc = ((pred == tg).float() * wf).sum() / wf.sum().clamp_min(1.0)
+        return loss, {"chirality_acc": acc}
+
+
+def apply_view_factored_chirality_swap(
+    outputs: Dict[str, torch.Tensor],
+    chirality_flip_idx: torch.Tensor,
+    chirality_prior: Optional[Union[str, torch.Tensor]] = None,
+    *,
+    chirality_logits: Optional[torch.Tensor] = None,
+    chirality_probs: Optional[torch.Tensor] = None,
+    keys: Sequence[str] = (
+        "CenteredInstanceConfmapsHead",
+        "ImCorrCoords",
+        "ImCorrDelta",
+        "ProbPoseHead",
+    ),
+) -> Dict[str, torch.Tensor]:
+    """Apply exact bilateral channel permutation for view-factored chirality.
+
+    Permutes dim 1 of each tensor in ``keys`` according to ``chirality_flip_idx``
+    for batch items whose handedness is positive according to ``chirality_prior``:
+
+    - ``"negative"``: never swap.
+    - ``"positive"``: swap all samples.
+    - ``"auto"`` or ``None``: swap per-sample where ``ChiralityHead`` logit
+      ``> 0.0`` (or ``chirality_probs > 0.5``).
+    - ``torch.Tensor``: per-sample signed prior ``> 0`` forces swap, ``< 0``
+      forces no swap, ``== 0`` defers to ``"auto"``.
+
+    Args:
+        outputs: Output dict mapping tensor names to ``(B, K, ...)`` tensors.
+        chirality_flip_idx: ``(K,)`` long permutation swapping bilateral pairs.
+        chirality_prior: ``"auto"``, ``"positive"``, ``"negative"``, ``None``,
+            or a ``(B,)`` signed prior tensor.
+        chirality_logits: Optional ``(B, 1)`` / ``(B,)`` logits overriding
+            ``outputs.get("ChiralityHead")``.
+        chirality_probs: Optional ``(B, 1)`` / ``(B,)`` probabilities in
+            ``[0, 1]`` used when logits are unavailable (e.g. exported graphs).
+        keys: Output dict keys whose channel dim 1 should be permuted.
+
+    Returns:
+        A dict with the permuted tensors (or ``outputs`` unchanged if no swap
+        applies).
+    """
+    ref_tensor = None
+    for key in keys:
+        t = outputs.get(key)
+        if t is not None and t.ndim >= 2:
+            ref_tensor = t
+            break
+    if ref_tensor is None:
+        return outputs
+
+    B = ref_tensor.shape[0]
+    device = ref_tensor.device
+    idx = chirality_flip_idx.to(device=device, dtype=torch.long)
+    if idx.numel() == 0:
+        return outputs
+
+    def _auto_mask() -> Optional[torch.Tensor]:
+        if chirality_logits is not None:
+            return chirality_logits.to(device=device).reshape(B) > 0.0
+        if "ChiralityHead" in outputs and outputs["ChiralityHead"] is not None:
+            return outputs["ChiralityHead"].to(device=device).reshape(B) > 0.0
+        if chirality_probs is not None:
+            return chirality_probs.to(device=device).reshape(B) > 0.5
+        return None
+
+    force_swap_all = False
+    swap_mask: Optional[torch.Tensor] = None
+    if isinstance(chirality_prior, str):
+        mode = chirality_prior.strip().lower()
+        if mode == "negative":
+            return outputs
+        if mode == "positive":
+            force_swap_all = True
+        elif mode == "auto":
+            swap_mask = _auto_mask()
+            if swap_mask is None:
+                return outputs
+        else:
+            raise ValueError(
+                "chirality_prior must be 'auto', 'positive', 'negative', or a "
+                f"Tensor; got {chirality_prior!r}."
+            )
+    elif chirality_prior is None:
+        swap_mask = _auto_mask()
+        if swap_mask is None:
+            return outputs
+    else:
+        cp = chirality_prior.to(device=device).reshape(B)
+        auto_swap = _auto_mask()
+        if auto_swap is None:
+            auto_swap = torch.zeros((B,), dtype=torch.bool, device=device)
+        swap_mask = torch.where(
+            cp > 0.0,
+            torch.ones_like(auto_swap),
+            torch.where(cp < 0.0, torch.zeros_like(auto_swap), auto_swap),
+        )
+
+    out = dict(outputs)
+    for key in keys:
+        if key not in out or out[key] is None:
+            continue
+        t = out[key]
+        if t.ndim < 2 or t.shape[1] != idx.numel():
+            continue
+        swapped = t[:, idx]
+        if force_swap_all:
+            out[key] = swapped
+        elif swap_mask is not None:
+            m_view = swap_mask.view(B, *([1] * (t.ndim - 1)))
+            out[key] = torch.where(m_view, swapped, t)
+    return out
+
+
+def window_soft_argmax_static(
+    confmaps: torch.Tensor,
+    output_stride: int = 4,
+    window: int = 5,
+    beta: float = 12.0,
+) -> torch.Tensor:
+    """ONNX/TensorRT-safe static local windowed soft-argmax via ``F.grid_sample``.
+
+    Extracts a ``window x window`` neighborhood around each channel's discrete
+    peak using a single static ``F.grid_sample`` call (zero dynamic masking,
+    zero ``-inf`` softmax hazards in FP16) and returns ``(B, K, 2)`` coordinates
+    in crop pixel units.
+
+    Args:
+        confmaps: ``(B, K, h, w)`` predicted confidence maps.
+        output_stride: Spatial stride of ``confmaps`` relative to crop pixels.
+        window: Odd window side length (default 5).
+        beta: Softmax inverse temperature (default 12.0).
+
+    Returns:
+        ``(B, K, 2)`` refined coordinates in crop pixels.
+    """
+    B, K, h, w = confmaps.shape
+    half = int(window) // 2
+    device = confmaps.device
+    dtype = confmaps.dtype
+
+    flat = confmaps.reshape(B * K, h * w)
+    peak_idx = flat.argmax(dim=-1)  # (B*K,)
+    py = torch.div(peak_idx, w, rounding_mode="floor").to(dtype=dtype)
+    px = (peak_idx % w).to(dtype=dtype)
+
+    offs = torch.arange(-half, half + 1, device=device, dtype=dtype)
+    oy, ox = torch.meshgrid(offs, offs, indexing="ij")  # (W, W)
+    sx = px[:, None, None] + ox[None, :, :]  # (B*K, W, W)
+    sy = py[:, None, None] + oy[None, :, :]
+
+    gx = 2.0 * (sx + 0.5) / float(w) - 1.0
+    gy = 2.0 * (sy + 0.5) / float(h) - 1.0
+    grid = torch.stack([gx, gy], dim=-1)  # (B*K, W, W, 2)
+
+    patches = F.grid_sample(
+        confmaps.reshape(B * K, 1, h, w),
+        grid,
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=False,
+    ).reshape(
+        B * K, -1
+    )  # (B*K, W*W)
+
+    probs = F.softmax(patches * float(beta), dim=-1)
+    dx = (probs * ox.reshape(1, -1)).sum(dim=-1)
+    dy = (probs * oy.reshape(1, -1)).sum(dim=-1)
+
+    cx = (px + dx) * float(output_stride)
+    cy = (py + dy) * float(output_stride)
+    return torch.stack([cx, cy], dim=-1).reshape(B, K, 2)

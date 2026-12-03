@@ -114,32 +114,49 @@ def resolve_weights_file(
     raise FileNotFoundError(f"Checkpoint or weights file not found: {p}")
 
 
-def prepare_state_dict_for_safetensors(
-    state_dict: Mapping[str, torch.Tensor],
-) -> Dict[str, torch.Tensor]:
-    """Prepare a state dict for ``safetensors.torch.save_file``.
+def is_dataset_residual_key(key: str) -> bool:
+    """Return True if ``key`` belongs to a training-only ``dataset_residual_head``."""
+    return key.startswith("dataset_residual_head.") or ".dataset_residual_head." in key
 
-    - Strips training-only keys: ``distiller.*``, ``chain_losses.*``, and any
-      non-model ``<name>.<chain-loss key>`` (e.g. ``*.trace_head.*``) from
-      older checkpoints, matching :meth:`LightningModel.on_load_checkpoint`.
-    - Detaches tensors, moves them to CPU, and makes them contiguous.
-    - Clones tensors that alias an earlier tensor's underlying storage so
-      ``save_file`` never fails with ``Some tensors share memory``.
+
+def is_training_only_state_key(key: str) -> bool:
+    """Return True if ``key`` is a training-only parameter stripped for inference/export.
+
+    Matches ``distiller.*``, ``chain_losses.*``, any non-model
+    ``<name>.<chain-loss key>`` (e.g. ``*.trace_head.*``), and any
+    ``*.dataset_residual_head.*`` / ``dataset_residual_head.*`` key.
     """
     from sleap_nn.training.chain_losses import CHAIN_LOSS_STATE_PREFIXES
     from sleap_nn.training.distillation import STATE_PREFIX as DISTILLER_PREFIX
     from sleap_nn.training.lightning_modules import CHAIN_LOSSES_PREFIX
 
+    top, _, rest = key.partition(".")
+    return (
+        key.startswith(DISTILLER_PREFIX)
+        or key.startswith(CHAIN_LOSSES_PREFIX)
+        or (top != "model" and rest.startswith(CHAIN_LOSS_STATE_PREFIXES))
+        or is_dataset_residual_key(key)
+    )
+
+
+def prepare_state_dict_for_safetensors(
+    state_dict: Mapping[str, torch.Tensor],
+) -> Dict[str, torch.Tensor]:
+    """Prepare a state dict for ``safetensors.torch.save_file``.
+
+    - Strips training-only keys: ``distiller.*``, ``chain_losses.*``, any
+      non-model ``<name>.<chain-loss key>`` (e.g. ``*.trace_head.*``), and
+      ``*.dataset_residual_head.*``, matching
+      :meth:`LightningModel.on_load_checkpoint`.
+    - Detaches tensors, moves them to CPU, and makes them contiguous.
+    - Clones tensors that alias an earlier tensor's underlying storage so
+      ``save_file`` never fails with ``Some tensors share memory``.
+    """
     out: Dict[str, torch.Tensor] = {}
     seen_storage_ptrs: set[int] = set()
 
     for key, val in state_dict.items():
-        top, _, rest = key.partition(".")
-        if (
-            key.startswith(DISTILLER_PREFIX)
-            or key.startswith(CHAIN_LOSSES_PREFIX)
-            or (top != "model" and rest.startswith(CHAIN_LOSS_STATE_PREFIXES))
-        ):
+        if is_training_only_state_key(key):
             continue
         if not isinstance(val, torch.Tensor):
             raise TypeError(
@@ -270,6 +287,12 @@ def load_lightning_module_from_weights(
     if is_safetensors_file(p):
         module = cls(**kwargs)
         sd, _ = load_state_dict_and_metadata(p, map_location="cpu")
+        own_keys = set(module.state_dict().keys())
+        sd = {
+            k: v
+            for k, v in sd.items()
+            if k in own_keys or not is_training_only_state_key(k)
+        }
         module.load_state_dict(sd, strict=True)
         module.to(map_location)
         return module
