@@ -439,6 +439,18 @@ class Model(nn.Module):
             model_type=model_type,
         )
 
+    def fuse_bn_for_export(self) -> int:
+        """Fold ``Conv2d/ConvTranspose2d + BatchNorm2d`` pairs in-place on the backbone.
+
+        Call only in ``eval()`` mode prior to export or inference.
+
+        Returns:
+            Total number of ``BatchNorm2d`` layers folded.
+        """
+        if hasattr(self.backbone, "fuse_bn_for_export"):
+            return int(self.backbone.fuse_bn_for_export())
+        return 0
+
     def forward(
         self,
         x: torch.Tensor,

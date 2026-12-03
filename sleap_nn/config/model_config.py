@@ -2496,17 +2496,33 @@ class PretrainedConfig:
             decoder's last 2x stage by resampling the coarser map along predicted
             offsets (strip context; ``PEPATCSUUpsample``), for thin structures.
             *Default*: ``False``.
+        vit_decoder_pepa_tcsu_norm: (str) Experimental. Norm override for
+            ``PEPATCSUUpsample``: ``"batch"`` or ``"group"``. ``None`` inherits
+            ``vit_decoder_norm``. *Default*: ``None``.
         vit_detail_skip: (bool) Experimental. Add a stride-4 detail map computed
             from the image by a small conv stem (module ``vit_detail_skip_net``)
             to a direct decoder's output, zero-initialized; needs
             ``output_stride: 4``. *Default*: ``False``.
         vit_detail_skip_channels: (int) Hidden channels of the detail skip.
             *Default*: ``64``.
+        vit_detail_skip_norm: (str) Experimental. Norm override for
+            ``ViTDetailSkip``: ``"batch"`` or ``"group"``. ``None`` inherits
+            ``vit_decoder_norm``. *Default*: ``None``.
         vit_detail_skip_strip: (bool) Add orthogonal 1x7 + 7x1 strip
             convolutions to the detail skip. *Default*: ``False``.
         vit_detail_skip_anchor_gate: (bool) Fuse the detail skip through a learned
             scalar gate (``sigmoid(gamma)``, ``gamma`` starts at -4) instead of a
             zero-initialized sum. *Default*: ``False``.
+        vit_sage_layers: (List[int]) Experimental. 1-indexed ViT layers to tap
+            and fuse via :class:`~sleap_nn.architectures.vit_neck.SAGEMultiDepthFusion`
+            before a direct ViT decoder (e.g. ``[6, 9, 12]`` or ``[3, 6, 9]``).
+            Requires at least two taps; overrides ``layers`` when set.
+            *Default*: ``None`` (off).
+        vit_sage_bottleneck: (int) Hidden channel width of each 1x1 bottleneck
+            projection in ``SAGEMultiDepthFusion``. *Default*: ``64``.
+        vit_sage_norm: (str) Normalization inside ``SAGEMultiDepthFusion``:
+            ``"batch"`` (BatchNorm2d) or ``"group"`` (GroupNorm).
+            *Default*: ``"batch"``.
         prompt_channels: (int) Input channels of the zero-initialized spatial
             prompt adapter (plain ViT backbones); must equal the channels the
             ``data_config.preprocessing`` prompt settings draw. ``0`` disables
@@ -2555,10 +2571,23 @@ class PretrainedConfig:
         default="deconv", validator=validators.in_(("deconv", "pixelshuffle"))
     )
     vit_decoder_pepa_tcsu: bool = False
+    vit_decoder_pepa_tcsu_norm: Optional[str] = field(
+        default=None,
+        validator=validators.optional(validators.in_(("batch", "group"))),
+    )
     vit_detail_skip: bool = False
     vit_detail_skip_channels: int = field(default=64, validator=validators.ge(16))
+    vit_detail_skip_norm: Optional[str] = field(
+        default=None,
+        validator=validators.optional(validators.in_(("batch", "group"))),
+    )
     vit_detail_skip_strip: bool = False
     vit_detail_skip_anchor_gate: bool = False
+    vit_sage_layers: Optional[List[int]] = None
+    vit_sage_bottleneck: int = field(default=64, validator=validators.ge(1))
+    vit_sage_norm: str = field(
+        default="batch", validator=validators.in_(("batch", "group"))
+    )
     prompt_channels: int = 0
     prompt_sigma: float = 16.0
     prompt_vis_power: float = 1.0

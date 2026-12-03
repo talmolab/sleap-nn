@@ -2428,3 +2428,345 @@ def test_vitpose_decoder_rejects_bad_arguments(kw, match):
 
     with pytest.raises(ValueError, match=match):
         ViTPoseDecoder(8, **kw)
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# SAGE multi-depth fusion, All-BN per-submodule norms, detail_s2, BN folding,
+# and physical timm ViT block truncation.
+# ─────────────────────────────────────────────────────────────────────────
+
+
+def _randomize_backbone_bns(module: torch.nn.Module, seed: int = 0) -> None:
+    gen = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for m in module.modules():
+            if isinstance(m, torch.nn.BatchNorm2d):
+                c = m.num_features
+                m.running_mean.copy_(torch.randn(c, generator=gen) * 0.5)
+                m.running_var.copy_(torch.rand(c, generator=gen) * 1.5 + 0.25)
+                if m.weight is not None:
+                    m.weight.copy_(torch.randn(c, generator=gen) * 0.4 + 1.0)
+                if m.bias is not None:
+                    m.bias.copy_(torch.randn(c, generator=gen) * 0.3)
+
+
+def test_direct_decoder_sage_all_bn_detail_s2_and_fuse_bn(tmp_path):
+    """All-BN SAGE + PEPA-TCSU + ViTDetailSkip exposes detail_s2, restores
+    zero-init after xavier, and folds all 11 BNs with max_abs < 1e-5."""
+    from sleap_nn.training.utils import xavier_init_weights
+
+    cfg = transformers.CLIPVisionConfig(
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        intermediate_size=128,
+        patch_size=16,
+        image_size=224,
+    )
+    model_dir = tmp_path / "clip4"
+    cfg.save_pretrained(model_dir)
+
+    heads = OmegaConf.create(
+        {"confmaps": {"part_names": ["a", "b"], "sigma": 2.5, "output_stride": 4}}
+    )
+    model = _vit_model(
+        model_dir.as_posix(),
+        output_stride=4,
+        model_type="centered_instance",
+        heads=heads,
+        mode="decoder",
+        vit_decoder="classic",
+        vit_decoder_channels=32,
+        vit_decoder_norm="batch",
+        vit_decoder_pepa_tcsu=True,
+        vit_decoder_pepa_tcsu_norm="batch",
+        vit_detail_skip=True,
+        vit_detail_skip_channels=64,
+        vit_detail_skip_norm="batch",
+        vit_detail_skip_anchor_gate=True,
+        vit_sage_layers=[2, 3, 4],
+        vit_sage_bottleneck=16,
+        vit_sage_norm="batch",
+        image_mean=[0.5, 0.5, 0.5],
+        image_std=[0.25, 0.25, 0.25],
+    )
+    bb = model.backbone
+    assert bb.sage_fusion is not None
+    assert bb.layers == [2, 3, 4]
+    assert isinstance(bb.tap_norms[0], torch.nn.LayerNorm)
+    assert isinstance(bb.tap_norms[1], torch.nn.LayerNorm)
+    assert isinstance(bb.tap_norms[2], torch.nn.Identity)
+
+    sage_keys = sorted(
+        k for k in model.state_dict() if k.startswith("backbone.sage_fusion.")
+    )
+    assert len(sage_keys) == 17
+    assert "backbone.sage_fusion.gates" in sage_keys
+
+    # Xavier init clobbers zero-init; reload_pretrained_weights() restores it.
+    model.apply(xavier_init_weights)
+    with torch.no_grad():
+        bb.sage_fusion.gates.fill_(0.5)
+    bb.reload_pretrained_weights()
+    assert torch.equal(bb.sage_fusion.gates, torch.zeros(2))
+    for proj in bb.sage_fusion.projs:
+        assert torch.equal(proj[3].weight, torch.zeros_like(proj[3].weight))
+        assert torch.equal(proj[3].bias, torch.zeros_like(proj[3].bias))
+
+    # Activate branches and randomize BN stats before verifying fuse_bn_for_export().
+    with torch.no_grad():
+        bb.sage_fusion.gates.copy_(torch.tensor([0.5, -0.3]))
+        for proj in bb.sage_fusion.projs:
+            proj[3].weight.normal_(0.0, 0.05)
+            proj[3].bias.normal_(0.0, 0.05)
+        bb.vit_dec.pepa_tcsu.offset_head.weight.normal_(0.0, 0.05)
+        bb.vit_dec.pepa_tcsu.gate_head.bias.fill_(0.2)
+        bb.vit_detail_skip_net.proj.weight.normal_(0.0, 0.05)
+        bb.vit_detail_skip_net.anchor_gamma.fill_(0.0)
+    _randomize_backbone_bns(bb, seed=7)
+    model.eval()
+
+    x = torch.rand(2, 3, 64, 48)
+    with torch.no_grad():
+        out_before, bb_before = model(x, return_backbone_outputs=True)
+    assert "detail_s2" in bb_before
+    assert bb_before["detail_s2"].shape == (2, 32, 32, 24)
+
+    n_folded = model.fuse_bn_for_export()
+    assert n_folded == 11
+    for attr in ("vit_dec", "vit_detail_skip_net", "sage_fusion"):
+        sub = getattr(bb, attr)
+        norms = [
+            m
+            for m in sub.modules()
+            if isinstance(
+                m, (torch.nn.BatchNorm2d, torch.nn.GroupNorm, torch.nn.InstanceNorm2d)
+            )
+        ]
+        assert not norms, (attr, norms)
+
+    with torch.no_grad():
+        out_after, bb_after = model(x, return_backbone_outputs=True)
+    assert (
+        out_before["CenteredInstanceConfmapsHead"]
+        - out_after["CenteredInstanceConfmapsHead"]
+    ).abs().max().item() < 1e-5
+    assert (bb_before["detail_s2"] - bb_after["detail_s2"]).abs().max().item() < 1e-5
+
+
+def test_per_submodule_norm_overrides_and_sage_misconfiguration(
+    tmp_path, loguru_caplog
+):
+    """Per-submodule norm overrides take effect independently and invalid SAGE errors."""
+    cfg = transformers.CLIPVisionConfig(
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        intermediate_size=64,
+        patch_size=16,
+        image_size=224,
+    )
+    model_dir = tmp_path / "clip4"
+    cfg.save_pretrained(model_dir)
+
+    bb = _vit_backbone(
+        model_dir.as_posix(),
+        output_stride=4,
+        vit_decoder="classic",
+        vit_decoder_channels=32,
+        vit_decoder_norm="batch",
+        vit_decoder_pepa_tcsu=True,
+        vit_decoder_pepa_tcsu_norm="group",
+        vit_detail_skip=True,
+        vit_detail_skip_channels=32,
+        vit_detail_skip_norm="group",
+        image_mean=[0.5, 0.5, 0.5],
+        image_std=[0.25, 0.25, 0.25],
+    )
+    assert isinstance(bb.vit_dec.stages[0][1], torch.nn.BatchNorm2d)
+    assert isinstance(bb.vit_dec.pepa_tcsu.reduce[1], torch.nn.GroupNorm)
+    assert isinstance(bb.vit_detail_skip_net.stem[1], torch.nn.GroupNorm)
+
+    # Fewer than 2 SAGE taps raises.
+    with pytest.raises(ValueError, match="vit_sage_layers requires at least 2"):
+        _vit_backbone(
+            model_dir.as_posix(),
+            output_stride=4,
+            vit_decoder="classic",
+            vit_sage_layers=[4],
+            image_mean=[0.5, 0.5, 0.5],
+            image_std=[0.25, 0.25, 0.25],
+        )
+
+    # SAGE on UNet decoder warns and is ignored.
+    bb_unet = _vit_backbone(
+        model_dir.as_posix(),
+        output_stride=4,
+        vit_decoder="unet",
+        vit_sage_layers=[2, 4],
+        image_mean=[0.5, 0.5, 0.5],
+        image_std=[0.25, 0.25, 0.25],
+    )
+    assert bb_unet.sage_fusion is None
+    assert "vit_sage_layers" in loguru_caplog.text
+
+
+@requires_timm
+def test_timm_physical_block_truncation_tap_norms_and_checkpoint_load(tmp_path):
+    """Physical timm ViT block truncation drops unused tail blocks after tap_norms
+    construction, and dead blocks.{>=last}.* keys drop silently on checkpoint load."""
+    from sleap_nn.checkpoints import (
+        load_lightning_module_from_weights,
+        save_safetensors,
+    )
+    from sleap_nn.training.lightning_modules import (
+        TopDownCenteredInstanceLightningModule,
+    )
+
+    common_bb = dict(
+        model_name=TIMM_VIT,
+        weights=False,
+        in_channels=3,
+        mode="decoder",
+        output_stride=4,
+        max_stride=32,
+        vit_decoder="classic",
+        vit_decoder_channels=32,
+        vit_decoder_norm="batch",
+        vit_decoder_pepa_tcsu=True,
+        vit_decoder_pepa_tcsu_norm="batch",
+        vit_detail_skip=True,
+        vit_detail_skip_channels=64,
+        vit_detail_skip_norm="batch",
+        vit_detail_skip_anchor_gate=True,
+        vit_sage_bottleneck=64,
+        vit_sage_norm="batch",
+    )
+    heads = OmegaConf.create(
+        {
+            "centered_instance": {
+                "confmaps": {
+                    "part_names": ["a", "b"],
+                    "sigma": 2.5,
+                    "output_stride": 4,
+                    "loss_weight": 1.0,
+                }
+            }
+        }
+    )
+
+    # Full 12L SAGE [6, 9, 12]: all 12 blocks kept, tap_norms.0..1 LayerNorm + tap_norms.2 Identity.
+    full_bb = _vit_backbone(
+        TIMM_VIT,
+        output_stride=4,
+        vit_decoder="classic",
+        vit_decoder_channels=32,
+        vit_decoder_norm="batch",
+        vit_decoder_pepa_tcsu=True,
+        vit_decoder_pepa_tcsu_norm="batch",
+        vit_detail_skip=True,
+        vit_detail_skip_channels=64,
+        vit_detail_skip_norm="batch",
+        vit_detail_skip_anchor_gate=True,
+        vit_sage_layers=[6, 9, 12],
+        vit_sage_bottleneck=64,
+        vit_sage_norm="batch",
+    )
+    assert len(full_bb.enc.timm_model.blocks) == 12
+    assert full_bb.num_layers == 12
+    assert isinstance(full_bb.tap_norms[0], torch.nn.LayerNorm)
+    assert isinstance(full_bb.tap_norms[1], torch.nn.LayerNorm)
+    assert isinstance(full_bb.tap_norms[2], torch.nn.Identity)
+    # Untruncated model still rejects unexpected block indices.
+    extra_full = dict(full_bb.state_dict())
+    extra_full["enc.timm_model.blocks.12.norm1.weight"] = torch.zeros(
+        full_bb.hidden_size
+    )
+    with pytest.raises(RuntimeError):
+        full_bb.load_state_dict(extra_full, strict=True)
+
+    # 9L Cut-ViT SAGE [3, 6, 9]: truncated to 9 blocks, all 3 tap_norms are LayerNorm.
+    cut_kwargs = dict(
+        model_type="centered_instance",
+        backbone_type="pretrained",
+        backbone_config={"pretrained": {**common_bb, "vit_sage_layers": [3, 6, 9]}},
+        head_configs=heads,
+        lr_scheduler=None,
+        optimizer="AdamW",
+        learning_rate=1e-3,
+    )
+    cut_module = TopDownCenteredInstanceLightningModule(**cut_kwargs)
+    cut_bb = cut_module.model.backbone
+    assert len(cut_bb.enc.timm_model.blocks) == 9
+    assert cut_bb.num_layers == 9
+    assert cut_bb.layers == [3, 6, 9]
+    assert cut_bb._final_norm_taps == [False, False, False]
+    assert len(cut_bb.tap_norms) == 3
+    assert all(isinstance(n, torch.nn.LayerNorm) for n in cut_bb.tap_norms)
+
+    cut_sd = cut_module.state_dict()
+    block_idxs = sorted(
+        {int(k.split(".blocks.")[1].split(".")[0]) for k in cut_sd if ".blocks." in k}
+    )
+    assert block_idxs == list(range(9))
+    sage_keys = [k for k in cut_sd if k.startswith("model.backbone.sage_fusion.")]
+    assert len(sage_keys) == 17
+
+    # Forward + backward covers all trainable parameters without unused-param DDP hangs.
+    cut_module.train()
+    x = torch.rand(1, 3, 64, 96)
+    outs, bb_outs = cut_module.model(x, return_backbone_outputs=True)
+    assert outs["CenteredInstanceConfmapsHead"].shape == (1, 2, 16, 24)
+    assert bb_outs["detail_s2"].shape == (1, 32, 32, 48)
+    outs["CenteredInstanceConfmapsHead"].sum().backward()
+    assert not _dead_params(cut_module.model)
+
+    # 1) Truncated 9-block checkpoint loads strictly.
+    fresh_cut = TopDownCenteredInstanceLightningModule(**cut_kwargs)
+    fresh_cut.load_state_dict(cut_sd, strict=True)
+
+    # 2) Simulated untruncated 12-block checkpoint (with dead blocks.9..11.*)
+    #    drops dead tail blocks silently and loads strictly via both direct
+    #    load_state_dict and safetensors loader.
+    untruncated_sd = {k: v.clone() for k, v in cut_sd.items()}
+    for k, v in full_bb.state_dict().items():
+        if ".blocks." in k:
+            blk_idx = int(k.split(".blocks.")[1].split(".")[0])
+            if blk_idx >= 9:
+                untruncated_sd[f"model.backbone.{k}"] = v.clone()
+    assert any(".blocks.11." in k for k in untruncated_sd)
+
+    fresh_cut.load_state_dict(untruncated_sd, strict=True)
+    for k, v in cut_sd.items():
+        assert torch.equal(fresh_cut.state_dict()[k], v)
+
+    st_path = tmp_path / "untruncated.safetensors"
+    save_safetensors(st_path, untruncated_sd)
+    loaded_st = load_lightning_module_from_weights(
+        TopDownCenteredInstanceLightningModule,
+        st_path,
+        map_location="cpu",
+        **cut_kwargs,
+    )
+    for k, v in cut_sd.items():
+        assert torch.equal(loaded_st.state_dict()[k], v)
+
+    # 3) Non-numeric / genuinely bogus keys still fail strict=True.
+    bogus_sd = dict(untruncated_sd)
+    bogus_sd["model.backbone.enc.timm_model.blocks.invalid.weight"] = torch.zeros(1)
+    with pytest.raises(RuntimeError):
+        fresh_cut.load_state_dict(bogus_sd, strict=True)
+
+    # 4) All 11 BNs fold cleanly on the truncated Cut-ViT backbone.
+    _randomize_backbone_bns(cut_bb, seed=99)
+    cut_module.eval()
+    with torch.no_grad():
+        ref_out, ref_bb = cut_module.model(x, return_backbone_outputs=True)
+    assert cut_module.model.fuse_bn_for_export() == 11
+    with torch.no_grad():
+        got_out, got_bb = cut_module.model(x, return_backbone_outputs=True)
+    assert (
+        ref_out["CenteredInstanceConfmapsHead"]
+        - got_out["CenteredInstanceConfmapsHead"]
+    ).abs().max().item() < 1e-5
+    assert (ref_bb["detail_s2"] - got_bb["detail_s2"]).abs().max().item() < 1e-5

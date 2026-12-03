@@ -152,10 +152,15 @@ NEW_PRETRAINED_KEYS = (
     "vit_decoder_norm",
     "vit_decoder_upsample",
     "vit_decoder_pepa_tcsu",
+    "vit_decoder_pepa_tcsu_norm",
     "vit_detail_skip",
     "vit_detail_skip_channels",
+    "vit_detail_skip_norm",
     "vit_detail_skip_strip",
     "vit_detail_skip_anchor_gate",
+    "vit_sage_layers",
+    "vit_sage_bottleneck",
+    "vit_sage_norm",
 )
 
 
