@@ -3565,6 +3565,15 @@ def _run_in_memory_new_flow(
         # Bottom-up segmentation knobs (inert for non-segmentation models).
         "fg_threshold": kwargs.get("fg_threshold", 0.5),
         "bbox_nms_iou": kwargs.get("bbox_nms_iou"),
+        "bbox_vis_beta": kwargs.get("bbox_vis_beta"),
+        "probpose_threshold": kwargs.get("probpose_threshold"),
+        "chirality_view": (
+            kwargs["chirality_view"].lower()
+            if kwargs.get("chirality_view") is not None
+            else None
+        ),
+        "pose_nms_oks_threshold": kwargs.get("pose_nms_oks_threshold"),
+        "pose_nms_box_iou": kwargs.get("pose_nms_box_iou"),
         "flip_test": kwargs.get("flip_test", False),
         # Every route: export directories among several --model_paths (network-only
         # exports, box detectors) and a --part_model export run on this runtime.
@@ -4123,6 +4132,15 @@ def _run_stream_to_file(
         # Bottom-up segmentation knobs (inert for non-segmentation models).
         "fg_threshold": kwargs.get("fg_threshold", 0.5),
         "bbox_nms_iou": kwargs.get("bbox_nms_iou"),
+        "bbox_vis_beta": kwargs.get("bbox_vis_beta"),
+        "probpose_threshold": kwargs.get("probpose_threshold"),
+        "chirality_view": (
+            kwargs["chirality_view"].lower()
+            if kwargs.get("chirality_view") is not None
+            else None
+        ),
+        "pose_nms_oks_threshold": kwargs.get("pose_nms_oks_threshold"),
+        "pose_nms_box_iou": kwargs.get("pose_nms_box_iou"),
         "flip_test": kwargs.get("flip_test", False),
         **_node_filter_kwargs(kwargs),
         "min_mask_area": kwargs.get("min_mask_area", 0),
@@ -4513,6 +4531,53 @@ def _common_inference_options(f):
             "(bbox_centernet / bbox_ssd / bbox_detr). Default: 0.45 for SSD, off "
             "for CenterNet and DETR; 1.0 disables it. --peak_threshold is the "
             "detection score threshold and --max_instances the per-frame cap.",
+        ),
+        click.option(
+            "--bbox_vis_beta",
+            "--bbox-vis-beta",
+            "bbox_vis_beta",
+            type=float,
+            default=None,
+            help="Visibility rescoring exponent for keypoint DETR detectors: "
+            "rescales detection scores by mean(kpt_vis) ** beta before "
+            "thresholding and NMS. Default: off (0.0).",
+        ),
+        click.option(
+            "--probpose_threshold",
+            "--probpose-threshold",
+            "probpose_threshold",
+            type=float,
+            default=None,
+            help="Minimum ProbPose in-crop probability to retain predicted "
+            "keypoints (centered_instance models with ProbPose head). Default: "
+            "0.0 (disabled).",
+        ),
+        click.option(
+            "--chirality_view",
+            "--chirality-view",
+            "chirality_view",
+            type=click.Choice(["auto", "positive", "negative"], case_sensitive=False),
+            default=None,
+            help="Handedness prior for view-factored chirality models: 'auto' "
+            "(use predicted chirality), 'positive', or 'negative'. Default: 'auto'.",
+        ),
+        click.option(
+            "--pose_nms_oks_threshold",
+            "--pose-nms-oks-threshold",
+            "pose_nms_oks_threshold",
+            type=float,
+            default=None,
+            help="Stage-2 Pose-OKS duplicate NMS threshold in [0, 1] for top-down "
+            "inference. Default: off (None).",
+        ),
+        click.option(
+            "--pose_nms_box_iou",
+            "--pose-nms-box-iou",
+            "pose_nms_box_iou",
+            type=float,
+            default=None,
+            help="Box-IoU threshold in [0, 1] for unconditional duplicate "
+            "suppression when --pose_nms_oks_threshold is enabled. Default: 0.60.",
         ),
         click.option(
             "--fg_threshold",

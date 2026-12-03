@@ -626,6 +626,7 @@ _INSTANCE_FLOAT_FIELDS = (
     "pred_bbox_scores",
     "pred_bbox_keypoints",
     "pred_bbox_keypoint_vis",
+    "pred_query_features",
     "instance_scores",
     "instance_bboxes",
     "instance_tracking_scores",

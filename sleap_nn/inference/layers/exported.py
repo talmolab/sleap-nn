@@ -36,6 +36,7 @@ import numpy as np
 import torch
 
 from sleap_nn.inference.layers.base import InferenceLayer
+from sleap_nn.inference.layers.configs import PreprocessConfig
 from sleap_nn.inference.outputs import Outputs
 
 
@@ -226,6 +227,13 @@ class ExportedCentroidLayer:
     anchor_ind: Optional[int] = None
     centroid_method: Optional[str] = None
     input_channels: Optional[int] = None
+    use_gt_centroids: bool = False
+    preprocess_config: PreprocessConfig = attrs.field(factory=PreprocessConfig)
+
+    @staticmethod
+    def _to_4d_tensor(image: Any) -> torch.Tensor:
+        """Coerce an image input to ``(B, C, H, W)`` for TopDownLayer composition."""
+        return _to_4d_tensor_for_export(image)
 
     def predict(self, image: Any, **_kwargs: Any) -> Outputs:
         """Run the backend and translate to :class:`Outputs`."""

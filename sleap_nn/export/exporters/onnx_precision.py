@@ -33,7 +33,7 @@ use, so the same ``--precision`` means the same thing on both versions:
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Dict, Iterable, Optional, Set, Tuple
+from typing import Dict, Iterable, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -257,6 +257,28 @@ def _scope_path(node) -> str:
     return path
 
 
+def _scope_matches(
+    path: str,
+    scope: Optional[Union[str, Sequence[str]]],
+    exclude_scopes: Optional[Iterable[str]] = None,
+) -> bool:
+    """Whether ``path`` falls inside ``scope`` and outside ``exclude_scopes``.
+
+    ``scope`` may be ``None`` (whole graph), a single substring, or a sequence
+    of substrings (matches if any substring is present in ``path``). Any match
+    in ``exclude_scopes`` overrides ``scope`` and keeps the node in fp32.
+    """
+    if scope is not None:
+        if isinstance(scope, str):
+            if scope not in path:
+                return False
+        elif not any(s in path for s in scope):
+            return False
+    if exclude_scopes and any(ex in path for ex in exclude_scopes):
+        return False
+    return True
+
+
 #: Ops an attention block may put between its logits product and the softmax: scale,
 #: mask, bias, soft-capping, layout. :func:`_find_attention_logits` walks through them.
 _LOGITS_PATH_OPS = frozenset(
@@ -435,22 +457,26 @@ def beyond_fp16_range_tensors(model) -> Set[str]:
 def cast_onnx_precision(
     model,
     precision: str,
-    scope: Optional[str] = None,
+    scope: Optional[Union[str, Sequence[str]]] = None,
     keep_fp32_ops: Optional[Iterable[str]] = None,
     keep_fp32_outputs: Optional[Iterable[str]] = None,
+    exclude_scopes: Optional[Iterable[str]] = None,
 ) -> Tuple[object, dict]:
     """Rewrite an fp32 ONNX graph so chosen nodes compute in fp16 or bf16.
 
     Args:
         model: An ``onnx.ModelProto`` with an fp32 graph (not modified).
         precision: ``"fp16"`` or ``"bf16"``.
-        scope: Convert only nodes whose name contains this string; ``None`` for all.
+        scope: Convert only nodes whose name/module path contains this substring
+            (or any substring in a sequence of scopes); ``None`` for all.
         keep_fp32_ops: Op types kept in fp32 (default :data:`_KEEP_FP32_OPS`, plus
             :data:`_KEEP_FP32_OPS_BF16` for bf16).
         keep_fp32_outputs: Nodes kept in fp32 besides those, named by an output
             tensor (e.g. the attention logits products of
             :func:`_find_attention_logits`); counted as ``"fp32 island"``. ``None``
             (default): none.
+        exclude_scopes: Optional substrings of node names/module paths kept in fp32
+            even when they fall inside ``scope``.
 
     Returns:
         ``(new_model, info)``: the rewritten ``ModelProto`` (graph inputs and outputs
@@ -475,6 +501,10 @@ def cast_onnx_precision(
     if precision == "bf16" and keep_fp32_ops is None:
         keep |= _KEEP_FP32_OPS_BF16
     islands = set(keep_fp32_outputs or ())
+    scope_norm: Optional[Union[str, Tuple[str, ...]]] = (
+        tuple(scope) if scope is not None and not isinstance(scope, str) else scope
+    )
+    exclude_norm: Tuple[str, ...] = tuple(exclude_scopes) if exclude_scopes else ()
 
     copy = onnx.ModelProto()
     copy.CopyFrom(model)  # no serialization: works above protobuf's 2 GB limit
@@ -503,7 +533,11 @@ def cast_onnx_precision(
     reduced: Set[int] = set()
     kept_in_scope: Dict[str, int] = defaultdict(int)
     for k, node in enumerate(g.node):
-        if scope is not None and scope not in _scope_path(node):
+        spath = _scope_path(node)
+        if scope_norm is not None and not _scope_matches(spath, scope_norm):
+            continue
+        if exclude_norm and any(ex in spath for ex in exclude_norm):
+            kept_in_scope["excluded scope"] += 1
             continue
         if node.op_type in _NEVER_CONVERT or any(
             a.type in (onnx.AttributeProto.GRAPH, onnx.AttributeProto.GRAPHS)
@@ -626,11 +660,13 @@ def cast_onnx_precision(
         onnx.checker.check_model(model)  # (larger graphs: checked from their file)
     info = dict(
         precision=precision,
-        scope=scope,
+        scope=list(scope_norm) if isinstance(scope_norm, tuple) else scope_norm,
         unknown_type_nodes=kept_in_scope.get("type unknown", 0),
         reduced_nodes=len(reduced),
         fp32_nodes_in_scope=dict(sorted(kept_in_scope.items())),
         casts_inserted=casts,
         initializers_converted=converted_inits,
     )
+    if exclude_norm:
+        info["exclude_scopes"] = list(exclude_norm)
     return model, info

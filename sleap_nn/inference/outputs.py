@@ -118,6 +118,8 @@ class Outputs:
     pred_bbox_classes: Optional[torch.Tensor] = None  # (B, I), int64
     pred_bbox_keypoints: Optional[torch.Tensor] = None  # (B, I, K, 2)
     pred_bbox_keypoint_vis: Optional[torch.Tensor] = None  # (B, I, K)
+    # Optional final DETR decoder query embeddings aligned with pred_bboxes (opt-in).
+    pred_query_features: Optional[torch.Tensor] = None  # (B, I, D)
 
     # ── Instance-level metadata ──────────────────────────────────────
     instance_scores: Optional[torch.Tensor] = None  # (B, I)

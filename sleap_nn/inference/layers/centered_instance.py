@@ -206,6 +206,14 @@ class CenteredInstanceLayer(InferenceLayer):
             else self.postprocess_config.chirality_prior
         )
         flip_prior = {"positive": "negative", "negative": "positive"}.get(prior, prior)
+        if self.flip_test and getattr(
+            getattr(self.backend, "model", None), "is_refined_peaks", False
+        ):
+            raise ValueError(
+                "flip_test=True is not supported for refined-peaks exports "
+                "(--peak-refinement window_soft_argmax), which refine peaks in-graph. "
+                "Use a checkpoint or --network-only export for flip_test."
+            )
 
         if prompts is None:
             x, info = self.preprocess(crops)
@@ -331,14 +339,80 @@ class CenteredInstanceLayer(InferenceLayer):
     # ──────────────────────────────────────────────────────────────────
 
     def postprocess(self, raw_out: dict, info: PreprocInfo) -> Outputs:
-        """Decode confmaps → keypoints; un-scale; reshape to canonical shape.
+        """Decode confmaps (or refined-peaks export outputs) → keypoints.
 
         Centered-instance returns one keypoint set per crop. The Outputs
         canonical shape is ``(B, I=1, N, 2)`` where ``I=1`` because the
-        crop is per-instance. Always runs the torch decode path: this layer
-        is only built with a ``TorchBackend``; the exported path uses
-        :class:`ExportedCenteredInstanceLayer` (no double coord ladder; #584).
+        crop is per-instance. Supports both raw PyTorch / ``--network-only``
+        head outputs (PascalCase logits) and exported ``RefinedPeaksONNXWrapper``
+        outputs (``peaks_px``, ``peak_vals``, optional ``imcorr_xy``,
+        already-sigmoided ``probpose`` / ``probpose_eoks`` / ``chirality``,
+        optional ``confmaps``).
         """
+        if isinstance(raw_out, dict) and "peaks_px" in raw_out:
+            # RefinedPeaks exported graph: peaks_px / imcorr_xy are already in
+            # crop pixel coordinates (output_stride and input_scale applied in-graph),
+            # and probpose / probpose_eoks / chirality are already sigmoided.
+            confmaps = raw_out.get("confmaps")
+            raw_vals = raw_out["peak_vals"].detach().float()
+            peaks_src = (
+                raw_out["imcorr_xy"] if "imcorr_xy" in raw_out else raw_out["peaks_px"]
+            )
+            peaks = peaks_src.detach().float()
+            thr = self.postprocess_config.peak_threshold
+            if thr is not None:
+                below = raw_vals < thr
+                peaks = torch.where(
+                    below.unsqueeze(-1).expand_as(peaks),
+                    torch.full_like(peaks, float("nan")),
+                    peaks,
+                )
+                vals = torch.where(below, torch.zeros_like(raw_vals), raw_vals)
+            else:
+                vals = raw_vals
+            peaks = undo_eff_scale(
+                peaks, info.eff_scale, eff_scale_is_identity=info.eff_scale_is_identity
+            )
+            peaks_BIN2 = peaks.unsqueeze(1)
+            vals_BIN = vals.unsqueeze(1)
+
+            pred_probpose = None
+            if "probpose" in raw_out:
+                pred_probpose = raw_out["probpose"].detach().float().unsqueeze(1)
+                pp_thr = float(self.postprocess_config.probpose_threshold or 0.0)
+                if pp_thr > 0.0:
+                    absent = pred_probpose[..., 0] < pp_thr
+                    peaks_BIN2 = peaks_BIN2.masked_fill(
+                        absent.unsqueeze(-1), float("nan")
+                    )
+                    vals_BIN = vals_BIN.masked_fill(absent, float("nan"))
+
+            pred_probpose_eoks = None
+            if "probpose_eoks" in raw_out:
+                eoks_p = raw_out["probpose_eoks"].detach().float()
+                if eoks_p.ndim == 1:
+                    eoks_p = eoks_p.unsqueeze(-1)
+                pred_probpose_eoks = eoks_p.unsqueeze(1)
+
+            pred_chirality = None
+            if "chirality" in raw_out:
+                ch_p = raw_out["chirality"].detach().float()
+                if ch_p.ndim == 1:
+                    ch_p = ch_p.unsqueeze(-1)
+                pred_chirality = ch_p.unsqueeze(1)
+
+            outputs = Outputs(
+                pred_keypoints=peaks_BIN2,
+                pred_peak_values=vals_BIN,
+                pred_probpose=pred_probpose,
+                pred_probpose_eoks=pred_probpose_eoks,
+                pred_chirality=pred_chirality,
+                preprocess_info=info,
+            )
+            if self.postprocess_config.return_confmaps and confmaps is not None:
+                outputs = attrs.evolve(outputs, pred_confmaps=confmaps.detach())
+            return outputs
+
         confmaps = self._extract_confmaps(raw_out)
         if isinstance(raw_out, dict) and "ImCorrCoords" in raw_out:
             # ImCorrCoords are already refined in model-input crop pixel units

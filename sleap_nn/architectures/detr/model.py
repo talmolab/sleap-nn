@@ -38,9 +38,11 @@ tensor (padding included), which is what sleap-nn's data pipeline produces;
 HF's mask-free path (all-valid mask) is the same computation.
 """
 
+import contextlib
 import copy
 import itertools
 import math
+import threading
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -65,6 +67,25 @@ PROPOSAL_WH = 0.05
 #: Proposals with any coordinate outside ``(PROPOSAL_MIN, 1 - PROPOSAL_MIN)`` are
 #: invalid (never selected), as in Deformable DETR.
 PROPOSAL_MIN = 0.01
+
+_DETR_QUERY_FEATURES_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def detr_query_features_context(enabled: bool = True):
+    """Enable/disable returning final decoder query features ``pred_query_features``.
+
+    Off by default so standard training and inference incur zero extra output
+    overhead. Used by :class:`~sleap_nn.export.wrappers.bbox.BBoxONNXWrapper`
+    (``--export-query-features``) and :class:`~sleap_nn.inference.layers.bbox.BBoxLayer`
+    (``PostprocessConfig.return_features=True``).
+    """
+    previous = getattr(_DETR_QUERY_FEATURES_LOCAL, "enabled", False)
+    _DETR_QUERY_FEATURES_LOCAL.enabled = bool(enabled)
+    try:
+        yield
+    finally:
+        _DETR_QUERY_FEATURES_LOCAL.enabled = previous
 
 
 def token_proposals(
@@ -766,6 +787,10 @@ class BBoxDetrHead(nn.Module):
             for layer, p, v in zip(out["aux_outputs"], points[:-1], vis[:-1]):
                 layer["pred_keypoints"], layer["pred_keypoint_logits"] = p, v
             out["pred_keypoints"], out["pred_keypoint_logits"] = points[-1], vis[-1]
+        if getattr(_DETR_QUERY_FEATURES_LOCAL, "enabled", False) or getattr(
+            self, "return_query_features", False
+        ):
+            out["pred_query_features"] = hidden[-1]
         if self.training and self.dn_enabled and targets is not None:
             out["dn_outputs"] = self._denoising_outputs(
                 targets, memory, memory_map, spatial_shapes

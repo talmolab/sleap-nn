@@ -205,11 +205,20 @@ def test_cli_and_metadata(tmp_path, minimal_instance_centered_instance_ckpt):
         "peak_graph"
     ]["outputs"] == ["peaks_px", "peak_vals", "probpose"]
 
-    # The runtime refuses the bundle up front instead of failing on its outputs.
+    # Native Predictor.from_export_dir runs the refined-peaks graph directly.
+    from sleap_nn.inference.layers.centered_instance import CenteredInstanceLayer
     from sleap_nn.inference.predictor import Predictor
 
-    with pytest.raises(ValueError, match="refined-peaks graph"):
-        Predictor.from_export_dir(tmp_path / "out", device="cpu")
+    pred = Predictor.from_export_dir(
+        tmp_path / "out", device="cpu", probpose_threshold=0.25
+    )
+    assert isinstance(pred.layer, CenteredInstanceLayer)
+    assert pred.layer.postprocess_config.probpose_threshold == pytest.approx(0.25)
+    crops = np.zeros((2, 1, 96, 96), dtype=np.uint8)
+    outs = pred.predict(crops, make_labels=False)
+    assert len(outs) == 1
+    assert outs[0].pred_keypoints.shape == (2, 1, k, 2)
+    assert outs[0].pred_probpose.shape == (2, 1, k, 3)
 
     # Off by default: the standard graph, unchanged.
     shutil.rmtree(tmp_path / "out")

@@ -112,7 +112,14 @@ class BBoxLayer(InferenceLayer):
                     bool(torch.all(scales_t == 1.0)) if not scales_t.is_cuda else False
                 ),
             )
-        raw = self.backend(x)
+        want_features = bool(getattr(self.postprocess_config, "return_features", False))
+        if want_features:
+            from sleap_nn.architectures.detr.model import detr_query_features_context
+
+            with detr_query_features_context(True):
+                raw = self.backend(x)
+        else:
+            raw = self.backend(x)
         return self.postprocess(raw, info)
 
     def postprocess(self, raw_out: dict, info: PreprocInfo) -> Outputs:
@@ -128,28 +135,42 @@ class BBoxLayer(InferenceLayer):
             by descending score). With keypoints (experimental ``bbox_detr``
             branch), also ``pred_keypoints (B, K, N, 2)``, ``pred_peak_values
             (B, K, N)`` (visibility probabilities) and ``instance_scores (B, K)``
-            (the box scores), slot for slot with the boxes.
+            (the box scores), slot for slot with the boxes. When
+            ``postprocess_config.return_features=True`` and ``pred_query_features``
+            is present, also ``pred_query_features (B, K, D)``.
         """
-        points = point_scores = None
+        points = point_scores = query_features = None
         vis_beta = getattr(self.postprocess_config, "bbox_vis_beta", None)
+        want_features = (
+            bool(getattr(self.postprocess_config, "return_features", False))
+            and "pred_query_features" in raw_out
+        )
         if getattr(self.decoder, "num_keypoints", 0) and "pred_keypoints" in raw_out:
-            boxes, scores, classes, points, point_scores = (
-                self.decoder.decode_keypoints(
-                    raw_out,
-                    img_hw=tuple(info.processed_size),
-                    score_threshold=self.postprocess_config.peak_threshold,
-                    max_detections=self.postprocess_config.max_instances,
-                    bbox_vis_beta=vis_beta,
-                )
-            )
-        else:
-            boxes, scores, classes = self.decoder(
+            decoded = self.decoder.decode_keypoints(
                 raw_out,
                 img_hw=tuple(info.processed_size),
                 score_threshold=self.postprocess_config.peak_threshold,
                 max_detections=self.postprocess_config.max_instances,
                 bbox_vis_beta=vis_beta,
+                return_query_features=want_features,
             )
+            if want_features:
+                boxes, scores, classes, points, point_scores, query_features = decoded
+            else:
+                boxes, scores, classes, points, point_scores = decoded
+        else:
+            decoded = self.decoder(
+                raw_out,
+                img_hw=tuple(info.processed_size),
+                score_threshold=self.postprocess_config.peak_threshold,
+                max_detections=self.postprocess_config.max_instances,
+                bbox_vis_beta=vis_beta,
+                return_query_features=want_features,
+            )
+            if want_features:
+                boxes, scores, classes, query_features = decoded
+            else:
+                boxes, scores, classes = decoded
         # Coord ladder on the two corners: model input -> original image.
         corners = boxes.reshape(boxes.shape[0], -1, 2)
         corners = undo_input_scale(corners, info.input_scale)
@@ -161,19 +182,39 @@ class BBoxLayer(InferenceLayer):
             info.original_size if info.original_sizes is None else info.original_sizes
         )
         boxes, scores, classes = clip_boxes_to_frame(boxes, scores, classes, frame_hw)
+        if query_features is not None:
+            query_features = query_features.masked_fill(
+                ~torch.isfinite(scores)[..., None], float("nan")
+            ).detach()
         if points is not None:
             return self._with_keypoints(
-                boxes, scores, classes, points, point_scores, info, frame_hw
+                boxes,
+                scores,
+                classes,
+                points,
+                point_scores,
+                info,
+                frame_hw,
+                query_features=query_features,
             )
         return Outputs(
             pred_bboxes=boxes.detach(),
             pred_bbox_scores=scores.detach(),
             pred_bbox_classes=classes.detach(),
+            pred_query_features=query_features,
             preprocess_info=info,
         )
 
     def _with_keypoints(
-        self, boxes, scores, classes, points, point_scores, info, frame_hw
+        self,
+        boxes,
+        scores,
+        classes,
+        points,
+        point_scores,
+        info,
+        frame_hw,
+        query_features=None,
     ) -> Outputs:
         """``Outputs`` of a keypoint ``bbox_detr``: points mapped to the frame.
 
@@ -206,6 +247,7 @@ class BBoxLayer(InferenceLayer):
             pred_bbox_classes=classes.detach(),
             pred_bbox_keypoints=points.detach(),
             pred_bbox_keypoint_vis=point_scores.detach(),
+            pred_query_features=query_features,
             preprocess_info=info,
         )
 
@@ -381,7 +423,7 @@ class BBoxStageLayer(BBoxLayer):
             ``pred_bbox_classes (B, K)`` in original-image pixels; empty slots are
             NaN (class ``-1``).
         """
-        bbox_keypoints = bbox_keypoint_vis = None
+        bbox_keypoints = bbox_keypoint_vis = query_features = None
         if self.use_given_boxes:
             boxes, scores, classes = self._given_boxes(image, boxes, box_scores)
         elif self.use_gt_boxes:
@@ -408,6 +450,7 @@ class BBoxStageLayer(BBoxLayer):
             classes = out.pred_bbox_classes
             bbox_keypoints = out.pred_bbox_keypoints
             bbox_keypoint_vis = out.pred_bbox_keypoint_vis
+            query_features = out.pred_query_features
         centers = torch.stack(
             [(boxes[..., 0] + boxes[..., 2]) / 2, (boxes[..., 1] + boxes[..., 3]) / 2],
             dim=-1,
@@ -420,6 +463,7 @@ class BBoxStageLayer(BBoxLayer):
             pred_bbox_classes=classes,
             pred_bbox_keypoints=bbox_keypoints,
             pred_bbox_keypoint_vis=bbox_keypoint_vis,
+            pred_query_features=query_features,
         )
 
     def _given_boxes(

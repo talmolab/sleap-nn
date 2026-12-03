@@ -77,14 +77,19 @@ class ExportMetadata:
     max_height: Optional[int] = None
     max_width: Optional[int] = None
 
-    # Spatial prompt conditioning (optional, 2-input network-only pose exports)
+    # Spatial prompt conditioning (optional, 2-input pose exports)
     prompt_channels: Optional[int] = None
     prompt_sigma: Optional[float] = None
     prompt_vis_power: Optional[float] = None
+    prompt_symmetrize_pairs: Optional[List[Tuple[int, int]]] = None
+    oriented_crop_zero_target_prompt_on_fallback: Optional[bool] = None
 
-    # Experimental refined-peaks centered-instance graph
-    # (`--peak-refinement window_soft_argmax`): refinement, window, beta, output
-    # stride, input / output names and layout, and that no threshold is applied.
+    # View-factored chirality bilateral channel permutation (post-graph swap)
+    chirality_flip_idx: Optional[List[int]] = None
+
+    # Refined-peaks centered-instance graph (`--peak-refinement window_soft_argmax`):
+    # refinement, window, beta, output stride, input/output names, auxiliary heads,
+    # and that no threshold is applied in-graph.
     peak_graph: Optional[Dict[str, Any]] = None
 
     # Training config reference
@@ -97,6 +102,12 @@ class ExportMetadata:
         data["edge_inds"] = [list(pair) for pair in self.edge_inds]
         if self.crop_size is not None:
             data["crop_size"] = list(self.crop_size)
+        if self.prompt_symmetrize_pairs is not None:
+            data["prompt_symmetrize_pairs"] = [
+                list(pair) for pair in self.prompt_symmetrize_pairs
+            ]
+        if self.chirality_flip_idx is not None:
+            data["chirality_flip_idx"] = [int(i) for i in self.chirality_flip_idx]
         return data
 
     @classmethod
@@ -106,6 +117,15 @@ class ExportMetadata:
         crop_size = data.get("crop_size")
         if crop_size is not None:
             crop_size = tuple(crop_size)
+        sym_pairs = data.get("prompt_symmetrize_pairs")
+        if sym_pairs is not None:
+            sym_pairs = [(int(pair[0]), int(pair[1])) for pair in sym_pairs]
+        zero_target = data.get("oriented_crop_zero_target_prompt_on_fallback")
+        if zero_target is not None:
+            zero_target = bool(zero_target)
+        flip_idx = data.get("chirality_flip_idx")
+        if flip_idx is not None:
+            flip_idx = [int(i) for i in flip_idx]
         return cls(
             sleap_nn_version=data.get("sleap_nn_version", ""),
             export_timestamp=data.get("export_timestamp", ""),
@@ -143,6 +163,9 @@ class ExportMetadata:
             prompt_channels=data.get("prompt_channels"),
             prompt_sigma=data.get("prompt_sigma"),
             prompt_vis_power=data.get("prompt_vis_power"),
+            prompt_symmetrize_pairs=sym_pairs,
+            oriented_crop_zero_target_prompt_on_fallback=zero_target,
+            chirality_flip_idx=flip_idx,
             peak_graph=data.get("peak_graph"),
             centroid_method=data.get("centroid_method"),
             training_config_embedded=bool(data.get("training_config_embedded", False)),
@@ -216,6 +239,9 @@ def build_base_metadata(
     prompt_channels: Optional[int] = None,
     prompt_sigma: Optional[float] = None,
     prompt_vis_power: Optional[float] = None,
+    prompt_symmetrize_pairs: Optional[List[Tuple[int, int]]] = None,
+    oriented_crop_zero_target_prompt_on_fallback: Optional[bool] = None,
+    chirality_flip_idx: Optional[List[int]] = None,
     peak_graph: Optional[Dict[str, Any]] = None,
 ) -> ExportMetadata:
     """Create an ExportMetadata instance with standard defaults."""
@@ -256,6 +282,11 @@ def build_base_metadata(
         prompt_channels=prompt_channels,
         prompt_sigma=prompt_sigma,
         prompt_vis_power=prompt_vis_power,
+        prompt_symmetrize_pairs=prompt_symmetrize_pairs,
+        oriented_crop_zero_target_prompt_on_fallback=(
+            oriented_crop_zero_target_prompt_on_fallback
+        ),
+        chirality_flip_idx=chirality_flip_idx,
         peak_graph=peak_graph,
         centroid_method=centroid_method,
         training_config_embedded=training_config_embedded,

@@ -140,6 +140,7 @@ class PostprocessConfig:
     return_paf_graph: bool = False
     return_class_maps: bool = False
     return_class_vectors: bool = False
+    return_features: bool = False
 
     def __attrs_post_init__(self) -> None:
         """Validate chirality and Pose-NMS configuration knobs."""

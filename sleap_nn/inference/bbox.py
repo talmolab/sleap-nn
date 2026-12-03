@@ -356,7 +356,9 @@ def decode_set(
     iou_threshold: Optional[float] = None,
     pred_keypoint_logits: Optional[torch.Tensor] = None,
     bbox_vis_beta: float = 0.0,
-) -> _Decoded:
+    pred_query_features: Optional[torch.Tensor] = None,
+    return_query_features: bool = False,
+) -> Tuple[Optional[torch.Tensor], ...]:
     """Decode DETR set predictions into boxes (RF-DETR's ``PostProcess``).
 
     Scores are the sigmoid of every (query, real class) logit; the extra last logit
@@ -382,9 +384,14 @@ def decode_set(
         bbox_vis_beta: Exponent for multiplicative visibility rescoring
             ``p_det * (mean_kpt_vis ** bbox_vis_beta)``. ``0.0`` (default) keeps
             the raw detection probabilities unchanged.
+        pred_query_features: Optional ``(B, Q, D)`` final decoder query features.
+        return_query_features: When ``True``, append slot-aligned query features
+            ``(B, M, D)`` (or ``None`` if ``pred_query_features`` is ``None``)
+            to the returned tuple.
 
     Returns:
-        Padded ``(boxes, scores, classes)`` in input pixels.
+        Padded ``(boxes, scores, classes)`` in input pixels, or
+        ``(boxes, scores, classes, query_features)`` when ``return_query_features=True``.
     """
     vis_beta = float(bbox_vis_beta)
     if vis_beta < 0.0:
@@ -397,7 +404,8 @@ def decode_set(
     k = min(int(num_select), q * c)
     scores, inds = probs.reshape(b, -1).topk(k, dim=1)
     classes = inds % c
-    boxes = _set_boxes(pred_boxes, inds // c, img_hw)
+    queries = inds // c
+    boxes = _set_boxes(pred_boxes, queries, img_hw)
     sel, sel_valid = _select_set_detections_batched(
         boxes,
         scores,
@@ -409,11 +417,19 @@ def decode_set(
         img_hw=img_hw,
     )
     m = int(max_detections)
-    return (
-        _gather_padded_batched(boxes, sel, sel_valid, m, float("nan")),
-        _gather_padded_batched(scores, sel, sel_valid, m, float("nan")),
-        _gather_padded_batched(classes, sel, sel_valid, m, -1),
-    )
+    out_boxes = _gather_padded_batched(boxes, sel, sel_valid, m, float("nan"))
+    out_scores = _gather_padded_batched(scores, sel, sel_valid, m, float("nan"))
+    out_classes = _gather_padded_batched(classes, sel, sel_valid, m, -1)
+    if not return_query_features:
+        return out_boxes, out_scores, out_classes
+    out_feats = None
+    if pred_query_features is not None:
+        dim = pred_query_features.shape[-1]
+        feats = pred_query_features.float().gather(
+            1, queries[..., None].expand(b, k, dim)
+        )
+        out_feats = _gather_padded_batched(feats, sel, sel_valid, m, float("nan"))
+    return out_boxes, out_scores, out_classes, out_feats
 
 
 def decode_set_keypoints(
@@ -428,7 +444,9 @@ def decode_set_keypoints(
     iou_threshold: Optional[float] = None,
     visibility_threshold: float = 0.5,
     bbox_vis_beta: float = 0.0,
-) -> Tuple[torch.Tensor, ...]:
+    pred_query_features: Optional[torch.Tensor] = None,
+    return_query_features: bool = False,
+) -> Tuple[Optional[torch.Tensor], ...]:
     """Decode a keypoint ``bbox_detr``'s set predictions: one detection per query.
 
     Unlike :func:`decode_set`, a query yields at most one detection, of its
@@ -454,12 +472,16 @@ def decode_set_keypoints(
         bbox_vis_beta: Exponent for multiplicative visibility rescoring
             ``p_det * (mean_kpt_vis ** bbox_vis_beta)``. ``0.0`` (default)
             leaves raw detection probabilities unchanged.
+        pred_query_features: Optional ``(B, Q, D)`` final decoder query features.
+        return_query_features: When ``True``, append slot-aligned query features
+            ``(B, M, D)`` (or ``None`` if ``pred_query_features`` is ``None``)
+            to the returned tuple.
 
     Returns:
         ``(boxes, scores, classes, points, point_scores)``: as
         :func:`decode_set`, plus ``points (B, M, K, 2)`` in input pixels and
         ``point_scores (B, M, K)`` (visibility probabilities), NaN in unused
-        slots.
+        slots; appends ``query_features (B, M, D)`` when ``return_query_features=True``.
     """
     vis_beta = float(bbox_vis_beta)
     if vis_beta < 0.0:
@@ -496,13 +518,21 @@ def decode_set_keypoints(
         img_hw=img_hw,
     )
     m = int(max_detections)
-    return (
-        _gather_padded_batched(boxes, sel, sel_valid, m, float("nan")),
-        _gather_padded_batched(scores, sel, sel_valid, m, float("nan")),
-        _gather_padded_batched(classes, sel, sel_valid, m, -1),
-        _gather_padded_batched(points, sel, sel_valid, m, float("nan")),
-        _gather_padded_batched(vis, sel, sel_valid, m, float("nan")),
-    )
+    out_boxes = _gather_padded_batched(boxes, sel, sel_valid, m, float("nan"))
+    out_scores = _gather_padded_batched(scores, sel, sel_valid, m, float("nan"))
+    out_classes = _gather_padded_batched(classes, sel, sel_valid, m, -1)
+    out_points = _gather_padded_batched(points, sel, sel_valid, m, float("nan"))
+    out_vis = _gather_padded_batched(vis, sel, sel_valid, m, float("nan"))
+    if not return_query_features:
+        return out_boxes, out_scores, out_classes, out_points, out_vis
+    out_feats = None
+    if pred_query_features is not None:
+        dim = pred_query_features.shape[-1]
+        feats = pred_query_features.float().gather(
+            1, queries[..., None].expand(b, k, dim)
+        )
+        out_feats = _gather_padded_batched(feats, sel, sel_valid, m, float("nan"))
+    return out_boxes, out_scores, out_classes, out_points, out_vis, out_feats
 
 
 class BBoxDecoder:
@@ -619,12 +649,14 @@ class BBoxDecoder:
         score_threshold: Optional[float] = None,
         max_detections: Optional[int] = None,
         bbox_vis_beta: Optional[float] = None,
-    ) -> Tuple[torch.Tensor, ...]:
+        return_query_features: bool = False,
+    ) -> Tuple[Optional[torch.Tensor], ...]:
         """Decode a keypoint ``bbox_detr``'s outputs: boxes and their keypoints.
 
         Returns:
             ``(boxes, scores, classes, points, point_scores)`` in model-input
-            pixels (:func:`decode_set_keypoints`).
+            pixels (:func:`decode_set_keypoints`), appending ``query_features``
+            when ``return_query_features=True``.
         """
         thr = self.score_threshold if score_threshold is None else score_threshold
         k = self.max_detections if max_detections is None else int(max_detections)
@@ -641,6 +673,8 @@ class BBoxDecoder:
             iou_threshold=self.iou_threshold,
             visibility_threshold=self.visibility_threshold,
             bbox_vis_beta=vis_beta,
+            pred_query_features=outputs.get("pred_query_features"),
+            return_query_features=return_query_features,
         )
 
     def __call__(
@@ -650,7 +684,8 @@ class BBoxDecoder:
         score_threshold: Optional[float] = None,
         max_detections: Optional[int] = None,
         bbox_vis_beta: Optional[float] = None,
-    ) -> _Decoded:
+        return_query_features: bool = False,
+    ) -> Tuple[Optional[torch.Tensor], ...]:
         """Decode a batch of head outputs (probabilities for CenterNet's heatmap).
 
         Args:
@@ -658,20 +693,24 @@ class BBoxDecoder:
                 ``BBoxCenterHead`` as probabilities (the module ``forward`` applies
                 the sigmoid); SSD expects the raw ``SSDHead`` tensor; DETR expects
                 ``pred_logits`` and ``pred_boxes`` (plus optional
-                ``pred_keypoint_logits`` when ``bbox_vis_beta > 0``).
+                ``pred_keypoint_logits`` when ``bbox_vis_beta > 0`` and optional
+                ``pred_query_features`` when ``return_query_features=True``).
             img_hw: Model-input ``(H, W)``.
             score_threshold: Per-call override of the score threshold.
             max_detections: Per-call override of the detections kept per frame.
             bbox_vis_beta: Per-call override of the visibility rescoring exponent.
+            return_query_features: Append slot-aligned DETR query features (or
+                ``None`` for non-DETR / when absent) to the returned tuple.
 
         Returns:
-            Padded ``(boxes, scores, classes)`` in model-input pixels.
+            Padded ``(boxes, scores, classes)`` in model-input pixels, or
+            ``(boxes, scores, classes, query_features)`` when ``return_query_features=True``.
         """
         thr = self.score_threshold if score_threshold is None else score_threshold
         k = self.max_detections if max_detections is None else int(max_detections)
         vis_beta = self.bbox_vis_beta if bbox_vis_beta is None else float(bbox_vis_beta)
         if self.model_type == "bbox_centernet":
-            return decode_centernet(
+            res = decode_centernet(
                 outputs["BBoxCenterHead"],
                 outputs["BBoxSizeHead"],
                 outputs.get("BBoxOffsetHead"),
@@ -681,6 +720,7 @@ class BBoxDecoder:
                 iou_threshold=self.iou_threshold,
                 img_hw=img_hw,
             )
+            return (*res, None) if return_query_features else res
         if self.model_type == "bbox_detr":
             return decode_set(
                 outputs["pred_logits"],
@@ -692,8 +732,10 @@ class BBoxDecoder:
                 iou_threshold=self.iou_threshold,
                 pred_keypoint_logits=outputs.get("pred_keypoint_logits"),
                 bbox_vis_beta=vis_beta,
+                pred_query_features=outputs.get("pred_query_features"),
+                return_query_features=return_query_features,
             )
-        return decode_ssd(
+        res = decode_ssd(
             outputs["SSDHead"],
             self.anchor_encoder.anchors(img_hw),
             self.anchor_encoder.variances,
@@ -702,6 +744,7 @@ class BBoxDecoder:
             iou_threshold=self.iou_threshold,
             img_hw=img_hw,
         )
+        return (*res, None) if return_query_features else res
 
 
 class BBoxInferenceModel(L.LightningModule):
