@@ -105,11 +105,13 @@ loss = supervised_weight * supervised + r(t) * (
   and `decay: none` keeps `r(t) = 1.0`. Default is `linear` with `min_weight: 0.0`.
 
 `loss` and `train/loss` still log the **supervised** loss, so runs with and
-without distillation stay comparable. The distillation terms are logged as
-epoch means (and written to `training_log.csv` when active):
-`train/distill_heatmap`, `train/distill_feat`, `train/distill_weight` (`r(t)`),
-plus `train/distill_gram_loss`, `train/distill_probpose_loss`,
-`train/distill_eoks_loss`, and `train/distill_chirality_loss`. Validation is
+without distillation stay comparable. Distillation telemetry is logged as epoch
+means and written to `training_log.csv` under `train/distill_sup_loss`,
+`train/distill_heatmap_loss`, `train/distill_feat_loss`, and
+`train/distill_weight` (`r(t)`), plus `train/distill_gram_loss`,
+`train/distill_probpose_loss`, `train/distill_eoks_loss`, and
+`train/distill_chirality_loss` when active (Lightning also logs the short
+aliases `train/distill_heatmap` and `train/distill_feat`). Validation is
 unchanged (`val/loss` is the supervised loss).
 
 ### Stage 2

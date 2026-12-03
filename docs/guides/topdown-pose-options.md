@@ -59,10 +59,11 @@ model_config:
   instances overlapping the crop (box IoU > 0.05, their element-wise maximum),
   doubling the channel count.
 - `prompt_symmetrize_pairs`: optional list of `[node_a, node_b]` pairs (by name
-  or index into `prompt_nodes` / `part_names`) whose rendered Gaussian channels
-  are replaced by their element-wise maximum (`torch.maximum`) on both target
-  and neighbour channels, preserving the exact channel count. Useful when left
-  and right stage-1 prompt keypoints should be treated symmetrically.
+  or index into `part_names`, matching entries in `prompt_nodes`) whose rendered
+  Gaussian channels are replaced by their element-wise maximum (`torch.maximum`)
+  on both target and neighbour channels, preserving the exact channel count.
+  Useful when left and right stage-1 prompt keypoints should be treated
+  symmetrically.
 - `model_config.backbone_config.pretrained.prompt_channels` must equal the number
   of channels drawn; a mismatch is an error at config load.
 - Training checks every `prompt_nodes` entry against the training files'
@@ -310,15 +311,17 @@ trainer_config:
     trace_enabled: true            # a training-only polyline head on the decoder features
     rspose_enabled: true           # ranking loss on the labelled channels
     fisher_split_enabled: true     # diagonal-Fisher subspace decorrelation + stability anchor
-    fisher_split_weight: 0.01
+    fisher_split_weight: 0.01      # defaults to 0.0; set > 0 alongside fisher_split_enabled: true
     fisher_split_blocks: 3         # final transformer blocks tracked
     fisher_split_ema: 0.95
 ```
 
 S2HAND, BLAPose and TRACE need `keypoint_chains`; BLAPose also needs `scale_pairs`
 (node pairs whose distance is the body scale). `DiagonalFisherBlockSplit`
-(`fisher_split_*`) applies channel subspace decorrelation and a last-block
-Fisher-weighted parameter stability anchor updated before each optimizer step.
+(`fisher_split_*`; `fisher_split_weight` defaults to `0.0`, so set a positive
+weight such as `0.01` alongside `fisher_split_enabled: true`) applies channel
+subspace decorrelation and a last-block Fisher-weighted parameter stability
+anchor updated before each optimizer step.
 The TRACE head, chain losses, and `DatasetResidualHead` below are all
 training-only: they are excluded from inference and stripped on safetensors
 export (`--format safetensors`), so checkpoints reload strictly (`strict=True`).

@@ -155,8 +155,8 @@ How the reduced precisions are built depends on the TensorRT version:
   `probpose_head/eoks_mlp/eoks_mlp.3`, `window_soft_argmax`, `/Sigmoid`,
   `imcorr_head`, `chirality_head`) so they remain strictly in fp32 (recorded in
   `model.trt.metadata.json` under `graph_casts.exclude_scopes` and
-  `fp32_nodes_in_scope["excluded scope"]`). Combined with `--fuse-bn` (on by
-  default), direct ViT decoders also contain zero `BatchNormalization` ops,
+  `graph_casts.fp32_nodes_in_scope["excluded scope"]`). Combined with `--fuse-bn`
+  (on by default), direct ViT decoders also contain zero `BatchNormalization` ops,
   avoiding unnecessary fp32 `Cast` boundaries.
 
 `model.onnx` itself stays fp32. On the strongly typed path the graph TensorRT parsed is

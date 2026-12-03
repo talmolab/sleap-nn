@@ -324,6 +324,6 @@ otherwise.
   tracing so exported direct ViT decoders emit zero `BatchNormalization` ops.
   Pass `--no-fuse-bn` to keep unfused BatchNorm layers.
 - **Safetensors export strips training-only auxiliary keys.** `sleap-nn export
-  --format safetensors` strips training-only `chain_losses.*`, `*.trace_head.*`,
-  and `*.dataset_residual_head.*` keys so checkpoints reload strictly
-  (`strict=True`).
+  --format safetensors` strips training-only `distiller.*`, `chain_losses.*`,
+  `*.trace_head.*`, and `*.dataset_residual_head.*` keys so checkpoints reload
+  strictly (`strict=True`).
