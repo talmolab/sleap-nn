@@ -691,9 +691,8 @@ def _attach_keypoint_crop_options(layer: TopDownLayer, cfg: Any, detector: Any) 
     )
     # Honor prompt/fallback metadata recorded in export_metadata.json when stage 2
     # is an exported network (e.g. RefinedPeaks TRT/ONNX).
-    stage2_model = getattr(
-        getattr(layer.centered_instance_layer, "backend", None), "model", None
-    )
+    stage2_layer = getattr(layer, "centered_instance_layer", None)
+    stage2_model = getattr(getattr(stage2_layer, "backend", None), "model", None)
     meta_sym_pairs = getattr(stage2_model, "prompt_symmetrize_pairs", None)
     if prompts is not None and meta_sym_pairs is not None:
         prompts = replace(
@@ -828,6 +827,12 @@ def _build_centered_instance_layer(
     is_refined_peaks = bool(
         getattr(instance_model.torch_model, "is_refined_peaks", False)
     )
+    if is_refined_peaks and getattr(instance_model, "flip_test", False):
+        raise ValueError(
+            "flip_test=True is not supported for refined-peaks exports "
+            "(--peak-refinement window_soft_argmax), which refine peaks in-graph. "
+            "Use a checkpoint or --network-only export for flip_test."
+        )
     return CenteredInstanceLayer(
         backend=TorchBackend(model=instance_model.torch_model, device=device),
         output_stride=instance_model.output_stride,
@@ -1366,7 +1371,7 @@ def _select_export_layer(
     device: str = "auto",
     bbox_vis_beta: Optional[float] = None,
     probpose_threshold: Optional[float] = None,
-    chirality_prior: str = "auto",
+    chirality_prior: Optional[str] = None,
     pose_nms_oks_threshold: Optional[float] = None,
     pose_nms_box_iou: Optional[float] = None,
     return_features: bool = False,
@@ -1419,7 +1424,7 @@ def _select_export_layer(
                     probpose_threshold=(
                         0.0 if probpose_threshold is None else float(probpose_threshold)
                     ),
-                    chirality_prior=chirality_prior,
+                    chirality_prior=chirality_prior or "auto",
                     pose_nms_oks_threshold=pose_nms_oks_threshold,
                     pose_nms_box_iou=(
                         0.60 if pose_nms_box_iou is None else float(pose_nms_box_iou)
@@ -2197,7 +2202,7 @@ class Predictor:
                 layer, loaded, model_types, device, boxes, box_score_threshold
             )
         resolved_chirality = _resolve_chirality_prior(
-            chirality_prior, chirality_view, default="auto"
+            chirality_prior, chirality_view, default=None
         )
         _apply_postprocess_knobs(
             layer,
@@ -2354,7 +2359,7 @@ class Predictor:
         from sleap_nn.export.metadata import ExportMetadata
 
         resolved_chirality = _resolve_chirality_prior(
-            chirality_prior, chirality_view, default="auto"
+            chirality_prior, chirality_view, default=None
         )
 
         if isinstance(export_dir, (list, tuple)):
@@ -2364,6 +2369,7 @@ class Predictor:
                 export_dir = export_dir[0]
             else:
                 dirs = [Path(d) for d in export_dir]
+                metas = []
                 for d in dirs:
                     mp = d / "export_metadata.json"
                     if not mp.exists():
@@ -2372,6 +2378,7 @@ class Predictor:
                             "Pass directories written by `sleap-nn export`."
                         )
                     _resolve_export_runtime(d, runtime, device)
+                    metas.append(ExportMetadata.load(mp))
                 resolved_dev = device
                 if str(resolved_dev) == "auto":
                     resolved_dev = (
@@ -2379,6 +2386,106 @@ class Predictor:
                         if torch.cuda.is_available()
                         else "mps" if torch.backends.mps.is_available() else "cpu"
                     )
+                if len(dirs) == 2 and {m.model_type for m in metas} == {
+                    "centroid",
+                    "centered_instance",
+                }:
+                    if metas[0].model_type == "centroid":
+                        c_dir, c_meta = dirs[0], metas[0]
+                        p_dir, p_meta = dirs[1], metas[1]
+                    else:
+                        c_dir, c_meta = dirs[1], metas[1]
+                        p_dir, p_meta = dirs[0], metas[0]
+                    if getattr(p_meta, "peak_graph", None) is not None:
+                        c_rt, c_path = _resolve_export_runtime(c_dir, runtime, device)
+                        c_backend = _build_export_backend(c_rt, c_path, device)
+                        centroid_layer = _select_export_layer(
+                            metadata=c_meta,
+                            backend=c_backend,
+                            return_confmaps=False,
+                            max_instances=max_instances,
+                            peak_conf_threshold=peak_conf_threshold,
+                            export_dir=c_dir,
+                            runtime=c_rt,
+                            device=device,
+                        )
+                        p_rt, p_path = _resolve_export_runtime(p_dir, runtime, device)
+                        p_backend = _build_export_backend(p_rt, p_path, device)
+                        resolved_pose_thr = (
+                            peak_conf_threshold
+                            if peak_conf_threshold is not None
+                            else (
+                                p_meta.peak_threshold
+                                if getattr(p_meta, "peak_threshold", None) is not None
+                                else 0.2
+                            )
+                        )
+                        pose_layer = _select_export_layer(
+                            metadata=p_meta,
+                            backend=p_backend,
+                            return_confmaps=return_confmaps,
+                            max_instances=max_instances,
+                            peak_conf_threshold=resolved_pose_thr,
+                            export_dir=p_dir,
+                            runtime=p_rt,
+                            device=device,
+                            probpose_threshold=probpose_threshold,
+                            chirality_prior=resolved_chirality,
+                            pose_nms_oks_threshold=pose_nms_oks_threshold,
+                            pose_nms_box_iou=pose_nms_box_iou,
+                        )
+                        raw_crop = getattr(p_meta, "crop_size", None)
+                        if raw_crop is None:
+                            cfg_p = p_dir / "training_config.yaml"
+                            if cfg_p.exists():
+                                from omegaconf import OmegaConf
+
+                                from sleap_nn.config.utils import load_saved_config
+
+                                raw_crop = OmegaConf.select(
+                                    load_saved_config(cfg_p),
+                                    "data_config.preprocessing.crop_size",
+                                    default=None,
+                                )
+                        if raw_crop is None:
+                            raise ValueError(
+                                f"Cannot compose top-down export: {p_dir} has no "
+                                "crop_size in export_metadata.json or training_config.yaml."
+                            )
+                        if isinstance(raw_crop, int):
+                            crop_hw = (int(raw_crop), int(raw_crop))
+                        else:
+                            crop_hw = (int(raw_crop[0]), int(raw_crop[1]))
+                        crop_max_hw = (
+                            (p_meta.max_height, p_meta.max_width)
+                            if (
+                                getattr(p_meta, "max_height", None) is not None
+                                or getattr(p_meta, "max_width", None) is not None
+                            )
+                            else None
+                        )
+                        layer = TopDownLayer(
+                            centroid_layer=centroid_layer,
+                            centered_instance_layer=pose_layer,
+                            crop_size=crop_hw,
+                            crop_max_hw=crop_max_hw,
+                            chirality_prior=resolved_chirality,
+                        )
+                        skeleton = _skeleton_from_export(p_dir, p_meta)
+                        pair_kwargs: dict = {
+                            "layer": layer,
+                            "skeleton": skeleton,
+                            "batch_size": batch_size,
+                            "paf_workers": paf_workers,
+                            "model_paths": [str(d) for d in dirs],
+                            "device": resolved_dev,
+                            "emit_centroid": emit_centroid,
+                        }
+                        if filter_config is not None:
+                            pair_kwargs["filter_config"] = filter_config
+                        if tracker_config is not None:
+                            pair_kwargs["tracker_config"] = tracker_config
+                        return cls(**pair_kwargs)
                 from sleap_nn.inference.exported_network import FORCE_EXPORT_NETWORK
 
                 _force_token = FORCE_EXPORT_NETWORK.set(True)
@@ -4301,6 +4408,8 @@ class Predictor:
         is_topdown = isinstance(self.layer, TopDownLayer)
 
         def _copy_with_overrides(target: Any) -> Any:
+            if not hasattr(target, "postprocess_config"):
+                return target
             old_cfg = target.postprocess_config
             overrides: dict = {}
 

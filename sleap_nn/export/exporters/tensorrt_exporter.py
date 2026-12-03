@@ -407,18 +407,31 @@ def export_to_tensorrt(
 
     B, C, H, W = input_shape
 
+    if opt_batch_size is not None:
+        opt_batch_size = int(opt_batch_size)
+        if opt_batch_size < 1:
+            raise ValueError(f"opt_batch_size must be >= 1, got {opt_batch_size}.")
     if min_shape is None:
         min_shape = (1, C, H // 2, W // 2)
     if opt_shape is None:
         if opt_batch_size is not None:
-            opt_shape = (int(opt_batch_size), C, H, W)
+            opt_shape = (opt_batch_size, C, H, W)
         else:
             opt_shape = input_shape
+    elif opt_batch_size is not None and int(opt_shape[0]) != opt_batch_size:
+        raise ValueError(
+            f"Conflicting opt_shape[0]={opt_shape[0]} and "
+            f"opt_batch_size={opt_batch_size}; they must match."
+        )
     if max_shape is None:
-        max_b = max(min(16, B * 4), opt_shape[0])
+        max_b = max(min(16, B * 4), int(opt_shape[0]))
         max_shape = (max_b, C, H * 2, W * 2)
-    if opt_batch_size is not None:
-        info["opt_batch_size"] = int(opt_batch_size)
+    if not (int(min_shape[0]) <= int(opt_shape[0]) <= int(max_shape[0])):
+        raise ValueError(
+            f"TensorRT batch profile must satisfy min <= opt <= max, got "
+            f"min={min_shape[0]}, opt={opt_shape[0]}, max={max_shape[0]}."
+        )
+    info["opt_batch_size"] = int(opt_shape[0])
     if static_hw is None:
         static_hw = has_rope(model)
     if method == "jit" and static_hw:

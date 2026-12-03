@@ -755,12 +755,19 @@ def _build_predictor(
                 f"memory_format={memory_format!r} is ignored for an exported "
                 "model directory; it applies to trained checkpoints only."
             )
-        if _is_box_detector_export(export_dir) or isinstance(export_dir, (list, tuple)):
-            # A lone exported box detector (or 2-stage export pair) decodes on the
-            # host: score and NMS thresholds apply.
+        if (
+            _is_box_detector_export(export_dir)
+            or _is_refined_peaks_export(export_dir)
+            or isinstance(export_dir, (list, tuple))
+        ):
+            # A lone exported box detector, refined-peaks pose graph, or 2-stage
+            # export pair applies score / peak thresholds on the host.
             if peak_threshold is not None:
                 build_kwargs["peak_conf_threshold"] = peak_threshold
-            if bbox_nms_iou is not None:
+            if (
+                _is_box_detector_export(export_dir)
+                or isinstance(export_dir, (list, tuple))
+            ) and bbox_nms_iou is not None:
                 build_kwargs["bbox_nms_iou"] = bbox_nms_iou
         if bbox_vis_beta is not None:
             build_kwargs["bbox_vis_beta"] = bbox_vis_beta
@@ -1594,5 +1601,19 @@ def _is_box_detector_export(export_dir) -> bool:
     meta = Path(export_dir) / "export_metadata.json"
     try:
         return json.loads(meta.read_text()).get("model_type") in _NETWORK_ONLY_TYPES
+    except (OSError, ValueError):
+        return False
+
+
+def _is_refined_peaks_export(export_dir) -> bool:
+    """Whether ``export_dir`` holds a refined-peaks pose export (peak_graph set)."""
+    import json
+    from pathlib import Path
+
+    if isinstance(export_dir, (list, tuple)):
+        return False
+    meta = Path(export_dir) / "export_metadata.json"
+    try:
+        return json.loads(meta.read_text()).get("peak_graph") is not None
     except (OSError, ValueError):
         return False

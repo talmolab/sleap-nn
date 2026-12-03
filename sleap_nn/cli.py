@@ -3567,7 +3567,11 @@ def _run_in_memory_new_flow(
         "bbox_nms_iou": kwargs.get("bbox_nms_iou"),
         "bbox_vis_beta": kwargs.get("bbox_vis_beta"),
         "probpose_threshold": kwargs.get("probpose_threshold"),
-        "chirality_view": (kwargs.get("chirality_view") or "auto").lower(),
+        "chirality_view": (
+            kwargs["chirality_view"].lower()
+            if kwargs.get("chirality_view") is not None
+            else None
+        ),
         "pose_nms_oks_threshold": kwargs.get("pose_nms_oks_threshold"),
         "pose_nms_box_iou": kwargs.get("pose_nms_box_iou"),
         "flip_test": kwargs.get("flip_test", False),
@@ -4130,7 +4134,11 @@ def _run_stream_to_file(
         "bbox_nms_iou": kwargs.get("bbox_nms_iou"),
         "bbox_vis_beta": kwargs.get("bbox_vis_beta"),
         "probpose_threshold": kwargs.get("probpose_threshold"),
-        "chirality_view": (kwargs.get("chirality_view") or "auto").lower(),
+        "chirality_view": (
+            kwargs["chirality_view"].lower()
+            if kwargs.get("chirality_view") is not None
+            else None
+        ),
         "pose_nms_oks_threshold": kwargs.get("pose_nms_oks_threshold"),
         "pose_nms_box_iou": kwargs.get("pose_nms_box_iou"),
         "flip_test": kwargs.get("flip_test", False),
@@ -4549,9 +4557,9 @@ def _common_inference_options(f):
             "--chirality-view",
             "chirality_view",
             type=click.Choice(["auto", "positive", "negative"], case_sensitive=False),
-            default="auto",
+            default=None,
             help="Handedness prior for view-factored chirality models: 'auto' "
-            "(use predicted chirality), 'positive', or 'negative'.",
+            "(use predicted chirality), 'positive', or 'negative'. Default: 'auto'.",
         ),
         click.option(
             "--pose_nms_oks_threshold",

@@ -1095,3 +1095,268 @@ def test_build_predictor_forwards_five_flags_to_postprocess_config(
         == pytest.approx(0.45)
     )
     assert pred.layer.chirality_prior == "positive"
+
+    # Omitting chirality_prior / chirality_view keeps TopDownLayer.chirality_prior as None
+    # (no extra kwarg injected into stage 2), while CenteredInstanceLayer defaults to "auto".
+    pred_default = Predictor.from_model_paths(
+        [str(minimal_instance_centered_instance_ckpt)], device="cpu"
+    )
+    assert pred_default.layer.chirality_prior is None
+    assert (
+        pred_default.layer.centered_instance_layer.postprocess_config.chirality_prior
+        == "auto"
+    )
+
+
+def test_predict_cli_chirality_view_omitted_defaults_to_none(
+    tmp_path, monkeypatch, minimal_instance, minimal_instance_centered_instance_ckpt
+):
+    """Omitting --chirality-view / --chirality_view forwards None instead of 'auto'."""
+    import sleap_io as sio
+
+    import sleap_nn.inference.run as run_mod
+    from sleap_nn.cli import cli
+
+    captured = {}
+
+    def fake_predict(source, **kwargs):
+        captured.update(kwargs)
+        return sio.Labels()
+
+    monkeypatch.setattr(run_mod, "predict", fake_predict)
+    res = CliRunner().invoke(
+        cli,
+        [
+            "predict",
+            "--data_path",
+            str(minimal_instance),
+            "--model_paths",
+            str(minimal_instance_centered_instance_ckpt),
+            "--device",
+            "cpu",
+            "-o",
+            str(tmp_path / "out_default.slp"),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured["chirality_view"] is None
+
+
+def test_export_to_tensorrt_opt_batch_size_validation(monkeypatch, tmp_path):
+    """export_to_tensorrt validates opt_batch_size >= 1, min <= opt <= max, and
+    opt_shape/opt_batch_size agreement."""
+    import importlib.machinery
+    import sys
+
+    import sleap_nn.export.exporters.tensorrt_exporter as trt_mod
+
+    fake_trt = types.ModuleType("tensorrt")
+    fake_trt.__spec__ = importlib.machinery.ModuleSpec("tensorrt", None)
+    fake_trt.__version__ = "11.5.0"
+    fake_trt.BuilderFlag = types.SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
+
+    def fake_export_onnx(model, save_path, *args, **kwargs):
+        return save_path
+
+    monkeypatch.setattr(trt_mod, "_export_tensorrt_onnx", fake_export_onnx)
+    tiny = torch.nn.Conv2d(3, 2, 1)
+
+    for bad_opt in (0, -3):
+        with pytest.raises(ValueError, match="opt_batch_size must be >= 1"):
+            export_to_tensorrt(
+                tiny,
+                tmp_path / "bad.trt",
+                input_shape=(1, 3, 32, 32),
+                precision="fp16",
+                opt_batch_size=bad_opt,
+                fp32_islands=None,
+                verbose=False,
+            )
+
+    with pytest.raises(ValueError, match="min <= opt <= max"):
+        export_to_tensorrt(
+            tiny,
+            tmp_path / "bad_hi.trt",
+            input_shape=(1, 3, 32, 32),
+            precision="fp16",
+            min_shape=(1, 3, 32, 32),
+            max_shape=(8, 3, 32, 32),
+            opt_batch_size=16,
+            fp32_islands=None,
+            verbose=False,
+        )
+
+    with pytest.raises(ValueError, match="min <= opt <= max"):
+        export_to_tensorrt(
+            tiny,
+            tmp_path / "bad_lo.trt",
+            input_shape=(1, 3, 32, 32),
+            precision="fp16",
+            min_shape=(4, 3, 32, 32),
+            max_shape=(16, 3, 32, 32),
+            opt_batch_size=2,
+            fp32_islands=None,
+            verbose=False,
+        )
+
+    with pytest.raises(ValueError, match="Conflicting opt_shape"):
+        export_to_tensorrt(
+            tiny,
+            tmp_path / "bad_conflict.trt",
+            input_shape=(1, 3, 32, 32),
+            precision="fp16",
+            opt_shape=(4, 3, 32, 32),
+            max_shape=(16, 3, 32, 32),
+            opt_batch_size=8,
+            fp32_islands=None,
+            verbose=False,
+        )
+
+    info_matching: dict = {}
+    export_to_tensorrt(
+        tiny,
+        tmp_path / "ok.trt",
+        input_shape=(1, 3, 32, 32),
+        precision="fp16",
+        min_shape=(1, 3, 32, 32),
+        opt_shape=(4, 3, 32, 32),
+        max_shape=(16, 3, 32, 32),
+        _build_info=info_matching,
+        fp32_islands=None,
+        verbose=False,
+    )
+    assert info_matching["opt_batch_size"] == 4
+
+
+@requires_onnx
+@requires_onnxruntime
+def test_from_export_dir_centroid_plus_refined_pose_both_orders(
+    tmp_path,
+    minimal_instance_centroid_ckpt,
+    minimal_instance_centered_instance_ckpt,
+):
+    """Predictor.from_export_dir composes [centroid_export, refined_pose_export]
+    in either order into a TopDownLayer."""
+    from sleap_nn.export.cli import export as export_cmd
+    from sleap_nn.inference.layers.centered_instance import CenteredInstanceLayer
+    from sleap_nn.inference.layers.exported import ExportedCentroidLayer
+    from sleap_nn.inference.layers.topdown import TopDownLayer
+    from sleap_nn.inference.predictor import Predictor
+
+    cent_exp = tmp_path / "cent_exp"
+    pose_exp = tmp_path / "pose_exp"
+    res_c = CliRunner().invoke(
+        export_cmd,
+        [str(minimal_instance_centroid_ckpt), "-o", str(cent_exp), "--format", "onnx"],
+    )
+    assert res_c.exit_code == 0, res_c.output
+    res_p = CliRunner().invoke(
+        export_cmd,
+        [
+            str(minimal_instance_centered_instance_ckpt),
+            "-o",
+            str(pose_exp),
+            "--format",
+            "onnx",
+            "--peak-refinement",
+            "window_soft_argmax",
+        ],
+    )
+    assert res_p.exit_code == 0, res_p.output
+
+    rng = np.random.default_rng(5)
+    frames = rng.integers(0, 255, size=(2, 160, 160, 1), dtype=np.uint8)
+
+    pred_ab = Predictor.from_export_dir(
+        [cent_exp, pose_exp], runtime="onnx", device="cpu", peak_conf_threshold=0.0
+    )
+    pred_ba = Predictor.from_export_dir(
+        [pose_exp, cent_exp], runtime="onnx", device="cpu", peak_conf_threshold=0.0
+    )
+    for pred in (pred_ab, pred_ba):
+        assert isinstance(pred.layer, TopDownLayer)
+        assert isinstance(pred.layer.centroid_layer, ExportedCentroidLayer)
+        assert isinstance(pred.layer.centered_instance_layer, CenteredInstanceLayer)
+        assert pred.layer.chirality_prior is None
+
+    out_ab = pred_ab.predict(frames, make_labels=False)[0]
+    out_ba = pred_ba.predict(frames, make_labels=False)[0]
+    torch.testing.assert_close(
+        out_ab.pred_keypoints, out_ba.pred_keypoints, equal_nan=True
+    )
+
+    # Per-call postprocess override skips ExportedCentroidLayer cleanly and applies to stage 2.
+    out_high = pred_ab.predict(frames, make_labels=False, peak_threshold=0.9999)[0]
+    assert torch.isnan(out_high.pred_keypoints).all()
+
+
+@requires_onnx
+@requires_onnxruntime
+def test_run_predict_standalone_refined_peaks_peak_threshold_and_flip_test_guard(
+    tmp_path,
+    monkeypatch,
+    minimal_instance_centered_instance_ckpt,
+):
+    """Standalone run.predict(export_dir=...) forwards peak_threshold to refined-peaks
+    exports, and flip_test=True raises a clear ValueError."""
+    from sleap_nn.export.cli import export as export_cmd
+    from sleap_nn.inference.predictor import Predictor
+    from sleap_nn.inference.run import _is_refined_peaks_export, predict as run_predict
+
+    pose_exp = tmp_path / "pose_refined"
+    res = CliRunner().invoke(
+        export_cmd,
+        [
+            str(minimal_instance_centered_instance_ckpt),
+            "-o",
+            str(pose_exp),
+            "--format",
+            "onnx",
+            "--peak-refinement",
+            "window_soft_argmax",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert _is_refined_peaks_export(pose_exp) is True
+
+    seen_calls = []
+    orig_from_export_dir = Predictor.from_export_dir.__func__
+
+    @classmethod
+    def spy_from_export_dir(cls, export_dir, **kwargs):
+        seen_calls.append(dict(kwargs))
+        return orig_from_export_dir(cls, export_dir, **kwargs)
+
+    monkeypatch.setattr(Predictor, "from_export_dir", spy_from_export_dir)
+
+    crops = np.zeros((2, 96, 96, 1), dtype=np.uint8)
+    labels_high = run_predict(
+        crops,
+        export_dir=str(pose_exp),
+        device="cpu",
+        runtime="onnx",
+        peak_threshold=0.9999,
+    )
+    assert seen_calls[-1]["peak_conf_threshold"] == pytest.approx(0.9999)
+    for lf in labels_high.labeled_frames:
+        for inst in lf.instances:
+            assert np.isnan(inst.numpy()).all()
+
+    labels_low = run_predict(
+        crops,
+        export_dir=str(pose_exp),
+        device="cpu",
+        runtime="onnx",
+        peak_threshold=0.0,
+    )
+    assert seen_calls[-1]["peak_conf_threshold"] == pytest.approx(0.0)
+    assert any(
+        np.isfinite(inst.numpy()).any()
+        for lf in labels_low.labeled_frames
+        for inst in lf.instances
+    )
+
+    # flip_test=True with refined-peaks export raises a clear ValueError.
+    with pytest.raises(ValueError, match="flip_test"):
+        Predictor.from_model_paths([str(pose_exp)], device="cpu", flip_test=True)

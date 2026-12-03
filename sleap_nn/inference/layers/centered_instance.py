@@ -206,6 +206,14 @@ class CenteredInstanceLayer(InferenceLayer):
             else self.postprocess_config.chirality_prior
         )
         flip_prior = {"positive": "negative", "negative": "positive"}.get(prior, prior)
+        if self.flip_test and getattr(
+            getattr(self.backend, "model", None), "is_refined_peaks", False
+        ):
+            raise ValueError(
+                "flip_test=True is not supported for refined-peaks exports "
+                "(--peak-refinement window_soft_argmax), which refine peaks in-graph. "
+                "Use a checkpoint or --network-only export for flip_test."
+            )
 
         if prompts is None:
             x, info = self.preprocess(crops)
