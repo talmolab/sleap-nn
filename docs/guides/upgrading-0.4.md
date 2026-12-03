@@ -10,8 +10,8 @@ otherwise.
 
 !!! warning "Requirements & Platform Notes"
     - **Python 3.11–3.13** is required (`>=3.11,<3.14`; Python 3.10 is no longer supported, and Python 3.14 is not yet supported).
-    - **`sleap-io >= 0.10.0a0, < 0.11.0`** is required for SLP format 3.0 support.
-    - **macOS (Apple Silicon) and PyAV:** `sleap-io[pyav]` pins `av >= 18.1.1` (avoiding `av 19.0.0–19.0.2`), whose prebuilt Apple Silicon (`arm64`) wheels target **macOS 14 (Sonoma) or newer** (`macosx_14_0_arm64`). On **macOS 13 (Ventura) or older on Apple Silicon**, `sleap-nn` automatically skips the `pyav` extra and installs cleanly using OpenCV for local video decoding—no OS upgrade or source build is required. If you need PyAV on macOS 13 or older on Apple Silicon (for AV1 decoding or remote HTTP/S3 video streaming), either install FFmpeg and build PyAV from source (`brew install ffmpeg pkg-config && pip install "sleap-io[pyav]>=0.10.0a0"`), or upgrade to macOS 14+. Intel Macs (`x86_64`), Linux, and Windows include `pyav` automatically.
+    - **`sleap-io >= 0.10.0a1, < 0.11.0`** is required for SLP format 3.0 support.
+    - **macOS (Apple Silicon) and PyAV:** `sleap-io[pyav]` pins `av >= 18.1.1` (avoiding `av 19.0.0–19.0.2`), whose prebuilt Apple Silicon (`arm64`) wheels target **macOS 14 (Sonoma) or newer** (`macosx_14_0_arm64`). On **macOS 13 (Ventura) or older on Apple Silicon**, `sleap-nn` automatically skips the `pyav` extra and installs cleanly using OpenCV for local video decoding—no OS upgrade or source build is required. If you need PyAV on macOS 13 or older on Apple Silicon (for AV1 decoding or remote HTTP/S3 video streaming), either install FFmpeg and build PyAV from source (`brew install ffmpeg pkg-config && pip install "sleap-io[pyav]>=0.10.0a1"`), or upgrade to macOS 14+. Intel Macs (`x86_64`), Linux, and Windows include `pyav` automatically.
 
 ## Files and dependencies
 
@@ -47,9 +47,12 @@ otherwise.
   epoch-end and post-training evaluation of centered-instance models decode with DARK
   too. Old behaviour: `--integral_refinement integral` (Python:
   `integral_refinement="integral"`). The legacy `sleap-nn track` command keeps
-  `integral`. Exported ONNX / TensorRT models do no sub-pixel refinement, so they now
-  differ a little more from checkpoint output than before. See [Sub-pixel refinement
-  and flip-test](inference-guide.md#sub-pixel-refinement-and-flip-test).
+  `integral`. Standard exported ONNX / TensorRT models do no sub-pixel
+  refinement, so they now differ a little more from checkpoint output than
+  before (`centered_instance` models exported with
+  `--peak-refinement window_soft_argmax` refine peaks in-graph and run natively
+  in `sleap-nn predict` and `Predictor.from_export_dir`). See [Sub-pixel
+  refinement and flip-test](inference-guide.md#sub-pixel-refinement-and-flip-test).
 - **Top-down crops are cut on the GPU** when the centered-instance model runs on
   CUDA. Fixed-size crops are identical; crops that are resized (box-scaled crops) can
   differ by one grey level on about 0.1% of pixels. Who: top-down users on a GPU. No
@@ -316,3 +319,11 @@ otherwise.
   keep their outputs, do not re-export.
 - **`--runtime tensorrt --device cuda:N`** is accepted (it was refused); `cuda` and
   `auto` bind the engine to the device that is current when it is loaded.
+- **BatchNorm export folding is on by default (`--fuse-bn`).** `sleap-nn export`
+  algebraically folds `Conv2d`/`ConvTranspose2d + BatchNorm2d` pairs before ONNX
+  tracing so exported direct ViT decoders emit zero `BatchNormalization` ops.
+  Pass `--no-fuse-bn` to keep unfused BatchNorm layers.
+- **Safetensors export strips training-only auxiliary keys.** `sleap-nn export
+  --format safetensors` strips training-only `chain_losses.*`, `*.trace_head.*`,
+  and `*.dataset_residual_head.*` keys so checkpoints reload strictly
+  (`strict=True`).

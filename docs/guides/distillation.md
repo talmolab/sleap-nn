@@ -67,7 +67,13 @@ trainer_config:
 The loss is
 
 ```text
-loss = supervised + r(t) * (alpha * L_feat + beta * L_heatmap)
+loss = supervised_weight * supervised + r(t) * (
+    alpha * L_feat + beta * L_heatmap
+    + gram_kd_weight * L_gram
+    + probpose_kd_weight * L_probpose
+    + eoks_kd_weight * L_eoks
+    + chirality_kd_weight * L_chirality
+)
 ```
 
 - **`L_heatmap`** is the MSE between the student's and the teacher's confidence
@@ -80,15 +86,31 @@ loss = supervised + r(t) * (alpha * L_feat + beta * L_heatmap)
   last tapped token map (after its tap norm); for other backbones it is the
   bottleneck. The teacher's feature is resized to the student's grid.
   `alpha: 0` skips this term and builds no projector.
-- **`r(t) = 1 - t / T`** (`decay: linear`) fades both terms out over the run's
-  optimizer steps, so the end of training is purely supervised. `decay: none`
-  keeps them constant.
+- **`L_gram`** (`gram_kd_weight > 0`, off by default) matches L2-normalized
+  spatial (`F F^T`, weighted by `gram_spatial_weight`) and channel (`F^T F`,
+  weighted by `gram_channel_weight` when channel counts match or a feature
+  projector is active) Gram matrices of student and teacher backbone features,
+  subsampling tokens by stride when `H * W > gram_max_tokens` (default `768`).
+- **Multi-head pose terms** (all off at `0.0` by default, active when both
+  student and teacher carry the head):
+  - **`L_probpose`** (`probpose_kd_weight`): MSE on `ProbPoseHead` sigmoid
+    probabilities over shared nodes.
+  - **`L_eoks`** (`eoks_kd_weight`): Smooth-L1 (`beta=0.05`) on `ProbPoseEOKS`
+    sigmoid predictions.
+  - **`L_chirality`** (`chirality_kd_weight`): MSE on `ChiralityHead` raw
+    logits.
+- **Weight schedule `r(t)`**: `decay: linear` decays linearly to `min_weight`
+  (`max(min_weight, 1 - t / T)`), `decay: cosine` follows a cosine decay from
+  `1.0` to `min_weight` (`min_weight + (1 - min_weight) * 0.5 * (1 + cos(pi * t / T))`),
+  and `decay: none` keeps `r(t) = 1.0`. Default is `linear` with `min_weight: 0.0`.
 
 `loss` and `train/loss` still log the **supervised** loss, so runs with and
 without distillation stay comparable. The distillation terms are logged as
-epoch means: `train/distill_heatmap`, `train/distill_feat` and
-`train/distill_weight` (`r(t)`). Validation is unchanged (`val/loss` is the
-supervised loss).
+epoch means (and written to `training_log.csv` when active):
+`train/distill_heatmap`, `train/distill_feat`, `train/distill_weight` (`r(t)`),
+plus `train/distill_gram_loss`, `train/distill_probpose_loss`,
+`train/distill_eoks_loss`, and `train/distill_chirality_loss`. Validation is
+unchanged (`val/loss` is the supervised loss).
 
 ### Stage 2
 
@@ -186,7 +208,9 @@ the heatmap term uses the same `node_weights` as the supervised loss: a node the
 sample's source did not label (or, under `unlabeled_points: ignore`, a node
 without a location) gets no teacher signal either. Set
 `mask_unlabeled_nodes: false` to distill every shared node everywhere, which is
-DWPose's choice: the teacher then fills in nodes the annotators left out.
+DWPose's choice: the teacher then fills in nodes the annotators left out. To
+keep masking enabled for most nodes while always distilling a specific subset of
+shared nodes, set `canonical_node_indices` to their student node indices.
 
 ---
 
@@ -214,9 +238,16 @@ the same thing:
   keypoint `k` is at `(k + 0.5) * r - 0.5` in the teacher's crop
   (`r = teacher_crop_size / crop_size`).
 - **Photometry.** Contrast, brightness and HSV are the same lookup tables. Blur
-  kernels and sigmas scale with `r`, and coarse-dropout holes and random erases
-  cover the same part of the window. Noise is drawn at each crop's own
-  resolution with the same strength.
+  kernels and sigmas scale with `r`, coarse-dropout holes and random erases
+  cover the same part of the window, and `distractor_curve_*` draws consistently
+  across both crops. Noise is drawn at each crop's own resolution with the same
+  strength.
+- **Prompts and chirality.** When the teacher takes spatial prompts
+  (`prompt_channels > 0`), the student's spatial prompt tensor is bilinearly
+  interpolated to `teacher_crop_size` before forwarding. When training with
+  view-factored chirality (`chirality_view_factored: true`), the teacher is
+  forwarded with `chirality_prior="negative"` so its outputs align with the
+  student's canonical negative-handedness training targets.
 
 The student's crops and targets are identical with and without a teacher crop
 (the teacher's noise uses its own random stream). `teacher_crop_size` must
@@ -287,12 +318,22 @@ distillation run (`resume_ckpt_path`) restores it. Resuming stage 2 needs
 | `beta` | `1.0` | Heatmap loss weight (stage 1) |
 | `gamma` | `1.0` | Heatmap loss weight (stage 2) |
 | `supervised_weight` | `null` | Supervised loss weight; `null` = 1 at stage 1, 0 at stage 2 |
-| `decay` | `null` | `linear` (`r(t) = 1 - t/T`) or `none`; `null` = `linear` at stage 1, `none` at stage 2 |
-| `teacher_input_scale` | `1.0` | Student crop → teacher input resampling factor |
+| `decay` | `null` | `linear` (`max(min_weight, 1 - t/T)`), `cosine` (cosine decay from `1.0` to `min_weight`), or `none`; `null` = `linear` at stage 1, `none` at stage 2 |
+| `min_weight` | `0.0` | Lower floor of `r(t)` for `linear` and `cosine` decay, in `[0, 1]` |
+| `teacher_input_scale` | `1.0` | Student crop → teacher input resampling factor (exclusive with `teacher_crop_size`) |
+| `teacher_crop_size` | `null` | Stage 1 with `crop_pipeline: warp`: real high-resolution teacher crop `[height, width]` cut from the same frame |
 | `mask_unlabeled_nodes` | `true` | Weight the heatmap term by `node_weights` |
+| `canonical_node_indices` | `null` | Optional student node indices kept unmasked even when `mask_unlabeled_nodes: true` |
 | `trainable` | `null` | Stage 2: what is re-initialized and trained (`[head]`) |
 | `teacher_precision` | `bf16` | `bf16` or `32` |
 | `teacher_score_threshold` | `0.5` | Box detectors: teacher detections with at least this score are the distillation targets |
+| `gram_kd_weight` | `0.0` | Stage-1 pose Gram subspace distillation weight (`0.0` = off) |
+| `gram_spatial_weight` | `1.0` | Relative weight of the spatial Gram (`F F^T`) term in pose Gram KD |
+| `gram_channel_weight` | `1.0` | Relative weight of the channel Gram (`F^T F`) term in pose Gram KD |
+| `gram_max_tokens` | `768` | Maximum spatial tokens used for pose Gram KD (strided subsampling above this) |
+| `probpose_kd_weight` | `0.0` | Stage-1 pose KD weight on `ProbPoseHead` sigmoid probabilities (MSE; `0.0` = off) |
+| `eoks_kd_weight` | `0.0` | Stage-1 pose KD weight on `ProbPoseEOKS` sigmoid predictions (Smooth-L1; `0.0` = off) |
+| `chirality_kd_weight` | `0.0` | Stage-1 pose KD weight on `ChiralityHead` raw logits (MSE; `0.0` = off) |
 
 The feature and heatmap losses have different scales: heatmap MSE is about the
 size of the supervised loss (~1e-3), while the feature MSE of LayerNorm'd ViT

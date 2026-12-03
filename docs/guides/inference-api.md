@@ -185,9 +185,11 @@ Returns the resolved destination path string.
 
 ### `.from_export_dir`
 
-Build a `Predictor` from an exported ONNX/TensorRT directory (written by
-`sleap_nn export`). The directory must contain `export_metadata.json` plus
-`model.onnx` and/or `model.trt`.
+Build a `Predictor` from one exported ONNX/TensorRT directory (written by
+`sleap-nn export`, including refined-peaks `centered_instance` exports) or a
+two-stage pair of export directories (such as `[detector_export, pose_export]`
+or `[centroid_export, pose_refined_export]`). Each directory must contain
+`export_metadata.json` plus `model.onnx` and/or `model.trt`.
 
 ```python
 predictor = Predictor.from_export_dir(
@@ -196,6 +198,18 @@ predictor = Predictor.from_export_dir(
     device="cuda",
 )
 labels = predictor.predict("video.mp4")
+
+# Two-stage exported pipeline with optional post-processing knobs
+predictor = Predictor.from_export_dir(
+    ["exports/detector/", "exports/pose/"],
+    runtime="auto",
+    device="cuda",
+    bbox_vis_beta=0.0,
+    probpose_threshold=0.5,
+    chirality_view="auto",
+    pose_nms_oks_threshold=0.5,
+    pose_nms_box_iou=0.6,
+)
 ```
 
 ### Retracking without inference
@@ -239,6 +253,10 @@ Key tensor fields (shape convention: `B`=batch, `I`=max instances,
 | `pred_centroids` | `(B, I, 2)` | Centroids (top-down / centroid-only) |
 | `pred_centroid_values` | `(B, I)` | Centroid confidence |
 | `instance_scores` | `(B, I)` | Per-instance score |
+| `pred_probpose` | `(B, I, N, 3)` | ProbPose per-node probabilities (in-crop, labelled, outside-crop; when enabled) |
+| `pred_probpose_eoks` | `(B, I, 1)` | ProbPose predicted expected OKS (when `probpose_eoks_head: true`) |
+| `pred_chirality` | `(B, I, 1)` | ChiralityHead predicted handedness probability (when `chirality_head: true`) |
+| `pred_query_features` | `(B, I, D)` | Final `bbox_detr` decoder query embeddings aligned with `pred_bboxes` (opt-in with `return_features=True`) |
 | `pred_confmaps` | `(B, N, H, W)` | Confidence maps (opt-in with `return_confmaps=True`; heavy; not returned by top-down models) |
 | `frame_indices` / `video_indices` | `(B,)` | Source frame / video index |
 

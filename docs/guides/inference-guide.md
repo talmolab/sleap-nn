@@ -308,6 +308,7 @@ peak is refined to sub-pixel precision:
 | `dark` | [DARK](https://arxiv.org/abs/1910.06278): blurs the map with the head's training `sigma`, then takes one Newton step on the log map. Exact on a clean Gaussian | one peak per channel: top-down keypoints, single instance |
 | `local` | Moves the peak a quarter pixel towards its higher neighbor | one peak per channel |
 | `integral` | Integral regression over a 5×5 patch (`--integral_patch_size`) | all models |
+| `window_soft_argmax` | Softmax-weighted mean over the 5×5 neighborhood around each global peak (`beta = 8`); static-shape, also used by refined-peaks exports | one peak per channel: top-down keypoints, single instance |
 | `none` | Grid-aligned peaks | all models |
 
 `dark` and `local` need exactly one peak per channel. On a top-down pipeline they
@@ -345,9 +346,11 @@ sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
   top-down with a `bbox_*` detector. Other model types refuse the flag.
 
 !!! note "Exported models"
-    ONNX/TensorRT exports bake grid peak finding into the graph and do no sub-pixel
-    refinement. `--integral_refinement` has no effect on them and `--flip_test` is
-    refused.
+    Standard ONNX/TensorRT exports bake grid peak finding into the graph and do
+    no sub-pixel refinement; `centered_instance` models exported with
+    `--peak-refinement window_soft_argmax` refine peaks in-graph and run
+    natively in `sleap-nn predict`. `--integral_refinement` has no effect on
+    exported models and `--flip_test` is refused.
 
 #### Predicting a subset of nodes
 
