@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Dict, Iterable, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Optional, Sequence, Tuple, Union
 
 import torch
 from loguru import logger
@@ -17,6 +17,30 @@ from sleap_nn.export.exporters.onnx_exporter import export_to_onnx, has_rope
 #: heads, proposal / box / peak arithmetic) is kept in fp32 (bf16 keeps 8 significant
 #: bits: a coordinate near 1,000 px rounds by up to ~4 px).
 BACKBONE_SCOPE = "backbone/"
+
+#: Multi-scope fp16 allowlist for strongly typed pose models (FP16-E): backbone
+#: encoder/decoder, confidence-map head layers, and hidden layers of the ProbPose head.
+#: Pair with :data:`POSE_HEAD_FP32_EXCLUDE_SCOPES` so sensitive probability, coordinate,
+#: and auxiliary refinement heads stay strictly fp32.
+POSE_HEAD_FP16_SCOPES: Tuple[str, ...] = (
+    BACKBONE_SCOPE,
+    "head_layers",
+    "probpose_head",
+)
+
+#: Sub-scopes kept strictly in fp32 under FP16-E even when matched by
+#: :data:`POSE_HEAD_FP16_SCOPES` (or whole-graph fp16): ProbPose spatial softmax and
+#: final logit projections, window soft-argmax peak refinement, output sigmoids,
+#: image-correlated coordinate refinement, and chirality classification head.
+POSE_HEAD_FP32_EXCLUDE_SCOPES: Tuple[str, ...] = (
+    "probpose_head/Softmax",
+    "probpose_head/mlp/mlp.3",
+    "probpose_head/eoks_mlp/eoks_mlp.3",
+    "window_soft_argmax",
+    "/Sigmoid",
+    "imcorr_head",
+    "chirality_head",
+)
 
 
 def check_precision_support(
@@ -210,12 +234,14 @@ def export_to_tensorrt(
     method: str = "onnx",
     verbose: bool = True,
     static_hw: Optional[bool] = None,
-    _bf16_fp32_outside: Optional[str] = None,
+    _bf16_fp32_outside: Optional[Union[str, Sequence[str]]] = None,
+    _fp16_exclude_scopes: Optional[Sequence[str]] = None,
     _build_info: Optional[dict] = None,
     strongly_typed: bool = False,
     force_precision: bool = False,
     fp32_islands: Optional[str] = "auto",
     extra_inputs: Optional[Dict[str, Tuple[Iterable[int], torch.dtype]]] = None,
+    opt_batch_size: Optional[int] = None,
 ) -> Path:
     """Export a PyTorch model to TensorRT format.
 
@@ -241,11 +267,14 @@ def export_to_tensorrt(
             ``model`` (`has_rope`); pass ``False`` for a wrapper whose RoPE model
             only sees fixed-size crops (a top-down instance model). For the
             ``"onnx"`` method an existing ONNX file's own static dims win.
-        _bf16_fp32_outside: With ``precision="bf16"``: keep every float layer whose
-            name does not contain this string (e.g. :data:`BACKBONE_SCOPE`) in fp32,
-            so bf16 runs only inside that scope. ``None`` keeps only the transposed
-            convolutions in fp32 (graphs whose outputs are feature maps, e.g.
-            ``--network-only`` confidence maps).
+        _bf16_fp32_outside: Scope substring (or sequence of scope substrings,
+            e.g. :data:`BACKBONE_SCOPE` or :data:`POSE_HEAD_FP16_SCOPES`) inside
+            which reduced precision runs; float layers outside stay in fp32.
+            ``None`` converts the whole graph (keeping only transposed
+            convolutions and normalizations in fp32).
+        _fp16_exclude_scopes: Optional sequence of scope substrings kept in
+            fp32 under strongly typed fp16 even when matched by
+            ``_bf16_fp32_outside`` (e.g. :data:`POSE_HEAD_FP32_EXCLUDE_SCOPES`).
         _build_info: Optional dict filled with what was actually built:
             ``precision_built`` (``"fp32"`` when fp16 fell back on a GPU without
             fast fp16), ``tensorrt_version``, ``typing`` (``"weak"``: builder
@@ -277,6 +306,9 @@ def export_to_tensorrt(
         extra_inputs: Optional mapping of secondary input tensor names to
             ``(shape, dtype)`` specs passed through when exporting ONNX on the fly
             for multi-input graphs (e.g. spatial prompt maps).
+        opt_batch_size: Optional TensorRT optimization-profile batch size
+            forwarded into ``opt_shape`` when ``opt_shape`` is not explicitly
+            given (also recorded in ``_build_info``).
 
     Returns:
         Path to the exported TensorRT engine.
@@ -378,9 +410,15 @@ def export_to_tensorrt(
     if min_shape is None:
         min_shape = (1, C, H // 2, W // 2)
     if opt_shape is None:
-        opt_shape = input_shape
+        if opt_batch_size is not None:
+            opt_shape = (int(opt_batch_size), C, H, W)
+        else:
+            opt_shape = input_shape
     if max_shape is None:
-        max_shape = (min(16, B * 4), C, H * 2, W * 2)
+        max_b = max(min(16, B * 4), opt_shape[0])
+        max_shape = (max_b, C, H * 2, W * 2)
+    if opt_batch_size is not None:
+        info["opt_batch_size"] = int(opt_batch_size)
     if static_hw is None:
         static_hw = has_rope(model)
     if method == "jit" and static_hw:
@@ -424,6 +462,7 @@ def export_to_tensorrt(
                 verbose,
                 static_hw,
                 _bf16_fp32_outside=_bf16_fp32_outside,
+                _fp16_exclude_scopes=_fp16_exclude_scopes,
                 _build_info=info,
                 strongly_typed=strongly_typed,
                 fp32_islands=fp32_islands,
@@ -453,8 +492,9 @@ _EXTERNAL_DATA_BYTES = 1_800_000_000
 def _write_typed_graph(
     onnx_path: Path,
     precision: str,
-    scope: Optional[str],
+    scope: Optional[Union[str, Sequence[str]]],
     fp32_islands: Optional[str] = None,
+    exclude_scopes: Optional[Sequence[str]] = None,
 ) -> Tuple[Path, dict]:
     """Write the fp16 / bf16 version of an exported graph for a strongly typed build.
 
@@ -462,11 +502,14 @@ def _write_typed_graph(
         onnx_path: The export's fp32 ``model.onnx`` (external weights next to it
             are read too).
         precision: ``"fp16"`` or ``"bf16"``.
-        scope: Reduce only nodes inside this scope (:data:`BACKBONE_SCOPE`); ``None``
-            for the whole graph.
+        scope: Reduce only nodes inside this scope (single substring or sequence
+            of substrings, e.g. :data:`BACKBONE_SCOPE` or
+            :data:`POSE_HEAD_FP16_SCOPES`); ``None`` for the whole graph.
         fp32_islands: ``"attention_logits"``: also keep the attention logits
             products inside the reduced scope in fp32 (``info["fp32_islands"]``, see
             :func:`_islands_record`). ``None``: none.
+        exclude_scopes: Optional sub-scope substrings kept in fp32 even when
+            matched by ``scope`` (e.g. :data:`POSE_HEAD_FP32_EXCLUDE_SCOPES`).
 
     Returns:
         ``(path, info)``: ``tensorrt_graph/<stem>.<precision>.onnx`` next to
@@ -482,6 +525,7 @@ def _write_typed_graph(
 
     from sleap_nn.export.exporters.onnx_precision import (
         _find_attention_logits,
+        _scope_matches,
         _scope_path,
         cast_onnx_precision,
     )
@@ -496,7 +540,7 @@ def _write_typed_graph(
         nodes.update({n.output[0]: n for n in original.graph.node if n.output})
 
         def inside(name):  # outside the scope everything is fp32 anyway
-            return scope is None or scope in _scope_path(nodes[name])
+            return _scope_matches(_scope_path(nodes[name]), scope, exclude_scopes)
 
         softmaxes = [x for x in found["softmaxes"] if inside(x)]
         products = [t for t in found["products"] if inside(t)]
@@ -554,7 +598,11 @@ def _write_typed_graph(
                 f"(If / Loop); they run in {precision}."
             )
     typed, info = cast_onnx_precision(
-        original, precision, scope, keep_fp32_outputs=islands
+        original,
+        precision,
+        scope,
+        keep_fp32_outputs=islands,
+        exclude_scopes=exclude_scopes,
     )
     if fp32_islands is not None:
         info["fp32_islands"] = record
@@ -619,7 +667,8 @@ def _export_tensorrt_onnx(
     workspace_size: int,
     verbose: bool,
     static_hw: Optional[bool] = None,
-    _bf16_fp32_outside: Optional[str] = None,
+    _bf16_fp32_outside: Optional[Union[str, Sequence[str]]] = None,
+    _fp16_exclude_scopes: Optional[Sequence[str]] = None,
     _build_info: Optional[dict] = None,
     strongly_typed: bool = False,
     fp32_islands: Optional[str] = None,
@@ -703,15 +752,17 @@ def _export_tensorrt_onnx(
             precision,
             (
                 _bf16_fp32_outside
-                if precision == "bf16" or (precision == "fp16" and fp32_islands)
+                if precision == "bf16"
+                or (precision == "fp16" and (fp32_islands or _fp16_exclude_scopes))
                 else None
             ),
             fp32_islands=fp32_islands if precision == "fp16" else None,
+            exclude_scopes=_fp16_exclude_scopes if precision == "fp16" else None,
         )
         info["graph_casts"] = cast_info
         if "fp32_islands" in cast_info:
             info["fp32_islands"] = cast_info["fp32_islands"]
-        info["tensorrt_graph"] = str(typed_path.relative_to(onnx_path.parent))
+        info["tensorrt_graph"] = typed_path.relative_to(onnx_path.parent).as_posix()
         if cast_info.get("unknown_type_nodes"):
             msg = (
                 f"Warning: {cast_info['unknown_type_nodes']} graph nodes could not be "
@@ -720,17 +771,22 @@ def _export_tensorrt_onnx(
             )
             _warn_once(msg)
         scope = cast_info["scope"]
+        scope_label = (
+            ", ".join(f"'*{s}*'" for s in scope)
+            if isinstance(scope, (list, tuple))
+            else (f"'*{scope}*'" if scope else None)
+        )
         info["precision_by_scope"] = {
-            (f"nodes in '*{scope}*'" if scope else "whole graph"): (
+            (f"nodes in {scope_label}" if scope_label else "whole graph"): (
                 f"{precision}, except {cast_info['fp32_nodes_in_scope'] or 'none'} "
                 "in fp32"
             ),
-            **({"every other node": "fp32"} if scope else {}),
+            **({"every other node": "fp32"} if scope_label else {}),
         }
         if precision == "bf16":
             info["bf16_scope"] = (
-                f"bf16 only in nodes named '*{scope}*'; every other float node fp32"
-                if scope is not None
+                f"bf16 only in nodes named {scope_label}; every other float node fp32"
+                if scope_label is not None
                 else "bf16; transposed convolutions and normalizations fp32"
             )
         if verbose:
@@ -804,12 +860,14 @@ def _export_tensorrt_onnx(
         # _bf16_fp32_outside, every float layer outside that scope stays in fp32 too:
         # bf16 keeps 8 significant bits, so coordinate arithmetic in the graph
         # (box decoding, proposals, peak refinement) would round by pixels.
+        from sleap_nn.export.exporters.onnx_precision import _scope_matches
+
         pinned = free = 0
         for i in range(network.num_layers):
             layer = network.get_layer(i)
             is_deconv = layer.type == trt.LayerType.DECONVOLUTION
-            outside = _bf16_fp32_outside is not None and _bf16_fp32_outside not in (
-                layer.name or ""
+            outside = _bf16_fp32_outside is not None and not _scope_matches(
+                layer.name or "", _bf16_fp32_outside
             )
             if layer.type == trt.LayerType.SHAPE or not all(
                 layer.get_output(j).dtype == trt.float32

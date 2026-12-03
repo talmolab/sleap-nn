@@ -31,29 +31,38 @@ EXPORT_RUNTIME: contextvars.ContextVar[str] = contextvars.ContextVar(
     "sleap_nn_export_runtime", default="auto"
 )
 
+#: When True, export directories load their exported graph even if weights sit beside it.
+FORCE_EXPORT_NETWORK: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "sleap_nn_force_export_network", default=False
+)
+
 #: Model types whose exports are network-only by construction.
 _NETWORK_ONLY_TYPES = ("bbox_centernet", "bbox_ssd", "bbox_detr")
 
+#: Auxiliary head keys preserved alongside CenteredInstanceConfmapsHead in network-only exports.
+_AUX_HEAD_KEYS = ("ProbPoseHead", "ProbPoseEOKS", "ImCorrCoords", "ChiralityHead")
+
 
 def is_network_export(path: Union[str, Path]) -> bool:
-    """True if ``path`` is an export directory holding a network-only graph.
+    """True if ``path`` is an export directory holding a pipeline-compatible graph.
 
     That is a directory with ``export_metadata.json`` and ``model.onnx`` or
-    ``model.trt`` whose metadata says ``network_only`` (``--network-only``) or whose
-    model type is a box detector (detectors always export their network only). A
-    directory that also holds ``best.ckpt`` or ``model.safetensors`` (an export
-    written next to its checkpoint) is a checkpoint directory: the checkpoint
-    wins, as it did before exports could stand in for checkpoints.
+    ``model.trt`` whose metadata says ``network_only`` (``--network-only``),
+    holds a refined-peaks graph (``peak_graph``), or whose model type is a box
+    detector (detectors always export their network only). A directory that also
+    holds ``best.ckpt`` or ``model.safetensors`` (an export written next to its
+    checkpoint) is treated as a checkpoint directory unless
+    :data:`FORCE_EXPORT_NETWORK` is set (used by ``Predictor.from_export_dir``).
     """
     from sleap_nn.checkpoints import has_weights_file
 
-    if has_weights_file(path):
+    if not FORCE_EXPORT_NETWORK.get() and has_weights_file(path):
         return False
     return _holds_network_export(path)
 
 
 def _holds_network_export(path: Union[str, Path]) -> bool:
-    """Whether ``path`` holds a network-only graph, whatever else it holds.
+    """Whether ``path`` holds a pipeline-compatible exported graph, whatever else it holds.
 
     :func:`is_network_export` without the ``best.ckpt`` rule: what a directory's
     export is, not how the loader treats the directory.
@@ -65,8 +74,10 @@ def _holds_network_export(path: Union[str, Path]) -> bool:
     if not ((p / "model.onnx").exists() or (p / "model.trt").exists()):
         return False
     data = json.loads(meta.read_text())
-    return bool(data.get("network_only")) or data.get("model_type") in (
-        _NETWORK_ONLY_TYPES
+    return (
+        bool(data.get("network_only"))
+        or data.get("peak_graph") is not None
+        or data.get("model_type") in (_NETWORK_ONLY_TYPES)
     )
 
 
@@ -110,7 +121,11 @@ class ExportedNetwork(nn.Module):
     """
 
     def __init__(
-        self, export_dir: Union[str, Path], runtime: str = "auto", device: str = "cpu"
+        self,
+        export_dir: Union[str, Path],
+        runtime: str = "auto",
+        device: str = "cpu",
+        backend: Optional[object] = None,
     ):
         """Load the graph."""
         super().__init__()
@@ -123,6 +138,10 @@ class ExportedNetwork(nn.Module):
         meta = json.loads((self.export_dir / "export_metadata.json").read_text())
         self.model_type = meta["model_type"]
         self.head_names = meta.get("output_names") or None
+        self.peak_graph = meta.get("peak_graph")
+        self.is_refined_peaks = self.peak_graph is not None
+        n_nodes_val = meta.get("n_nodes")
+        self.n_nodes = int(n_nodes_val) if n_nodes_val else None
         # A uint8 graph gets the rounded image (as `ExportedBBoxLayer` sends it);
         # a float32 graph (`--input-dtype float32`) the image as it is.
         self.input_dtype = meta.get("input_dtype", "uint8")
@@ -148,7 +167,15 @@ class ExportedNetwork(nn.Module):
                 f"{device!r}); {fix}"
             )
         _check_config_hash(self.export_dir, meta)
-        self.backend = _build_export_backend(self.runtime, path, device)
+        self.backend = (
+            backend
+            if backend is not None
+            else _build_export_backend(self.runtime, path, device)
+        )
+        if self.runtime == "tensorrt":
+            backend_max = getattr(self.backend, "_max_batch", None)
+            if backend_max:
+                self.max_batch = int(backend_max)
         backend_inputs = list(
             getattr(self.backend, "input_names", None)
             or getattr(self.backend, "_input_names", None)
@@ -179,6 +206,34 @@ class ExportedNetwork(nn.Module):
             self.prompt_channels = 0
             self.prompt_sigma = 16.0
             self.prompt_vis_power = 1.0
+
+        raw_sym_pairs = meta.get("prompt_symmetrize_pairs")
+        self.prompt_symmetrize_pairs = (
+            [(int(pair[0]), int(pair[1])) for pair in raw_sym_pairs]
+            if raw_sym_pairs is not None
+            else None
+        )
+        raw_zero_fb = meta.get("oriented_crop_zero_target_prompt_on_fallback")
+        self.oriented_crop_zero_target_prompt_on_fallback = (
+            bool(raw_zero_fb) if raw_zero_fb is not None else None
+        )
+
+        raw_flip_idx = meta.get("chirality_flip_idx")
+        self.chirality_flip_idx = (
+            [int(i) for i in raw_flip_idx] if raw_flip_idx is not None else None
+        )
+        pg_vf = (
+            self.peak_graph.get("chirality_view_factored")
+            if isinstance(self.peak_graph, dict)
+            else None
+        )
+        if pg_vf is not None:
+            self.chirality_view_factored = bool(pg_vf)
+        else:
+            self.chirality_view_factored = self._read_chirality_view_factored()
+        if self.chirality_view_factored and self.chirality_flip_idx is None:
+            self.chirality_flip_idx = self._read_chirality_flip_idx_from_config()
+
         if self.runtime == "tensorrt":
             # The engine's own device ("cuda" / "auto": the current one).
             self.out_device = self.backend._cuda_device
@@ -252,6 +307,46 @@ class ExportedNetwork(nn.Module):
                 return float(pre_vp)
         return 1.0
 
+    def _read_chirality_view_factored(self) -> bool:
+        if self.model_type != "centered_instance":
+            return False
+        cfg = self._load_export_training_config()
+        if cfg is None:
+            return False
+        from omegaconf import OmegaConf
+
+        return bool(
+            OmegaConf.select(
+                cfg,
+                "model_config.head_configs.centered_instance.confmaps.chirality_view_factored",
+                default=False,
+            )
+        )
+
+    def _read_chirality_flip_idx_from_config(self) -> Optional[list[int]]:
+        if self.model_type != "centered_instance":
+            return None
+        cfg = self._load_export_training_config()
+        if cfg is None:
+            return None
+        from omegaconf import OmegaConf
+
+        from sleap_nn.architectures.model import Model
+
+        part_names = OmegaConf.select(
+            cfg,
+            "model_config.head_configs.centered_instance.confmaps.part_names",
+            default=None,
+        )
+        pairs = OmegaConf.select(
+            cfg,
+            "model_config.head_configs.centered_instance.confmaps.chirality_bilateral_pairs",
+            default=None,
+        )
+        if not part_names or not pairs:
+            return None
+        return Model._build_chirality_flip_idx(list(part_names), pairs)
+
     def forward(
         self, img: torch.Tensor, prompt: Optional[torch.Tensor] = None
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
@@ -289,12 +384,14 @@ class ExportedNetwork(nn.Module):
         step = max(1, n) if self.runtime == "onnx" else max(1, self.max_batch)
         # No crops in a batch: run one dummy so the outputs keep their shapes.
         chunks = [img[i : i + step] for i in range(0, n, step)] or [
-            torch.zeros((1,) + tuple(img.shape[1:]), dtype=img.dtype)
+            torch.zeros((1,) + tuple(img.shape[1:]), dtype=img.dtype, device=img.device)
         ]
         if pc > 0 and self._prompt_input_name is not None:
             if prompt is None:
                 prompt_t = torch.zeros(
-                    (n, pc, img.shape[-2], img.shape[-1]), dtype=torch.float32
+                    (n, pc, img.shape[-2], img.shape[-1]),
+                    dtype=torch.float32,
+                    device=img.device,
                 )
             else:
                 prompt_t = prompt.to(dtype=torch.float32)
@@ -313,7 +410,11 @@ class ExportedNetwork(nn.Module):
                             align_corners=False,
                         )
             p_chunks = [prompt_t[i : i + step] for i in range(0, n, step)] or [
-                torch.zeros((1, pc, img.shape[-2], img.shape[-1]), dtype=torch.float32)
+                torch.zeros(
+                    (1, pc, img.shape[-2], img.shape[-1]),
+                    dtype=torch.float32,
+                    device=img.device,
+                )
             ]
             parts = [
                 self.backend(chunk, extra_inputs={self._prompt_input_name: p_chunk})
@@ -334,12 +435,60 @@ class ExportedNetwork(nn.Module):
             for k in parts[0]
         }
         if self.model_type == "centered_instance":
+            if self.is_refined_peaks:
+                if (
+                    self.chirality_view_factored
+                    and self.chirality_flip_idx is not None
+                    and n > 0
+                ):
+                    from sleap_nn.architectures.model import _CHIRALITY_PRIOR_LOCAL
+                    from sleap_nn.architectures.probpose import (
+                        apply_view_factored_chirality_swap,
+                    )
+
+                    effective_prior = getattr(_CHIRALITY_PRIOR_LOCAL, "prior", None)
+                    flip_idx_t = torch.as_tensor(
+                        self.chirality_flip_idx, dtype=torch.long
+                    )
+                    out = apply_view_factored_chirality_swap(
+                        out,
+                        flip_idx_t,
+                        chirality_prior=effective_prior,
+                        chirality_probs=out.get("chirality"),
+                        keys=(
+                            "peaks_px",
+                            "imcorr_xy",
+                            "peak_vals",
+                            "probpose",
+                            "confmaps",
+                        ),
+                    )
+                return out
             name = (self.head_names or ["CenteredInstanceConfmapsHead"])[0]
-            if "ProbPoseHead" in out:
-                # The layer decodes the confidence maps and reads ProbPose.
-                return {
-                    "CenteredInstanceConfmapsHead": out[name],
-                    **{k: v for k, v in out.items() if k.startswith("ProbPose")},
-                }
+            if any(k in out for k in _AUX_HEAD_KEYS):
+                res = {"CenteredInstanceConfmapsHead": out[name]}
+                for k in _AUX_HEAD_KEYS:
+                    if k in out:
+                        res[k] = out[k]
+                if (
+                    self.chirality_view_factored
+                    and self.chirality_flip_idx is not None
+                    and n > 0
+                ):
+                    from sleap_nn.architectures.model import _CHIRALITY_PRIOR_LOCAL
+                    from sleap_nn.architectures.probpose import (
+                        apply_view_factored_chirality_swap,
+                    )
+
+                    effective_prior = getattr(_CHIRALITY_PRIOR_LOCAL, "prior", None)
+                    flip_idx_t = torch.as_tensor(
+                        self.chirality_flip_idx, dtype=torch.long
+                    )
+                    res = apply_view_factored_chirality_swap(
+                        res,
+                        flip_idx_t,
+                        chirality_prior=effective_prior,
+                    )
+                return res
             return out[name]
         return out

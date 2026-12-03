@@ -169,6 +169,28 @@ CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
     help="--peak-refinement window_soft_argmax: inverse temperature.",
 )
 @click.option(
+    "--fuse-bn/--no-fuse-bn",
+    default=True,
+    show_default=True,
+    help="Fold Conv2d/ConvTranspose2d + BatchNorm2d pairs before ONNX tracing "
+    "so exported graphs contain zero BatchNormalization nodes.",
+)
+@click.option(
+    "--export-confmaps",
+    is_flag=True,
+    default=False,
+    help="With --peak-refinement window_soft_argmax: also emit raw confidence "
+    "maps ('confmaps') for external scorers.",
+)
+@click.option(
+    "--export-query-features",
+    is_flag=True,
+    default=False,
+    help="bbox_detr only: also emit final decoder query embeddings "
+    "('pred_query_features', shape (batch, num_queries, hidden_dim)) for "
+    "external scorers.",
+)
+@click.option(
     "--nodes",
     "nodes",
     type=str,
@@ -238,6 +260,9 @@ def export(
     peak_refinement: str = "none",
     soft_argmax_window: int = 5,
     soft_argmax_beta: float = 8.0,
+    fuse_bn: bool = True,
+    export_confmaps: bool = False,
+    export_query_features: bool = False,
     nodes: tuple = (),
     node_prefix: Optional[str] = None,
     strip_prefix: bool = False,
@@ -279,7 +304,11 @@ def export(
     from sleap_nn.checkpoints import resolve_weights_file
 
     from sleap_nn.export.exporters import export_to_onnx, export_to_tensorrt
-    from sleap_nn.export.exporters.tensorrt_exporter import BACKBONE_SCOPE
+    from sleap_nn.export.exporters.tensorrt_exporter import (
+        BACKBONE_SCOPE,
+        POSE_HEAD_FP16_SCOPES,
+        POSE_HEAD_FP32_EXCLUDE_SCOPES,
+    )
     from sleap_nn.export.exporters.onnx_exporter import has_rope
     from sleap_nn.export.metadata import (
         build_base_metadata,
@@ -453,6 +482,17 @@ def export(
             "--peak-refinement applies to a single centered_instance model exported "
             "without --network-only."
         )
+    if export_confmaps and not refined_peaks:
+        raise click.ClickException(
+            "--export-confmaps applies to --peak-refinement window_soft_argmax "
+            "exports only."
+        )
+    if export_query_features and (
+        len(model_paths) != 1 or model_types[0] != "bbox_detr"
+    ):
+        raise click.ClickException(
+            "--export-query-features applies to single bbox_detr model exports only."
+        )
     if len(model_paths) == 1:
         model_path = model_paths[0]
         cfg = cfgs[0]
@@ -495,6 +535,9 @@ def export(
 
         torch_model = lightning_model.model
         torch_model.eval()
+        bn_layers_fused = 0
+        if fuse_bn and hasattr(torch_model, "fuse_bn_for_export"):
+            bn_layers_fused = int(torch_model.fuse_bn_for_export())
         torch_model.to(device)
 
         export_dir = output or (model_path / "exported")
@@ -522,9 +565,46 @@ def export(
         metadata_prompt_channels = None
         metadata_prompt_sigma = None
         metadata_prompt_vis_power = None
+        metadata_prompt_symmetrize_pairs = None
+        metadata_oriented_crop_zero_target_prompt_on_fallback = None
+        metadata_chirality_flip_idx = None
         metadata_peak_graph = None
         prompt_channels = 0
         onnx_dynamic_axes = None
+
+        if model_type == "centered_instance":
+            from omegaconf import OmegaConf
+
+            from sleap_nn.architectures.prompt_adapter import PromptSpec
+            from sleap_nn.data.oriented_crop import OrientedCropSpec
+
+            ch_flip = getattr(torch_model, "chirality_flip_idx", None)
+            if ch_flip is not None:
+                metadata_chirality_flip_idx = [
+                    int(i) for i in ch_flip.detach().cpu().tolist()
+                ]
+            _ci_nodes = resolve_node_names(cfg, model_type)
+            _pre_cfg = OmegaConf.select(cfg, "data_config.preprocessing", default=None)
+            _pspec = PromptSpec.from_preprocessing(_pre_cfg, _ci_nodes)
+            if _pspec is not None and _pspec.symmetrize_pairs:
+                metadata_prompt_symmetrize_pairs = [
+                    (int(a), int(b)) for a, b in _pspec.symmetrize_pairs
+                ]
+            _ospec = OrientedCropSpec.from_config(cfg)
+            if _ospec is not None:
+                metadata_oriented_crop_zero_target_prompt_on_fallback = bool(
+                    _ospec.zero_target_prompt_on_fallback
+                )
+            else:
+                _zero_fb = OmegaConf.select(
+                    cfg,
+                    "data_config.preprocessing.oriented_crop_zero_target_prompt_on_fallback",
+                    default=None,
+                )
+                if _zero_fb is not None:
+                    metadata_oriented_crop_zero_target_prompt_on_fallback = bool(
+                        _zero_fb
+                    )
 
         if model_type == "centroid":
             wrapper = CentroidONNXWrapper(
@@ -548,13 +628,17 @@ def export(
 
             backbone_mod = getattr(torch_model, "backbone", None)
             prompt_channels = int(getattr(backbone_mod, "prompt_channels", 0) or 0)
-            # A ProbPose head's raw outputs ride along, so prediction with the
-            # exported network gets them too (and applies `probpose_threshold`).
+            # Auxiliary heads ride along so prediction with the exported network
+            # gets ProbPose, ImCorrCoords, and ChiralityHead too.
             head_names = ["CenteredInstanceConfmapsHead"]
             if torch_model.probpose_head is not None:
                 head_names.append("ProbPoseHead")
                 if torch_model.probpose_head.predict_eoks:
                     head_names.append("ProbPoseEOKS")
+            if getattr(torch_model, "imcorr_head", None) is not None:
+                head_names.append("ImCorrCoords")
+            if getattr(torch_model, "chirality_head", None) is not None:
+                head_names.append("ChiralityHead")
             if prompt_channels > 0:
                 wrapper = PromptedNetworkONNXWrapper(torch_model, head_names=head_names)
                 metadata_prompt_channels = prompt_channels
@@ -593,7 +677,10 @@ def export(
                 window=soft_argmax_window,
                 beta=soft_argmax_beta,
                 prompt_channels=prompt_channels,
+                export_confmaps=export_confmaps,
+                fuse_bn=False,
             )
+            wrapper.bn_layers_fused = bn_layers_fused
             output_names = wrapper.output_names
             onnx_dynamic_axes = {
                 name: {0: "batch"} for name in wrapper.input_names + output_names
@@ -622,6 +709,15 @@ def export(
                 "outputs": output_names,
                 "peaks_px": "(batch, n_nodes, 2) x, y in crop pixels",
                 "thresholds_applied": False,
+                "has_imcorr": wrapper.has_imcorr,
+                "has_probpose": wrapper.has_probpose,
+                "has_eoks": wrapper.has_eoks,
+                "has_chirality": wrapper.has_chirality,
+                "chirality_view_factored": bool(
+                    getattr(torch_model, "chirality_view_factored", False)
+                ),
+                "export_confmaps": wrapper.export_confmaps,
+                "bn_layers_fused": bn_layers_fused,
             }
         elif model_type == "centered_instance":
             if (
@@ -774,7 +870,11 @@ def export(
             # The graph takes model-input-sized frames; `ExportedBBoxLayer` applies
             # `input_scale` and the stride padding on the host (the metadata keeps
             # the scale for it).
-            wrapper = BBoxONNXWrapper(torch_model, model_type=model_type)
+            wrapper = BBoxONNXWrapper(
+                torch_model,
+                model_type=model_type,
+                export_query_features=export_query_features,
+            )
             output_names = wrapper.output_names
             node_names = []
             edge_inds = []
@@ -832,6 +932,25 @@ def export(
             max_stride = int(
                 cfg.model_config.backbone_config[backbone_type]["max_stride"]
             )
+            if model_type == "bbox_detr":
+                token_stride = int(
+                    getattr(getattr(torch_model, "backbone", None), "stride", 0)
+                    or max_stride
+                )
+                if input_height is not None and (
+                    input_height <= 0 or input_height % token_stride != 0
+                ):
+                    raise click.ClickException(
+                        f"--input-height {input_height} must be a positive multiple "
+                        f"of the detector token stride ({token_stride})."
+                    )
+                if input_width is not None and (
+                    input_width <= 0 or input_width % token_stride != 0
+                ):
+                    raise click.ClickException(
+                        f"--input-width {input_width} must be a positive multiple "
+                        f"of the detector token stride ({token_stride})."
+                    )
             _, c, h, w = input_shape
             h = math.ceil(h * resolved_scale / max_stride) * max_stride
             w = math.ceil(w * resolved_scale / max_stride) * max_stride
@@ -991,6 +1110,11 @@ def export(
             prompt_channels=metadata_prompt_channels,
             prompt_sigma=metadata_prompt_sigma,
             prompt_vis_power=metadata_prompt_vis_power,
+            prompt_symmetrize_pairs=metadata_prompt_symmetrize_pairs,
+            oriented_crop_zero_target_prompt_on_fallback=(
+                metadata_oriented_crop_zero_target_prompt_on_fallback
+            ),
+            chirality_flip_idx=metadata_chirality_flip_idx,
             peak_graph=metadata_peak_graph,
         )
 
@@ -1019,7 +1143,7 @@ def export(
 
             # For centered_instance, single_instance, and embedding models, use the
             # crop size for TensorRT shape profiles since inference uses cropped inputs
-            if network_only or refined_peaks:
+            if network_only or refined_peaks or model_type == "bbox_detr":
                 # Exactly the size the host sends (traced above).
                 trt_input_shape = input_shape
                 trt_min_shape = (1, C, H, W)
@@ -1047,9 +1171,28 @@ def export(
             if opt_batch_size is not None and trt_opt_shape is None:
                 trt_opt_shape = (opt_batch_size,) + tuple(trt_input_shape[1:])
             # Graphs that compute coordinates keep every layer outside the backbone
-            # in fp32 under bf16; feature-map graphs (network-only confmaps,
-            # embeddings) keep only their transposed convolutions in fp32.
+            # in fp32 under bf16; under fp16, centered-instance models with pose
+            # heads (ProbPose / ImCorr / Chirality / CosineConv2d) use multi-scope
+            # FP16-E with explicit fp32 exclusions for sensitive ops and heads.
             coords_in_graph = not network_only and model_type != "embedding"
+            from sleap_nn.architectures.heads import CosineConv2d
+
+            has_fp16_pose_head = model_type == "centered_instance" and (
+                getattr(torch_model, "probpose_head", None) is not None
+                or getattr(torch_model, "imcorr_head", None) is not None
+                or getattr(torch_model, "chirality_head", None) is not None
+                or any(
+                    isinstance(m, CosineConv2d)
+                    for hl in (getattr(torch_model, "head_layers", None) or ())
+                    for m in hl.modules()
+                )
+            )
+            if precision.lower() == "fp16" and coords_in_graph and has_fp16_pose_head:
+                trt_scope = POSE_HEAD_FP16_SCOPES
+                trt_fp16_exclude = POSE_HEAD_FP32_EXCLUDE_SCOPES
+            else:
+                trt_scope = BACKBONE_SCOPE if coords_in_graph else None
+                trt_fp16_exclude = None
             build_info = {}
             try:
                 export_to_tensorrt(
@@ -1061,9 +1204,11 @@ def export(
                     min_shape=trt_min_shape,
                     opt_shape=trt_opt_shape,
                     max_shape=trt_max_shape,
+                    opt_batch_size=opt_batch_size,
                     **trt_workspace_kwargs,
                     verbose=True,
-                    _bf16_fp32_outside=BACKBONE_SCOPE if coords_in_graph else None,
+                    _bf16_fp32_outside=trt_scope,
+                    _fp16_exclude_scopes=trt_fp16_exclude,
                     _build_info=build_info,
                     strongly_typed=strongly_typed,
                     force_precision=force_precision,
@@ -1113,6 +1258,11 @@ def export(
                 prompt_channels=metadata_prompt_channels,
                 prompt_sigma=metadata_prompt_sigma,
                 prompt_vis_power=metadata_prompt_vis_power,
+                prompt_symmetrize_pairs=metadata_prompt_symmetrize_pairs,
+                oriented_crop_zero_target_prompt_on_fallback=(
+                    metadata_oriented_crop_zero_target_prompt_on_fallback
+                ),
+                chirality_flip_idx=metadata_chirality_flip_idx,
                 peak_graph=metadata_peak_graph,
             )
             trt_metadata.save(export_dir / "model.trt.metadata.json")
@@ -1162,6 +1312,11 @@ def export(
 
         centroid_model.eval()
         instance_model.eval()
+        if fuse_bn:
+            if hasattr(centroid_model, "fuse_bn_for_export"):
+                centroid_model.fuse_bn_for_export()
+            if hasattr(instance_model, "fuse_bn_for_export"):
+                instance_model.fuse_bn_for_export()
         centroid_model.to(device)
         instance_model.to(device)
 
@@ -1308,6 +1463,7 @@ def export(
                         if opt_batch_size is not None
                         else None
                     ),
+                    opt_batch_size=opt_batch_size,
                     **trt_workspace_kwargs,
                     verbose=True,
                     # As for the ONNX graph: only the centroid model sees the frame.
@@ -1395,6 +1551,11 @@ def export(
 
         centroid_model.eval()
         instance_model.eval()
+        if fuse_bn:
+            if hasattr(centroid_model, "fuse_bn_for_export"):
+                centroid_model.fuse_bn_for_export()
+            if hasattr(instance_model, "fuse_bn_for_export"):
+                instance_model.fuse_bn_for_export()
         centroid_model.to(device)
         instance_model.to(device)
 
@@ -1537,6 +1698,7 @@ def export(
                         if opt_batch_size is not None
                         else None
                     ),
+                    opt_batch_size=opt_batch_size,
                     **trt_workspace_kwargs,
                     verbose=True,
                     # As for the ONNX graph: only the centroid model sees the frame.

@@ -564,7 +564,14 @@ def _build_predictor(
     mask_cleanup_radius,
     distance_gate_alpha,
     bbox_nms_iou,
-    merge_fragments,
+    bbox_vis_beta=None,
+    probpose_threshold=None,
+    chirality_prior=None,
+    chirality_view=None,
+    pose_nms_oks_threshold=None,
+    pose_nms_box_iou=None,
+    return_features=False,
+    merge_fragments=False,
     merge_method,
     merge_thresholds,
     merge_w_valley,
@@ -675,6 +682,20 @@ def _build_predictor(
         build_kwargs["mask_cleanup_radius"] = mask_cleanup_radius
         build_kwargs["distance_gate_alpha"] = distance_gate_alpha
         build_kwargs["bbox_nms_iou"] = bbox_nms_iou
+        if bbox_vis_beta is not None:
+            build_kwargs["bbox_vis_beta"] = bbox_vis_beta
+        if probpose_threshold is not None:
+            build_kwargs["probpose_threshold"] = probpose_threshold
+        if chirality_prior is not None:
+            build_kwargs["chirality_prior"] = chirality_prior
+        if chirality_view is not None:
+            build_kwargs["chirality_view"] = chirality_view
+        if pose_nms_oks_threshold is not None:
+            build_kwargs["pose_nms_oks_threshold"] = pose_nms_oks_threshold
+        if pose_nms_box_iou is not None:
+            build_kwargs["pose_nms_box_iou"] = pose_nms_box_iou
+        if return_features:
+            build_kwargs["return_features"] = True
         build_kwargs["merge_fragments"] = merge_fragments
         build_kwargs["merge_method"] = merge_method
         build_kwargs["merge_thresholds"] = merge_thresholds
@@ -734,13 +755,27 @@ def _build_predictor(
                 f"memory_format={memory_format!r} is ignored for an exported "
                 "model directory; it applies to trained checkpoints only."
             )
-        if _is_box_detector_export(export_dir):
-            # A lone exported box detector decodes on the host, like the same
-            # export next to a pose model: the score and NMS thresholds apply.
+        if _is_box_detector_export(export_dir) or isinstance(export_dir, (list, tuple)):
+            # A lone exported box detector (or 2-stage export pair) decodes on the
+            # host: score and NMS thresholds apply.
             if peak_threshold is not None:
                 build_kwargs["peak_conf_threshold"] = peak_threshold
             if bbox_nms_iou is not None:
                 build_kwargs["bbox_nms_iou"] = bbox_nms_iou
+        if bbox_vis_beta is not None:
+            build_kwargs["bbox_vis_beta"] = bbox_vis_beta
+        if probpose_threshold is not None:
+            build_kwargs["probpose_threshold"] = probpose_threshold
+        if chirality_prior is not None:
+            build_kwargs["chirality_prior"] = chirality_prior
+        if chirality_view is not None:
+            build_kwargs["chirality_view"] = chirality_view
+        if pose_nms_oks_threshold is not None:
+            build_kwargs["pose_nms_oks_threshold"] = pose_nms_oks_threshold
+        if pose_nms_box_iou is not None:
+            build_kwargs["pose_nms_box_iou"] = pose_nms_box_iou
+        if return_features:
+            build_kwargs["return_features"] = True
         predictor = Predictor.from_export_dir(export_dir, **build_kwargs)
 
     part_stream = None
@@ -770,7 +805,7 @@ def predict(
     source: Any,
     *,
     model_paths: Optional[List[str]] = None,
-    export_dir: Optional[str] = None,
+    export_dir: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None,
     # Construction-time (model/device)
     device: str = "auto",
     batch_size: int = 4,
@@ -805,8 +840,15 @@ def predict(
     full_res_masks: bool = False,
     mask_output: str = "mask",
     polygon_epsilon: float = 0.01,
-    # Bounding-box detector knob (construction-time; bbox_* models only)
+    # Bounding-box detector & pose post-processing knobs
     bbox_nms_iou: Optional[float] = None,
+    bbox_vis_beta: Optional[float] = None,
+    probpose_threshold: Optional[float] = None,
+    chirality_prior: Optional[str] = None,
+    chirality_view: Optional[str] = None,
+    pose_nms_oks_threshold: Optional[float] = None,
+    pose_nms_box_iou: Optional[float] = None,
+    return_features: bool = False,
     # Copy each uint8 batch to the GPU before preprocessing (CUDA; not export_dir)
     upload_batches: bool = False,
     # Weight layout of every model ("channels_last": faster convs on NVIDIA GPUs)
@@ -956,6 +998,19 @@ def predict(
             (``None``: the style default, 0.45 for SSD / off for CenterNet; ``1.0``
             disables it). ``peak_threshold`` is their score threshold and
             ``max_instances`` their per-frame detection cap.
+        bbox_vis_beta: Visibility rescoring exponent for keypoint DETR detectors
+            (``None`` / ``0.0`` disables rescoring).
+        probpose_threshold: Minimum ProbPose in-crop probability to retain
+            predicted keypoints (``None`` / ``0.0`` disables filtering).
+        chirality_prior: Handedness prior (``"auto"``, ``"positive"``, or
+            ``"negative"``) for view-factored chirality pose models.
+        chirality_view: CLI alias for ``chirality_prior``.
+        pose_nms_oks_threshold: Optional Stage-2 Pose-OKS duplicate NMS threshold
+            for top-down pipelines.
+        pose_nms_box_iou: Box-IoU threshold for unconditional duplicate
+            suppression when ``pose_nms_oks_threshold`` is enabled.
+        return_features: Populate ``Outputs.pred_query_features`` for ``bbox_detr``
+            detectors when ``True`` (off by default).
         upload_batches: Copy each ``uint8`` batch of frames to the GPU before
             preprocessing when ``device`` is CUDA, so the resize / letterbox, the
             crops' frame-size match and the cropping run there instead of on the
@@ -1226,6 +1281,13 @@ def predict(
         mask_cleanup_radius=mask_cleanup_radius,
         distance_gate_alpha=distance_gate_alpha,
         bbox_nms_iou=bbox_nms_iou,
+        bbox_vis_beta=bbox_vis_beta,
+        probpose_threshold=probpose_threshold,
+        chirality_prior=chirality_prior,
+        chirality_view=chirality_view,
+        pose_nms_oks_threshold=pose_nms_oks_threshold,
+        pose_nms_box_iou=pose_nms_box_iou,
+        return_features=return_features,
         merge_fragments=merge_fragments,
         merge_method=merge_method,
         merge_thresholds=merge_thresholds,
@@ -1348,6 +1410,13 @@ def open_stream(
     preprocess_config: Optional[Any] = None,
     anchor_part: Optional[str] = None,
     bbox_nms_iou: Optional[float] = None,
+    bbox_vis_beta: Optional[float] = None,
+    probpose_threshold: Optional[float] = None,
+    chirality_prior: Optional[str] = None,
+    chirality_view: Optional[str] = None,
+    pose_nms_oks_threshold: Optional[float] = None,
+    pose_nms_box_iou: Optional[float] = None,
+    return_features: bool = False,
     flip_test: bool = False,
     upload_batches: bool = False,
     frames_on_gpu: bool = False,
@@ -1393,6 +1462,13 @@ def open_stream(
         preprocess_config: As for :func:`predict`.
         anchor_part: As for :func:`predict`.
         bbox_nms_iou: As for :func:`predict` (box detectors).
+        bbox_vis_beta: As for :func:`predict`.
+        probpose_threshold: As for :func:`predict`.
+        chirality_prior: As for :func:`predict`.
+        chirality_view: As for :func:`predict`.
+        pose_nms_oks_threshold: As for :func:`predict`.
+        pose_nms_box_iou: As for :func:`predict`.
+        return_features: As for :func:`predict`.
         flip_test: As for :func:`predict`.
         upload_batches: As for :func:`predict`: each pushed frame is copied to the
             GPU before the first stage (a tensor frame is moved there); the pose
@@ -1470,6 +1546,13 @@ def open_stream(
         peak_threshold=peak_threshold,
         max_instances=max_instances,
         bbox_nms_iou=bbox_nms_iou,
+        bbox_vis_beta=bbox_vis_beta,
+        probpose_threshold=probpose_threshold,
+        chirality_prior=chirality_prior,
+        chirality_view=chirality_view,
+        pose_nms_oks_threshold=pose_nms_oks_threshold,
+        pose_nms_box_iou=pose_nms_box_iou,
+        return_features=return_features,
         flip_test=flip_test,
         upload_batches=_resolve_upload_batches(upload_batches, frames_on_gpu),
         runtime=runtime,
@@ -1506,6 +1589,8 @@ def _is_box_detector_export(export_dir) -> bool:
 
     from sleap_nn.inference.exported_network import _NETWORK_ONLY_TYPES
 
+    if isinstance(export_dir, (list, tuple)):
+        return False
     meta = Path(export_dir) / "export_metadata.json"
     try:
         return json.loads(meta.read_text()).get("model_type") in _NETWORK_ONLY_TYPES

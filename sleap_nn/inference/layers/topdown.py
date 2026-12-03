@@ -291,6 +291,12 @@ class TopDownLayer:
                         ~keep[..., None], float("nan")
                     ).to(device)
                 )
+            if centroid_out.pred_query_features is not None:
+                extra["pred_query_features"] = (
+                    centroid_out.pred_query_features.masked_fill(
+                        ~keep[..., None], float("nan")
+                    ).to(device)
+                )
             out = attrs.evolve(
                 out,
                 pred_bboxes=boxes.masked_fill(~keep[..., None], float("nan")).to(
@@ -815,7 +821,9 @@ class TopDownLayer:
         kwargs: dict[str, Any] = {}
         if prompts is not None:
             kwargs["prompts"] = prompts
-        if self.chirality_prior is not None:
+        if self.chirality_prior is not None and isinstance(
+            self.centered_instance_layer, CenteredInstanceLayer
+        ):
             kwargs["chirality_prior"] = self.chirality_prior
         return self.centered_instance_layer.predict(crops, **kwargs)
 
@@ -884,6 +892,9 @@ class TopDownLayer:
         """
         try:
             model = self.centered_instance_layer.backend.model
+            n_nodes_attr = getattr(model, "n_nodes", None)
+            if isinstance(n_nodes_attr, int) and n_nodes_attr > 0:
+                return n_nodes_attr
             head = next(
                 (
                     m.head_layers[0]

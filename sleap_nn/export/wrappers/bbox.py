@@ -38,21 +38,35 @@ class BBoxONNXWrapper(BaseExportWrapper):
     the graph would be frozen to the size of the trace input.
     """
 
-    def __init__(self, model: nn.Module, model_type: str):
+    def __init__(
+        self,
+        model: nn.Module,
+        model_type: str,
+        export_query_features: bool = False,
+    ):
         """Initialize.
 
         Args:
             model: The underlying ``Model`` (backbone + detector heads).
             model_type: ``"bbox_centernet"``, ``"bbox_ssd"`` or ``"bbox_detr"``.
+            export_query_features: ``bbox_detr`` only: also emit final decoder
+                query embeddings as ``pred_query_features`` ``(B, Q, D)`` for
+                external scorers (default ``False``).
         """
         super().__init__(model)
         if model_type not in BBOX_EXPORT_OUTPUTS:
             raise ValueError(f"{model_type} is not a bounding-box model type.")
+        if export_query_features and model_type != "bbox_detr":
+            raise ValueError(
+                "export_query_features is only supported for bbox_detr models, "
+                f"got {model_type!r}."
+            )
         self.model_type = model_type
         self.has_keypoints = bool(
             model_type == "bbox_detr"
             and getattr(getattr(model, "detr", None), "num_keypoints", 0)
         )
+        self.export_query_features = bool(export_query_features)
 
     @property
     def output_names(self) -> list[str]:
@@ -60,11 +74,19 @@ class BBoxONNXWrapper(BaseExportWrapper):
         names = list(BBOX_EXPORT_OUTPUTS[self.model_type])
         if self.has_keypoints:
             names.extend(["pred_keypoints", "pred_keypoint_logits"])
+        if self.export_query_features:
+            names.append("pred_query_features")
         return names
 
     def forward(self, image: torch.Tensor) -> Dict[str, torch.Tensor]:
         """Run the network and return the decoder-ready head outputs."""
-        out = self.model(self._normalize_uint8(image))
+        if self.export_query_features:
+            from sleap_nn.architectures.detr.model import detr_query_features_context
+
+            with detr_query_features_context(True):
+                out = self.model(self._normalize_uint8(image))
+        else:
+            out = self.model(self._normalize_uint8(image))
         if self.model_type == "bbox_centernet":
             return {
                 "BBoxCenterHead": torch.sigmoid(out["BBoxCenterHead"]),
@@ -76,5 +98,7 @@ class BBoxONNXWrapper(BaseExportWrapper):
             if self.has_keypoints:
                 res["pred_keypoints"] = out["pred_keypoints"]
                 res["pred_keypoint_logits"] = out["pred_keypoint_logits"]
+            if self.export_query_features:
+                res["pred_query_features"] = out["pred_query_features"]
             return res
         return {"SSDHead": out["SSDHead"]}

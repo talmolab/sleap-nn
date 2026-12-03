@@ -33,6 +33,7 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Sequence,
     Union,
 )
 
@@ -673,6 +674,8 @@ def _attach_keypoint_crop_options(layer: TopDownLayer, cfg: Any, detector: Any) 
     Both read stage 1's keypoints, matched to the configured node names through
     the detector's skeleton (a node the detector does not predict is missing).
     """
+    from dataclasses import replace
+
     from omegaconf import OmegaConf
 
     from sleap_nn.architectures.prompt_adapter import PromptSpec
@@ -686,6 +689,21 @@ def _attach_keypoint_crop_options(layer: TopDownLayer, cfg: Any, detector: Any) 
     prompts = PromptSpec.from_preprocessing(
         OmegaConf.select(cfg, "data_config.preprocessing", default=None), part_names
     )
+    # Honor prompt/fallback metadata recorded in export_metadata.json when stage 2
+    # is an exported network (e.g. RefinedPeaks TRT/ONNX).
+    stage2_model = getattr(
+        getattr(layer.centered_instance_layer, "backend", None), "model", None
+    )
+    meta_sym_pairs = getattr(stage2_model, "prompt_symmetrize_pairs", None)
+    if prompts is not None and meta_sym_pairs is not None:
+        prompts = replace(
+            prompts, symmetrize_pairs=tuple((int(a), int(b)) for a, b in meta_sym_pairs)
+        )
+    meta_zero_fb = getattr(
+        stage2_model, "oriented_crop_zero_target_prompt_on_fallback", None
+    )
+    if meta_zero_fb is not None:
+        layer.zero_target_prompt_on_fallback = bool(meta_zero_fb)
     layer.oriented_crop = oriented
     layer.prompt_spec = prompts
     if oriented is None and prompts is None:
@@ -807,13 +825,20 @@ def _build_centered_instance_layer(
     instance_model: Any, device: str
 ) -> CenteredInstanceLayer:
     """Wrap a ``FindInstancePeaks`` model in a ``CenteredInstanceLayer``."""
+    is_refined_peaks = bool(
+        getattr(instance_model.torch_model, "is_refined_peaks", False)
+    )
     return CenteredInstanceLayer(
         backend=TorchBackend(model=instance_model.torch_model, device=device),
         output_stride=instance_model.output_stride,
-        max_stride=instance_model.max_stride,
+        # Refined-peaks exports apply input_scale resize and stride padding inside
+        # the graph, so the host layer passes raw crops straight through.
+        max_stride=1 if is_refined_peaks else instance_model.max_stride,
         flip_test=getattr(instance_model, "flip_test", False),
         flip_idx=getattr(instance_model, "flip_idx", None),
-        preprocess_config=PreprocessConfig(scale=instance_model.input_scale),
+        preprocess_config=PreprocessConfig(
+            scale=1.0 if is_refined_peaks else instance_model.input_scale
+        ),
         postprocess_config=PostprocessConfig(
             peak_threshold=instance_model.peak_threshold,
             refinement=instance_model.refinement or "none",
@@ -1236,21 +1261,82 @@ def _refuse_network_only_export_dir(export_dir: Path, metadata_path: Path) -> No
         )
 
 
-def _refuse_refined_peaks_export(export_dir: Path, metadata: Any) -> None:
-    """Refuse a refined-peaks graph (``sleap-nn export --peak-refinement``).
+def _resolve_chirality_prior(
+    chirality_prior: Optional[str] = None,
+    chirality_view: Optional[str] = None,
+    *,
+    default: Optional[str] = "auto",
+) -> Optional[str]:
+    """Resolve ``chirality_prior`` and its CLI alias ``chirality_view``."""
+    p = chirality_prior.lower() if isinstance(chirality_prior, str) else chirality_prior
+    v = chirality_view.lower() if isinstance(chirality_view, str) else chirality_view
+    if p is not None and v is not None and p != v:
+        raise ValueError(
+            f"Conflicting chirality_prior={chirality_prior!r} and "
+            f"chirality_view={chirality_view!r}; pass only one."
+        )
+    resolved = p if p is not None else (v if v is not None else default)
+    if resolved is not None and resolved not in ("auto", "positive", "negative"):
+        raise ValueError(
+            "chirality_prior / chirality_view must be 'auto', 'positive', or "
+            f"'negative'; got {resolved!r}."
+        )
+    return resolved
 
-    Its outputs (``peaks_px``, ``peak_vals``, ProbPose) and inputs (``float32``
-    images, ``prompt_maps``) differ from the standard graph the export layers
-    read, and it applies no thresholds; the runtime does not consume it yet.
-    """
-    if getattr(metadata, "peak_graph", None) is None:
+
+def _apply_postprocess_knobs(
+    layer: Any,
+    *,
+    bbox_vis_beta: Optional[float] = None,
+    probpose_threshold: Optional[float] = None,
+    chirality_prior: Optional[str] = None,
+    pose_nms_oks_threshold: Optional[float] = None,
+    pose_nms_box_iou: Optional[float] = None,
+    return_features: Optional[bool] = None,
+) -> None:
+    """Apply postprocess inference knobs onto a constructed layer composition."""
+    if bbox_vis_beta is not None and float(bbox_vis_beta) < 0.0:
+        raise ValueError(f"bbox_vis_beta must be >= 0, got {bbox_vis_beta!r}.")
+
+    def _update_target(target: Any, overrides: dict) -> None:
+        if not overrides or not hasattr(target, "postprocess_config"):
+            return
+        cfg = target.postprocess_config
+        filtered = {k: v for k, v in overrides.items() if hasattr(cfg, k)}
+        if filtered:
+            target.postprocess_config = attrs.evolve(cfg, **filtered)
+
+    bbox_overrides: dict = {}
+    if bbox_vis_beta is not None:
+        bbox_overrides["bbox_vis_beta"] = float(bbox_vis_beta)
+    if return_features is not None:
+        bbox_overrides["return_features"] = bool(return_features)
+
+    pose_overrides: dict = {}
+    if probpose_threshold is not None:
+        pose_overrides["probpose_threshold"] = float(probpose_threshold)
+    if chirality_prior is not None:
+        pose_overrides["chirality_prior"] = chirality_prior
+    if pose_nms_oks_threshold is not None:
+        pose_overrides["pose_nms_oks_threshold"] = float(pose_nms_oks_threshold)
+    if pose_nms_box_iou is not None:
+        pose_overrides["pose_nms_box_iou"] = float(pose_nms_box_iou)
+
+    if isinstance(layer, TopDownLayer):
+        if isinstance(layer.centroid_layer, BBoxLayer):
+            _update_target(layer.centroid_layer, bbox_overrides)
+        _update_target(layer.centered_instance_layer, pose_overrides)
+        if chirality_prior is not None and isinstance(
+            layer.centered_instance_layer, CenteredInstanceLayer
+        ):
+            layer.chirality_prior = chirality_prior
         return
-    raise ValueError(
-        f"{export_dir} holds a refined-peaks graph (`sleap-nn export "
-        "--peak-refinement`), which `sleap-nn predict` / `track` and the "
-        "Predictor API do not run yet: use it from your own runtime. To predict "
-        "with sleap-nn, export the model again without --peak-refinement."
-    )
+
+    target = getattr(layer, "inner", layer)
+    if isinstance(target, BBoxLayer):
+        _update_target(target, bbox_overrides)
+    elif hasattr(target, "postprocess_config"):
+        _update_target(target, {**bbox_overrides, **pose_overrides})
 
 
 def _build_export_backend(runtime: str, model_path: Path, device: str):
@@ -1276,6 +1362,14 @@ def _select_export_layer(
     peak_conf_threshold: Optional[float] = None,
     export_dir: Optional[Path] = None,
     bbox_nms_iou: Optional[float] = None,
+    runtime: str = "auto",
+    device: str = "auto",
+    bbox_vis_beta: Optional[float] = None,
+    probpose_threshold: Optional[float] = None,
+    chirality_prior: str = "auto",
+    pose_nms_oks_threshold: Optional[float] = None,
+    pose_nms_box_iou: Optional[float] = None,
+    return_features: bool = False,
 ):
     """Dispatch on ``metadata.model_type`` to build the right export adapter."""
     from sleap_nn.inference.layers.exported import (
@@ -1303,6 +1397,36 @@ def _select_export_layer(
             input_channels=input_channels,
         )
     if model_type == "centered_instance":
+        if getattr(metadata, "peak_graph", None) is not None and export_dir is not None:
+            from sleap_nn.inference.exported_network import ExportedNetwork
+
+            exported_net = ExportedNetwork(
+                export_dir, runtime=runtime, device=device, backend=backend
+            )
+            return CenteredInstanceLayer(
+                backend=TorchBackend(
+                    model=exported_net, device=str(exported_net.out_device)
+                ),
+                output_stride=int(metadata.output_stride),
+                max_stride=1,
+                preprocess_config=PreprocessConfig(scale=1.0),
+                postprocess_config=PostprocessConfig(
+                    peak_threshold=(
+                        float(peak_conf_threshold)
+                        if peak_conf_threshold is not None
+                        else 0.2
+                    ),
+                    probpose_threshold=(
+                        0.0 if probpose_threshold is None else float(probpose_threshold)
+                    ),
+                    chirality_prior=chirality_prior,
+                    pose_nms_oks_threshold=pose_nms_oks_threshold,
+                    pose_nms_box_iou=(
+                        0.60 if pose_nms_box_iou is None else float(pose_nms_box_iou)
+                    ),
+                    return_confmaps=return_confmaps,
+                ),
+            )
         return ExportedCenteredInstanceLayer(
             backend=backend,
             return_confmaps=return_confmaps,
@@ -1426,7 +1550,10 @@ def _select_export_layer(
                 resize_mode=pre.get("resize_mode") or "letterbox",
             ),
             postprocess_config=PostprocessConfig(
-                peak_threshold=score, max_instances=max_instances
+                peak_threshold=score,
+                max_instances=max_instances,
+                bbox_vis_beta=bbox_vis_beta,
+                return_features=bool(return_features),
             ),
         )
 
@@ -1823,6 +1950,13 @@ class Predictor:
         mask_output: str = "mask",
         polygon_epsilon: float = 0.01,
         bbox_nms_iou: Optional[float] = None,
+        bbox_vis_beta: Optional[float] = None,
+        probpose_threshold: Optional[float] = None,
+        chirality_prior: Optional[str] = None,
+        chirality_view: Optional[str] = None,
+        pose_nms_oks_threshold: Optional[float] = None,
+        pose_nms_box_iou: Optional[float] = None,
+        return_features: bool = False,
         flip_test: bool = False,
         boxes: Optional[str] = None,
         box_score_threshold: float = 0.0,
@@ -1919,6 +2053,20 @@ class Predictor:
             bbox_nms_iou: Class-wise IoU-NMS threshold for ``bbox_*`` detectors.
                 ``None`` (default) uses the style's default (0.45 for SSD, off for
                 CenterNet, whose peak NMS already dedupes); ``1.0`` disables it.
+            bbox_vis_beta: Visibility rescoring exponent for keypoint DETR
+                detectors (``p_det * mean(kpt_vis) ** beta``); ``None`` / ``0.0``
+                disables rescoring.
+            probpose_threshold: Minimum ProbPose in-crop probability required to
+                keep predicted keypoints; ``None`` / ``0.0`` disables filtering.
+            chirality_prior: Handedness prior (``"auto"``, ``"positive"``, or
+                ``"negative"``) for view-factored chirality pose models.
+            chirality_view: CLI alias for ``chirality_prior``.
+            pose_nms_oks_threshold: Optional Stage-2 Pose-OKS duplicate NMS
+                threshold in ``[0, 1]`` for top-down pipelines.
+            pose_nms_box_iou: Box-IoU threshold in ``[0, 1]`` for unconditional
+                duplicate suppression when ``pose_nms_oks_threshold`` is set.
+            return_features: When ``True``, populate ``Outputs.pred_query_features``
+                for ``bbox_detr`` detectors (off by default).
             flip_test: Top-down ``centered_instance`` models only: also run the
                 centered-instance model on the horizontally mirrored crops and
                 average the confmaps (symmetric nodes swapped using the skeleton
@@ -2048,6 +2196,18 @@ class Predictor:
             layer = _seed_from_boxes(
                 layer, loaded, model_types, device, boxes, box_score_threshold
             )
+        resolved_chirality = _resolve_chirality_prior(
+            chirality_prior, chirality_view, default="auto"
+        )
+        _apply_postprocess_knobs(
+            layer,
+            bbox_vis_beta=bbox_vis_beta,
+            probpose_threshold=probpose_threshold,
+            chirality_prior=resolved_chirality,
+            pose_nms_oks_threshold=pose_nms_oks_threshold,
+            pose_nms_box_iou=pose_nms_box_iou,
+            return_features=return_features,
+        )
         autocast_backends = _set_autocast_precision(layer, precision)
         if precision != "32":
             _warn_precision_scope(precision, device, autocast_backends)
@@ -2130,7 +2290,7 @@ class Predictor:
     @classmethod
     def from_export_dir(
         cls,
-        export_dir: Union[str, Any],
+        export_dir: Union[str, Path, Sequence[Union[str, Path]]],
         *,
         runtime: str = "auto",
         device: str = "auto",
@@ -2145,14 +2305,27 @@ class Predictor:
         peak_conf_threshold: Optional[float] = None,
         emit_centroid: str = "instance",
         bbox_nms_iou: Optional[float] = None,
+        bbox_vis_beta: Optional[float] = None,
+        probpose_threshold: Optional[float] = None,
+        chirality_prior: Optional[str] = None,
+        chirality_view: Optional[str] = None,
+        pose_nms_oks_threshold: Optional[float] = None,
+        pose_nms_box_iou: Optional[float] = None,
+        return_features: bool = False,
     ) -> "Predictor":
-        """Build a :class:`Predictor` from an exported ONNX/TensorRT directory.
+        """Build a :class:`Predictor` from one or more exported ONNX/TensorRT directories.
+
+        Accepts either a single export directory (single-stage model, detector,
+        combined top-down bundle, or refined-peaks ``centered_instance`` export)
+        or a sequence of two export directories (e.g. ``[detector_export_dir,
+        pose_refined_export_dir]``) composed as a native two-stage top-down
+        pipeline.
 
         Args:
-            export_dir: Directory containing ``export_metadata.json`` +
-                ``model.onnx`` or ``model.trt``. A ``--network-only`` crop-model
-                export is refused: it stands in for its checkpoint, so pass it
-                to :meth:`from_model_paths` instead.
+            export_dir: Directory (or sequence of directories) containing
+                ``export_metadata.json`` + ``model.onnx`` or ``model.trt``. A lone
+                ``--network-only`` crop-model export is refused: it stands in for
+                its checkpoint, so pass it to :meth:`from_model_paths` instead.
             runtime: ``"auto"`` (prefer TRT on CUDA, else ONNX), ``"onnx"``, or
                 ``"tensorrt"``.
             device: Device string.
@@ -2161,26 +2334,81 @@ class Predictor:
             filter_config: Post-inference :class:`FilterConfig`.
             paf_workers: CPU workers for bottom-up PAF grouping.
             tracker_config: :class:`TrackerConfig` for tracking.
-            max_instances: Cap on instances per frame (bottom-up).
+            max_instances: Cap on instances per frame.
             min_instance_peaks: Min peaks for a valid instance (bottom-up).
             min_line_scores: Per-edge match threshold (bottom-up).
-            peak_conf_threshold: Runtime peak-confidence threshold for the
-                exported bottom-up path. Gates PAF candidate connections by the
-                src/dst peak confidence (legacy parity). Defaults to the
-                threshold baked at export time (``metadata.peak_threshold``).
-                Note the wrapper already bakes a peak threshold during peak
-                finding, so this can only *tighten* beyond the baked value.
+            peak_conf_threshold: Runtime peak-confidence threshold.
             emit_centroid: Centroid-only output representation for an exported
-                standalone centroid model: ``"instance"`` (default; single-node
-                ``PredictedInstance``, frontend-compatible), ``"centroid"``
-                (``sio.PredictedCentroid``), or ``"both"``. Honored only for
-                ``ExportedCentroidLayer``; mirrors ``from_model_paths`` so the
-                exported runtime matches the checkpoint path.
-            bbox_nms_iou: Box detector exports: class-wise IoU-NMS threshold, as
-                ``from_model_paths(bbox_nms_iou=...)``; ``None`` keeps the
-                detector style's default. Ignored for other exports.
+                standalone centroid model.
+            bbox_nms_iou: Box detector exports: class-wise IoU-NMS threshold.
+            bbox_vis_beta: Visibility rescoring exponent for keypoint DETR detectors.
+            probpose_threshold: Minimum ProbPose in-crop probability to keep keypoints.
+            chirality_prior: Handedness prior (``"auto"``, ``"positive"``, ``"negative"``)
+                for view-factored chirality models.
+            chirality_view: CLI alias for ``chirality_prior``.
+            pose_nms_oks_threshold: Optional Stage-2 Pose-OKS duplicate NMS threshold.
+            pose_nms_box_iou: Box-IoU threshold for Pose-OKS duplicate NMS.
+            return_features: Return DETR ``pred_query_features`` on ``Outputs`` when
+                present in the exported graph.
         """
         from sleap_nn.export.metadata import ExportMetadata
+
+        resolved_chirality = _resolve_chirality_prior(
+            chirality_prior, chirality_view, default="auto"
+        )
+
+        if isinstance(export_dir, (list, tuple)):
+            if len(export_dir) == 0:
+                raise ValueError("export_dir sequence must not be empty.")
+            if len(export_dir) == 1:
+                export_dir = export_dir[0]
+            else:
+                dirs = [Path(d) for d in export_dir]
+                for d in dirs:
+                    mp = d / "export_metadata.json"
+                    if not mp.exists():
+                        raise FileNotFoundError(
+                            f"export_metadata.json not found at {mp}. "
+                            "Pass directories written by `sleap-nn export`."
+                        )
+                    _resolve_export_runtime(d, runtime, device)
+                resolved_dev = device
+                if str(resolved_dev) == "auto":
+                    resolved_dev = (
+                        "cuda"
+                        if torch.cuda.is_available()
+                        else "mps" if torch.backends.mps.is_available() else "cpu"
+                    )
+                from sleap_nn.inference.exported_network import FORCE_EXPORT_NETWORK
+
+                _force_token = FORCE_EXPORT_NETWORK.set(True)
+                try:
+                    return cls.from_model_paths(
+                        [str(d) for d in dirs],
+                        device=resolved_dev,
+                        batch_size=batch_size,
+                        peak_threshold=(
+                            peak_conf_threshold
+                            if peak_conf_threshold is not None
+                            else 0.2
+                        ),
+                        max_instances=max_instances,
+                        return_confmaps=return_confmaps,
+                        filter_config=filter_config,
+                        paf_workers=paf_workers,
+                        tracker_config=tracker_config,
+                        emit_centroid=emit_centroid,
+                        bbox_nms_iou=bbox_nms_iou,
+                        bbox_vis_beta=bbox_vis_beta,
+                        probpose_threshold=probpose_threshold,
+                        chirality_prior=resolved_chirality,
+                        pose_nms_oks_threshold=pose_nms_oks_threshold,
+                        pose_nms_box_iou=pose_nms_box_iou,
+                        return_features=return_features,
+                        export_runtime=runtime,
+                    )
+                finally:
+                    FORCE_EXPORT_NETWORK.reset(_force_token)
 
         export_dir = Path(export_dir)
 
@@ -2192,7 +2420,6 @@ class Predictor:
             )
         _refuse_network_only_export_dir(export_dir, metadata_path)
         metadata = ExportMetadata.load(metadata_path)
-        _refuse_refined_peaks_export(export_dir, metadata)
 
         runtime, model_path = _resolve_export_runtime(export_dir, runtime, device)
         backend = _build_export_backend(runtime, model_path, device)
@@ -2215,6 +2442,14 @@ class Predictor:
             peak_conf_threshold=resolved_peak_conf,
             export_dir=export_dir,
             bbox_nms_iou=bbox_nms_iou,
+            runtime=runtime,
+            device=device,
+            bbox_vis_beta=bbox_vis_beta,
+            probpose_threshold=probpose_threshold,
+            chirality_prior=resolved_chirality,
+            pose_nms_oks_threshold=pose_nms_oks_threshold,
+            pose_nms_box_iou=pose_nms_box_iou,
+            return_features=return_features,
         )
 
         skeleton = _skeleton_from_export(export_dir, metadata)
@@ -2770,12 +3005,19 @@ class Predictor:
         max_instances: Optional[int] = None,
         integral_refinement: Optional[str] = None,
         integral_patch_size: Optional[int] = None,
+        bbox_vis_beta: Optional[float] = None,
+        probpose_threshold: Optional[float] = None,
+        chirality_prior: Optional[str] = None,
+        chirality_view: Optional[str] = None,
+        pose_nms_oks_threshold: Optional[float] = None,
+        pose_nms_box_iou: Optional[float] = None,
         return_confmaps: Optional[bool] = None,
         return_crops: Optional[bool] = None,
         return_pafs: Optional[bool] = None,
         return_paf_graph: Optional[bool] = None,
         return_class_maps: Optional[bool] = None,
         return_class_vectors: Optional[bool] = None,
+        return_features: Optional[bool] = None,
     ) -> Union[List[Outputs], "sio.Labels"]:
         """Run inference on a source.
 
@@ -2817,6 +3059,13 @@ class Predictor:
                 :meth:`from_model_paths`). ``None`` keeps the construction-time
                 value.
             integral_patch_size: Override integral refinement patch size.
+            bbox_vis_beta: Override keypoint DETR visibility rescoring exponent.
+            probpose_threshold: Override ProbPose in-crop keypoint threshold.
+            chirality_prior: Override view-factored chirality handedness prior
+                (``"auto"``, ``"positive"``, or ``"negative"``).
+            chirality_view: CLI alias for ``chirality_prior``.
+            pose_nms_oks_threshold: Override Stage-2 Pose-OKS duplicate NMS threshold.
+            pose_nms_box_iou: Override Stage-2 Pose-OKS box-IoU threshold.
             return_confmaps: Override whether to return confidence maps.
             return_crops: Override whether to return per-instance crops
                 (top-down only).
@@ -2828,6 +3077,8 @@ class Predictor:
                 (multi-class bottom-up).
             return_class_vectors: Override whether to return class vectors
                 (multi-class top-down).
+            return_features: Override whether to return DETR
+                ``pred_query_features`` on ``Outputs``.
 
         Returns:
             ``sio.Labels`` (default) or ``List[Outputs]`` (when
@@ -2883,12 +3134,19 @@ class Predictor:
             max_instances=max_instances,
             integral_refinement=integral_refinement,
             integral_patch_size=integral_patch_size,
+            bbox_vis_beta=bbox_vis_beta,
+            probpose_threshold=probpose_threshold,
+            chirality_prior=chirality_prior,
+            chirality_view=chirality_view,
+            pose_nms_oks_threshold=pose_nms_oks_threshold,
+            pose_nms_box_iou=pose_nms_box_iou,
             return_confmaps=return_confmaps,
             return_crops=return_crops,
             return_pafs=return_pafs,
             return_paf_graph=return_paf_graph,
             return_class_maps=return_class_maps,
             return_class_vectors=return_class_vectors,
+            return_features=return_features,
         )
         if self.part_stage is not None:
             self.part_stage.reset()
@@ -3031,12 +3289,19 @@ class Predictor:
         max_instances: Optional[int] = None,
         integral_refinement: Optional[str] = None,
         integral_patch_size: Optional[int] = None,
+        bbox_vis_beta: Optional[float] = None,
+        probpose_threshold: Optional[float] = None,
+        chirality_prior: Optional[str] = None,
+        chirality_view: Optional[str] = None,
+        pose_nms_oks_threshold: Optional[float] = None,
+        pose_nms_box_iou: Optional[float] = None,
         return_confmaps: Optional[bool] = None,
         return_crops: Optional[bool] = None,
         return_pafs: Optional[bool] = None,
         return_paf_graph: Optional[bool] = None,
         return_class_maps: Optional[bool] = None,
         return_class_vectors: Optional[bool] = None,
+        return_features: Optional[bool] = None,
     ) -> Iterator[Outputs]:
         """Yield one ``Outputs`` per batch from ``source``.
 
@@ -3055,6 +3320,13 @@ class Predictor:
                 :meth:`from_model_paths`). ``None`` keeps the construction-time
                 value.
             integral_patch_size: Override integral refinement patch size.
+            bbox_vis_beta: Override keypoint DETR visibility rescoring exponent.
+            probpose_threshold: Override ProbPose in-crop keypoint threshold.
+            chirality_prior: Override view-factored chirality handedness prior
+                (``"auto"``, ``"positive"``, or ``"negative"``).
+            chirality_view: CLI alias for ``chirality_prior``.
+            pose_nms_oks_threshold: Override Stage-2 Pose-OKS duplicate NMS threshold.
+            pose_nms_box_iou: Override Stage-2 Pose-OKS box-IoU threshold.
             return_confmaps: Override whether to return confidence maps.
             return_crops: Override whether to return per-instance crops
                 (top-down only).
@@ -3066,6 +3338,8 @@ class Predictor:
                 (multi-class bottom-up).
             return_class_vectors: Override whether to return class vectors
                 (multi-class top-down).
+            return_features: Override whether to return DETR
+                ``pred_query_features`` on ``Outputs``.
         """
         if self.tracker_config is not None:
             raise ValueError(
@@ -3081,12 +3355,19 @@ class Predictor:
             max_instances=max_instances,
             integral_refinement=integral_refinement,
             integral_patch_size=integral_patch_size,
+            bbox_vis_beta=bbox_vis_beta,
+            probpose_threshold=probpose_threshold,
+            chirality_prior=chirality_prior,
+            chirality_view=chirality_view,
+            pose_nms_oks_threshold=pose_nms_oks_threshold,
+            pose_nms_box_iou=pose_nms_box_iou,
             return_confmaps=return_confmaps,
             return_crops=return_crops,
             return_pafs=return_pafs,
             return_paf_graph=return_paf_graph,
             return_class_maps=return_class_maps,
             return_class_vectors=return_class_vectors,
+            return_features=return_features,
         )
         if self.part_stage is not None:
             self.part_stage.reset()
@@ -3940,12 +4221,19 @@ class Predictor:
         max_instances: Optional[int] = None,
         integral_refinement: Optional[str] = None,
         integral_patch_size: Optional[int] = None,
+        bbox_vis_beta: Optional[float] = None,
+        probpose_threshold: Optional[float] = None,
+        chirality_prior: Optional[str] = None,
+        chirality_view: Optional[str] = None,
+        pose_nms_oks_threshold: Optional[float] = None,
+        pose_nms_box_iou: Optional[float] = None,
         return_confmaps: Optional[bool] = None,
         return_crops: Optional[bool] = None,
         return_pafs: Optional[bool] = None,
         return_paf_graph: Optional[bool] = None,
         return_class_maps: Optional[bool] = None,
         return_class_vectors: Optional[bool] = None,
+        return_features: Optional[bool] = None,
     ) -> Any:
         """Return the layer to use for one predict call, with overrides applied.
 
@@ -3971,6 +4259,9 @@ class Predictor:
         """
         from sleap_nn.inference.layers.topdown import TopDownLayer
 
+        resolved_chirality = _resolve_chirality_prior(
+            chirality_prior, chirality_view, default=None
+        )
         has_any = any(
             v is not None
             for v in (
@@ -3980,16 +4271,24 @@ class Predictor:
                 max_instances,
                 integral_refinement,
                 integral_patch_size,
+                bbox_vis_beta,
+                probpose_threshold,
+                resolved_chirality,
+                pose_nms_oks_threshold,
+                pose_nms_box_iou,
                 return_confmaps,
                 return_crops,
                 return_pafs,
                 return_paf_graph,
                 return_class_maps,
                 return_class_vectors,
+                return_features,
             )
         )
         if not has_any:
             return self.layer
+        if bbox_vis_beta is not None and float(bbox_vis_beta) < 0.0:
+            raise ValueError(f"bbox_vis_beta must be >= 0, got {bbox_vis_beta!r}.")
         if integral_refinement is not None:
             # Fail before any frame is read: unknown names, and dark/local for
             # bottom-up (local-peak) keypoints.
@@ -4035,13 +4334,19 @@ class Predictor:
                 overrides["integral_patch_size"] = integral_patch_size
             if return_confmaps is not None:
                 overrides["return_confmaps"] = return_confmaps
-            # The remaining intermediate-tensor toggles all live on
+            # The remaining postprocess and intermediate-tensor toggles all live on
             # PostprocessConfig; guard with hasattr defensively (#583).
             for _name, _val in (
+                ("bbox_vis_beta", bbox_vis_beta),
+                ("probpose_threshold", probpose_threshold),
+                ("chirality_prior", resolved_chirality),
+                ("pose_nms_oks_threshold", pose_nms_oks_threshold),
+                ("pose_nms_box_iou", pose_nms_box_iou),
                 ("return_pafs", return_pafs),
                 ("return_paf_graph", return_paf_graph),
                 ("return_class_maps", return_class_maps),
                 ("return_class_vectors", return_class_vectors),
+                ("return_features", return_features),
             ):
                 if _val is not None and hasattr(old_cfg, _name):
                     overrides[_name] = _val
@@ -4057,9 +4362,13 @@ class Predictor:
             new_layer.centered_instance_layer = _copy_with_overrides(
                 self.layer.centered_instance_layer
             )
-            # return_crops lives on TopDownLayer, not on postprocess_config.
+            # return_crops and chirality_prior live on TopDownLayer too.
             if return_crops is not None:
                 new_layer.return_crops = return_crops
+            if resolved_chirality is not None and isinstance(
+                new_layer.centered_instance_layer, CenteredInstanceLayer
+            ):
+                new_layer.chirality_prior = resolved_chirality
             return new_layer
 
         targets = self._collect_postprocess_targets(self.layer)
