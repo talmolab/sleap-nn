@@ -103,7 +103,7 @@ either. Boolean options shown as `--x` / `--no-x` take either form.
 | Option | Short | Description | Values | Default |
 |--------|-------|-------------|--------|---------|
 | `--data_path` | `-i` | Video or labels (`.slp`) file, or a remote URL (`http(s)://`, `s3://`, `gs://`, `gcs://`, `az://`, `abfs://`) that sleap-io can load | `PATH` / `URL` | Required |
-| `--model_paths` | `-m` | Model dir, or its `best.ckpt` / `training_config.yaml`; an exported-model dir. Repeat for top-down | `PATH` | Required* |
+| `--model_paths` | `-m` | Model dir, or its `best.ckpt` / `training_config.yaml`; an exported-model dir; or a URL (see [Models from a URL](#models-from-a-url)). Repeat for top-down | `PATH` / `URL` | Required* |
 | `--output_path` | `-o` | Output file path | `PATH` | `<input>.predictions.slp` |
 | `--device` | `-d` | Compute device | `auto`, `cuda`, `cuda:0`, `cpu`, `mps` | `auto` |
 | `--batch_size` | `-b` | Frames per batch | `INT` | `4` |
@@ -119,6 +119,50 @@ model's `best.ckpt` or `training_config.yaml`/`.json` file — all three resolve
 to the model directory and load `best.ckpt`. (A different checkpoint such as
 `last.ckpt` still loads `best.ckpt` and warns; use `--backbone_ckpt_path` /
 `--head_ckpt_path` for a specific checkpoint.)
+
+#### Models from a URL
+
+!!! warning "Experimental"
+    This feature is experimental and may change in future releases.
+
+A `--model_paths` entry may also be a URL. The models are downloaded once into a
+local cache and the URL is replaced by the model directories found there, so one
+URL can stand for a whole model set (e.g. a centroid + centered-instance pair):
+
+```bash
+uvx sleap-nn predict -i video.mp4 -m https://example.com/mouse_topdown.zip
+```
+
+| Source | Form |
+|--------|------|
+| Archive of one or more model directories | `https://…/models.zip` (`.zip`, `.tar`, `.tar.gz`; detected by content, so a link without a file extension works). Also `s3://`, `gs://`, `gcs://`, `az://`, `abfs://` |
+| One model directory served as plain files | A URL ending in `/`, or pointing at its `model.safetensors` / `training_config.yaml` |
+| Hugging Face Hub | `hf://<org>/<repo>[/<subdir>][@<revision>]` (needs `huggingface_hub`) |
+
+Every directory holding a `training_config.yaml` is one model. Make the files to
+share with `sleap-nn export <model dir> --format safetensors`: remote models load
+only from `model.safetensors` (or an ONNX export), because a `.ckpt` checkpoint is
+a pickle and loading one runs whatever code it contains. Only model files are
+taken from an archive (weights, configs, metrics); training labels and anything
+else in it are skipped.
+
+| Option | Description | Values | Default |
+|--------|-------------|--------|---------|
+| `--allow_remote_pickle` | Also load `.ckpt` checkpoints from a remote `--model_paths` URL. Only for sources you trust | Flag | `false` |
+| `--refresh_models` | Download remote `--model_paths` URLs again instead of using the cached copy | Flag | `false` |
+
+When a source holds more models than one run needs (say a detector and two pose
+variants), pick them by directory name with `#models=`, in the order to load:
+
+```bash
+uvx sleap-nn predict -i video.mp4 -m "https://example.com/mouse_models.zip#models=detector,pose_fast"
+```
+
+Append `#sha256=<hex>` to an archive URL to pin its checksum (join options with
+`&`: `#sha256=<hex>&models=detector,pose_fast`). The cache is
+`~/.sleap/models`. Set `SLEAP_NN_MODEL_CACHE` to move it, or `SLEAP_HOME` to
+move the whole per-user SLEAP folder (the cache is then `$SLEAP_HOME/models`).
+`sleap-nn info` accepts the same URLs.
 
 The default output replaces the input's extension with `.predictions.slp`, next
 to the input (`video.mp4` → `video.predictions.slp`, `labels.pkg.slp` →
