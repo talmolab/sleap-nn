@@ -117,7 +117,7 @@ workspace, `--verify/--no-verify`), see the
 | `fp16` | fp16 (fp16's range: large activations can overflow); plain-ViT backbones keep their attention logits in fp32 by default ([below](#fp16-for-vit-backbones-fp32-attention-logits)) | TensorRT >= 10.13 |
 | `bf16` | bf16 (fp32's range, 8 significant bits); in graphs that compute coordinates (box detectors, peaks found in the graph) every layer outside the backbone stays fp32; transposed convolutions always | TensorRT >= 10.13 and a GPU with compute capability >= 8.0 (judged on the `--device` GPU, where the engine is built) |
 | `mxfp8` | **Experimental.** The `fp16` engine with the plain-ViT encoder's linear layers as block-scaled FP8 GEMMs (32 values per power-of-two scale); no calibration ([below](#mxfp8-and-nvfp4-blackwell)) | TensorRT >= 11, compute capability >= 10.0 (Blackwell), onnx >= 1.18 |
-| `nvfp4` | **Experimental.** As `mxfp8` with FP4 GEMMs (16 values per FP8 scale, fp32 global scale); needs each layer's activation range: `--calibration`, `--act-amax` or a quantization-aware-trained (QAT) model ([below](#mxfp8-and-nvfp4-blackwell)) | TensorRT >= 11, compute capability >= 10.0 (Blackwell), onnx >= 1.18 |
+| `nvfp4` | **Experimental.** As `mxfp8` with FP4 GEMMs (16 values per FP8 scale, fp32 global scale); needs each layer's activation range: `--calibration`, `--act-amax` or a [QAT](quantization-aware-training.md) model ([below](#mxfp8-and-nvfp4-blackwell)) | TensorRT >= 11, compute capability >= 10.0 (Blackwell), onnx >= 1.18 |
 
 How the reduced precisions are built depends on the TensorRT version:
 
@@ -309,7 +309,7 @@ an order of magnitude larger than the patch tokens' (in one detector, block 2's
 `fc2` input reaches ~1,040 against 7 to 210 in the other layers). The range of each
 layer is the largest of:
 
-- the range saved by quantization-aware training
+- the range saved by [quantization-aware training](quantization-aware-training.md)
   (the `nvfp4_act_amax` entry of a `.ckpt`, else `nvfp4_act_amax.json` next to the
   weights, which `--format safetensors` exports keep), or a JSON given with
   `--act-amax`;
