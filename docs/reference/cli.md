@@ -526,7 +526,11 @@ sleap-nn export MODEL_PATH [MODEL_PATH_2] [-o OUTPUT_DIR] [OPTIONS]
 |--------|-------|-------------|--------|---------|
 | `--output` | `-o` | Output directory | `PATH` | `<model dir>/exported` (top-down: `<centroid dir>/exported_topdown`; safetensors: `<model dir>_safetensors`) |
 | `--format` | `-f` | Export format | `onnx`, `tensorrt`, `both`, `safetensors` | `onnx` |
-| `--precision` | | TensorRT precision | `fp32`, `fp16`, `tf32`, `bf16` | `fp16` |
+| `--precision` | | TensorRT precision. `mxfp8` / `nvfp4` are **experimental** block-scaled precisions for Blackwell GPUs (TensorRT >= 11, compute capability >= 10.0; `--format tensorrt` or `both`) that quantize the plain-ViT encoder's linear layers (see [MXFP8 and NVFP4](../guides/export.md#mxfp8-and-nvfp4-blackwell)) | `fp32`, `fp16`, `tf32`, `bf16`, `mxfp8`, `nvfp4` | `fp16` |
+| `--calibration` | | `--precision nvfp4`: labels (`.slp`, repeatable) whose frames calibrate each quantized layer's activation range at the export's input size (box detectors). Use held-out labels. Max-merged with a QAT model's saved ranges | `PATH` | none |
+| `--calibration-frames` | | With `--calibration`: frames used, evenly spaced over the files | `INT` | `16` |
+| `--act-amax` | | `--precision nvfp4`: JSON of per-layer activation ranges, e.g. the `nvfp4_act_amax.json` written by [quantization-aware training](../guides/quantization-aware-training.md) | `PATH` | the model's own (checkpoint entry, else `nvfp4_act_amax.json` beside it) |
+| `--quant-targets` | | `--precision mxfp8` / `nvfp4`: glob(s) on module names of the linear layers to quantize (repeatable), e.g. `backbone.enc.*.mlp.fc*` | `STR` | every linear layer of the plain-ViT encoder |
 | `--max-instances` | | Max instances per frame | `INT` | `20` |
 | `--peak-refinement` | | **Experimental**, `centered_instance` (not `--network-only`): `window_soft_argmax` exports a float32 graph that refines each node's peak in the graph (`peaks_px`, `peak_vals`, plus `imcorr_xy`, `probpose`, `probpose_eoks`, `chirality` when present; no threshold applied in-graph). Runs natively in `sleap-nn predict` / `Predictor.from_export_dir`. See [Refined-peaks graph](../guides/topdown-pose-options.md#refined-peaks-graph) | `none`, `window_soft_argmax` | `none` |
 | `--soft-argmax-window` / `--soft-argmax-beta` | | Its window side and inverse temperature | `INT` / `FLOAT` | `5` / `8.0` |
