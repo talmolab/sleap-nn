@@ -493,5 +493,34 @@ def export_safetensors(
             if json_file.is_file():
                 shutil.copy2(json_file, out_dir / json_file.name)
 
+    _write_qat_amax(weights_src, src_dir, out_dir)
+
     logger.info(f"Exported weights-only safetensors bundle to {out_dir}")
     return out_dir
+
+
+def _write_qat_amax(weights_src: Path, src_dir: Path, out_dir: Path) -> None:
+    """Keep a QAT model's activation amax (``nvfp4_act_amax.json``) in an export.
+
+    From the checkpoint's own ``nvfp4_act_amax`` entry, else the source's sidecar,
+    so ``sleap-nn export --precision nvfp4`` finds it next to ``model.safetensors``.
+    """
+    from sleap_nn.export.quantization.calibration import (
+        AMAX_CHECKPOINT_KEY,
+        AMAX_SIDECAR,
+    )
+
+    if Path(weights_src).suffix == ".ckpt":
+        ckpt = torch.load(
+            Path(weights_src).as_posix(),
+            map_location="cpu",
+            mmap=True,
+            weights_only=False,
+        )
+        data = ckpt.get(AMAX_CHECKPOINT_KEY) if isinstance(ckpt, Mapping) else None
+        if data:
+            (out_dir / AMAX_SIDECAR).write_text(json.dumps(data, indent=2))
+            return
+    side = src_dir / AMAX_SIDECAR
+    if side.is_file():
+        shutil.copy2(side, out_dir / AMAX_SIDECAR)

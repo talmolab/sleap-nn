@@ -46,6 +46,20 @@ POSE_HEAD_FP32_EXCLUDE_SCOPES: Tuple[str, ...] = (
 )
 
 
+#: Block-scaled precisions (TensorRT 11, Blackwell): only the selected linear layers
+#: are quantized, the rest of the graph is the fp16 (FP16-E) graph.
+QUANTIZED_PRECISIONS: Tuple[str, ...] = ("mxfp8", "nvfp4")
+#: Every precision ``export_to_tensorrt`` builds.
+TENSORRT_PRECISIONS: Tuple[str, ...] = (
+    "fp32",
+    "tf32",
+    "fp16",
+    "bf16",
+) + QUANTIZED_PRECISIONS
+#: The GPU the quantized engines were validated on (RTX PRO 6000 Blackwell).
+_QUANTIZED_VALIDATED_CAPABILITY = (12, 0)
+
+
 def check_precision_support(
     precision: str,
     trt_version: str,
@@ -54,19 +68,48 @@ def check_precision_support(
     """Refuse a precision this GPU cannot build.
 
     Args:
-        precision: ``"fp32"``, ``"tf32"``, ``"fp16"`` or ``"bf16"``.
+        precision: ``"fp32"``, ``"tf32"``, ``"fp16"``, ``"bf16"``, ``"mxfp8"`` or
+            ``"nvfp4"``.
         trt_version: ``tensorrt.__version__`` (named in the message).
         compute_capability: The building GPU's ``(major, minor)``, or ``None`` if
             unknown.
 
     Raises:
         ValueError: An unknown precision.
-        RuntimeError: ``bf16`` on a GPU below compute capability 8.0.
+        RuntimeError: ``bf16`` on a GPU below compute capability 8.0; ``mxfp8`` /
+            ``nvfp4`` below TensorRT 11 or compute capability 10.0 (or without a
+            GPU).
     """
-    if precision not in ("fp32", "tf32", "fp16", "bf16"):
+    if precision not in TENSORRT_PRECISIONS:
         raise ValueError(
-            f"Unknown TensorRT precision {precision!r}: use fp32, tf32, fp16 or bf16."
+            f"Unknown TensorRT precision {precision!r}: use fp32, tf32, fp16, bf16, "
+            "mxfp8 or nvfp4."
         )
+    if precision in QUANTIZED_PRECISIONS:
+        if _tensorrt_version(trt_version) < (11, 0):
+            raise RuntimeError(
+                f"{precision} engines need TensorRT >= 11 (installed: {trt_version}). "
+                "Export with --precision fp16 or bf16."
+            )
+        if compute_capability is None or tuple(compute_capability) < (10, 0):
+            gpu = (
+                "no CUDA GPU was found"
+                if compute_capability is None
+                else f"this GPU is {compute_capability[0]}.{compute_capability[1]}"
+            )
+            raise RuntimeError(
+                f"{precision} engines need a Blackwell GPU (compute capability 10.0 "
+                f"or newer); {gpu} (TensorRT {trt_version}). Export with --precision "
+                "fp16 or bf16."
+            )
+        if tuple(compute_capability) != _QUANTIZED_VALIDATED_CAPABILITY:
+            _warn_once(
+                f"Note: {precision} engines were validated on compute capability "
+                f"{_QUANTIZED_VALIDATED_CAPABILITY[0]}.{_QUANTIZED_VALIDATED_CAPABILITY[1]}"
+                " (RTX PRO 6000 Blackwell) only; check this engine's accuracy against "
+                f"fp16 on your data (this GPU: {compute_capability[0]}."
+                f"{compute_capability[1]})."
+            )
     if (
         precision == "bf16"
         and compute_capability is not None
@@ -210,10 +253,11 @@ def _check_fp32_islands(recipe, precision, method, strongly_typed, trt_module) -
         raise ValueError(
             f"Unknown fp32_islands recipe {recipe!r}: use one of {_FP32_ISLAND_RECIPES}."
         )
-    if precision != "fp16":
+    if precision != "fp16" and precision not in QUANTIZED_PRECISIONS:
         raise ValueError(
-            f"fp32 attention logits apply to fp16 engines only, not {precision}: bf16 "
-            "already accumulates in fp32, and fp32 / tf32 keep everything in fp32."
+            f"fp32 attention logits apply to fp16 engines only (and to mxfp8 / "
+            f"nvfp4, built on fp16), not {precision}: bf16 already accumulates in "
+            "fp32, and fp32 / tf32 keep everything in fp32."
         )
     if method != "onnx":
         raise ValueError(
@@ -245,6 +289,7 @@ def export_to_tensorrt(
     fp32_islands: Optional[str] = "auto",
     extra_inputs: Optional[Dict[str, Tuple[Iterable[int], torch.dtype]]] = None,
     opt_batch_size: Optional[int] = None,
+    quantization=None,
 ) -> Path:
     """Export a PyTorch model to TensorRT format.
 
@@ -258,7 +303,12 @@ def export_to_tensorrt(
         input_shape: (B, C, H, W) optimal input tensor shape.
         input_dtype: Input tensor dtype (torch.uint8 or torch.float32).
         precision: Model precision - "fp32", "tf32", "fp16" or "bf16" (ONNX
-            method; the JIT method takes fp32 / tf32 / fp16).
+            method; the JIT method takes fp32 / tf32 / fp16). ``"mxfp8"`` /
+            ``"nvfp4"`` (ONNX method, TensorRT >= 11, compute capability >= 10.0):
+            the fp16 (FP16-E) graph with the layers of ``quantization`` rewritten
+            to block-scaled GEMMs (:mod:`sleap_nn.export.quantization`), always
+            strongly typed; the build fails unless TensorRT fuses every one of
+            them.
         min_shape: Minimum input shape for dynamic shapes (default: batch=1, H/W halved).
         opt_shape: Optimal input shape (default: same as input_shape).
         max_shape: Maximum input shape (default: batch=16, H/W doubled).
@@ -312,6 +362,11 @@ def export_to_tensorrt(
         opt_batch_size: Optional TensorRT optimization-profile batch size
             forwarded into ``opt_shape`` when ``opt_shape`` is not explicitly
             given (also recorded in ``_build_info``).
+        quantization: ``mxfp8`` / ``nvfp4`` only: a
+            :class:`~sleap_nn.export.quantization.QuantizationSpec` (layers, and
+            the activation ``amax`` NVFP4 needs). ``None`` with ``mxfp8``: every
+            linear layer of the plain-ViT encoder. Recorded as ``quantization`` in
+            the build info.
 
     Returns:
         Path to the exported TensorRT engine.
@@ -324,12 +379,22 @@ def export_to_tensorrt(
 
     model.eval()
     device = next(model.parameters()).device
-    if str(precision).lower() not in ("fp32", "tf32", "fp16", "bf16"):
+    if str(precision).lower() not in TENSORRT_PRECISIONS:
         raise ValueError(
-            f"Unknown TensorRT precision {precision!r}: use fp32, tf32, fp16 or bf16."
+            f"Unknown TensorRT precision {precision!r}: use fp32, tf32, fp16, bf16, "
+            "mxfp8 or nvfp4."
         )
     precision = str(precision).lower()
     info = _build_info if _build_info is not None else {}
+    quantized = precision in QUANTIZED_PRECISIONS
+    if quantized:
+        quantization = _resolve_quantization(
+            model, precision, quantization, method, trt, force_precision
+        )
+    elif quantization is not None:
+        raise ValueError(
+            f"quantization applies to --precision mxfp8 / nvfp4, not {precision}."
+        )
     auto_islands = fp32_islands == "auto"
     if auto_islands:
         fp32_islands = None  # decided below, once the precision is final
@@ -361,7 +426,7 @@ def export_to_tensorrt(
     strong = bool(strongly_typed) or _uses_strong_typing(trt)
     if (
         auto_islands
-        and precision == "fp16"
+        and (precision == "fp16" or quantized)
         and method == "onnx"
         and has_plain_vit(model)
     ):
@@ -390,9 +455,9 @@ def export_to_tensorrt(
                 strongly_typed = True  # TensorRT 10's flags cannot keep a product fp32
                 typed = ", strongly typed"
             _warn_once(
-                "Note: fp16 engine of a plain-ViT backbone: each attention logits "
-                f"product (Q.K^T) is kept in fp32{typed} (plain fp16 accumulates it in "
-                "fp16, which moves keypoints and loses boxes). "
+                f"Note: {precision} engine of a plain-ViT backbone: each attention "
+                f"logits product (Q.K^T) is kept in fp32{typed} (plain fp16 accumulates "
+                "it in fp16, which moves keypoints and loses boxes). "
                 "--no-fp32-attention-logits (fp32_islands=None) builds plain fp16."
             )
     elif fp32_islands is not None:
@@ -483,6 +548,8 @@ def export_to_tensorrt(
                 strongly_typed=strongly_typed,
                 fp32_islands=fp32_islands,
                 extra_inputs=extra_inputs,
+                # (only for mxfp8 / nvfp4: other builds call it exactly as before)
+                **({"quantization": quantization} if quantized else {}),
             )
     elif method == "jit":
         return _export_tensorrt_jit(
@@ -499,6 +566,88 @@ def export_to_tensorrt(
         )
     else:
         raise ValueError(f"Unknown method: {method}. Use 'onnx' or 'jit'.")
+
+
+def _resolve_quantization(model, precision, spec, method, trt_module, force_precision):
+    """Check an ``mxfp8`` / ``nvfp4`` request and return its ``QuantizationSpec``.
+
+    ``spec=None`` with ``mxfp8`` quantizes every linear layer of the plain-ViT
+    encoder (of ``model.model`` for an export wrapper).
+
+    Raises:
+        ValueError: The JIT method, a spec for another format, NVFP4 without a
+            spec (it needs calibrated activation ranges), or a model family whose
+            reduced-precision engines are wrong (without ``force_precision``).
+        RuntimeError: TensorRT older than 11 or onnx older than 1.18.
+    """
+    from sleap_nn.export.quantization import (
+        QUANT_FORMATS,
+        QuantizationSpec,
+        require_onnx_for_quantization,
+        select_quant_targets,
+    )
+
+    if method != "onnx":
+        raise ValueError(f"{precision} engines are built from ONNX (method='onnx').")
+    version = str(getattr(trt_module, "__version__", "0"))
+    if _tensorrt_version(version) < (11, 0):
+        raise RuntimeError(
+            f"{precision} engines need TensorRT >= 11 (installed: {version}). Export "
+            "with --precision fp16 or bf16."
+        )
+    require_onnx_for_quantization()
+    if isinstance(model, _reduced_precision_fails()) and not force_precision:
+        raise ValueError(
+            f"A {type(model).__name__} engine does not reproduce its fp32 graph in "
+            f"reduced precision; {precision} is refused (force_precision to override)."
+        )
+    if spec is None:
+        if precision == "nvfp4":
+            raise ValueError(
+                "nvfp4 needs each quantized layer's activation range (amax): pass a "
+                "QuantizationSpec with act_amax (sleap-nn export: --calibration or "
+                "--act-amax, or the nvfp4_act_amax.json of a QAT model)."
+            )
+        root = getattr(model, "model", model)
+        spec = QuantizationSpec(
+            format=precision,
+            modules=select_quant_targets(root, None, QUANT_FORMATS[precision]),
+        )
+    if spec.format != precision:
+        raise ValueError(
+            f"The quantization spec is for {spec.format}, the precision is {precision}."
+        )
+    return spec
+
+
+def _quantization_record(precision, spec, quant_info, audit, trt_module) -> dict:
+    """The ``quantization`` block of an MXFP8 / NVFP4 engine's metadata."""
+    record = {
+        "format": precision,
+        "block_size": quant_info["block_size"],
+        "scale_types": quant_info["scale_types"],
+        "targets": list(spec.patterns) if spec.patterns else "plain-ViT encoder",
+        "layers": quant_info["layers"],
+        "n_layers": quant_info["n_layers"],
+        "n_gemms": quant_info["n_gemms"],
+        "n_fused": audit["fused"],
+        "gemm_types": audit["gemm_types"],
+        "not_in_graph": quant_info.get("not_in_graph", []),
+        "weights": "quantized from the fp32 checkpoint weights",
+        "opset": quant_info["opset"],
+        "ir_version": quant_info["ir_version"],
+        "graph_validity": quant_info.get("graph_validity"),
+        "requires": {
+            "tensorrt": ">=11",
+            "compute_capability": ">=10.0",
+            "built_with_tensorrt": str(getattr(trt_module, "__version__", "")),
+        },
+    }
+    if precision == "nvfp4":
+        record["amax_source"] = spec.amax_source
+        record["amax"] = quant_info.get("amax")
+        record["calibration"] = spec.calibration
+    return record
 
 
 #: Rewritten graphs above this size keep their weights in a separate .data file.
@@ -689,6 +838,7 @@ def _export_tensorrt_onnx(
     strongly_typed: bool = False,
     fp32_islands: Optional[str] = None,
     extra_inputs: Optional[Dict[str, Tuple[Iterable[int], torch.dtype]]] = None,
+    quantization=None,
 ) -> Path:
     """Export via ONNX, then compile to TensorRT engine."""
     import tensorrt as trt
@@ -697,6 +847,9 @@ def _export_tensorrt_onnx(
     if torch.cuda.is_available():
         capability = torch.cuda.get_device_capability()  # the current (= model's) GPU
     check_precision_support(precision, trt.__version__, capability)
+    quantized = precision in QUANTIZED_PRECISIONS
+    # The quantized formats rewrite the linear layers of the fp16 (FP16-E) graph.
+    base = "fp16" if quantized else precision
     # TensorRT 11 has no weak typing: reduced precision must be in the graph.
     strong = bool(strongly_typed) or _uses_strong_typing(trt)
     info = _build_info if _build_info is not None else {}
@@ -755,7 +908,8 @@ def _export_tensorrt_onnx(
     parser = trt.OnnxParser(network, trt_logger)
 
     # Parse ONNX model
-    if strong and precision in ("fp16", "bf16"):
+    quant_info = None
+    if strong and base in ("fp16", "bf16"):
         # Strongly typed: the graph carries the precision. Same rules as the
         # weak-typing builds below: bf16 only inside _bf16_fp32_outside when given,
         # transposed convolutions (bf16) and normalizations in fp32. The rewritten
@@ -765,19 +919,33 @@ def _export_tensorrt_onnx(
         # coordinates, everything outside the backbone stays fp32.
         typed_path, cast_info = _write_typed_graph(
             onnx_path,
-            precision,
+            base,
             (
                 _bf16_fp32_outside
-                if precision == "bf16"
-                or (precision == "fp16" and (fp32_islands or _fp16_exclude_scopes))
+                if base == "bf16"
+                or (base == "fp16" and (fp32_islands or _fp16_exclude_scopes))
                 else None
             ),
-            fp32_islands=fp32_islands if precision == "fp16" else None,
-            exclude_scopes=_fp16_exclude_scopes if precision == "fp16" else None,
+            fp32_islands=fp32_islands if base == "fp16" else None,
+            exclude_scopes=_fp16_exclude_scopes if base == "fp16" else None,
         )
         info["graph_casts"] = cast_info
         if "fp32_islands" in cast_info:
             info["fp32_islands"] = cast_info["fp32_islands"]
+        if quantized:
+            from sleap_nn.export.quantization import write_quantized_graph
+
+            # Linear layers -> block-scaled GEMMs (weights from the fp32 modules).
+            fp16_path = typed_path
+            typed_path, quant_info = write_quantized_graph(fp16_path, quantization)
+            for p in (fp16_path, fp16_path.parent / (fp16_path.name + ".data")):
+                if p.exists():
+                    p.unlink()  # the quantized graph supersedes it
+            if verbose:
+                print(
+                    f"  {precision}: {quant_info['n_gemms']} linear layers rewritten "
+                    f"to block-scaled GEMMs ({typed_path})"
+                )
         info["tensorrt_graph"] = typed_path.relative_to(onnx_path.parent).as_posix()
         if cast_info.get("unknown_type_nodes"):
             msg = (
@@ -793,13 +961,22 @@ def _export_tensorrt_onnx(
             else (f"'*{scope}*'" if scope else None)
         )
         info["precision_by_scope"] = {
+            **(
+                {
+                    f"{quant_info['n_layers']} quantized linear layers": (
+                        f"{precision} (block-scaled GEMMs)"
+                    )
+                }
+                if quantized
+                else {}
+            ),
             (f"nodes in {scope_label}" if scope_label else "whole graph"): (
-                f"{precision}, except {cast_info['fp32_nodes_in_scope'] or 'none'} "
+                f"{base}, except {cast_info['fp32_nodes_in_scope'] or 'none'} "
                 "in fp32"
             ),
             **({"every other node": "fp32"} if scope_label else {}),
         }
-        if precision == "bf16":
+        if base == "bf16":
             info["bf16_scope"] = (
                 f"bf16 only in nodes named {scope_label}; every other float node fp32"
                 if scope_label is not None
@@ -807,9 +984,9 @@ def _export_tensorrt_onnx(
             )
         if verbose:
             print(
-                f"  Strongly typed {precision}: {cast_info['reduced_nodes']} nodes in "
-                f"{precision}, {cast_info['casts_inserted']} casts inserted "
-                f"({typed_path})"
+                f"  Strongly typed {base}: {cast_info['reduced_nodes']} nodes in "
+                f"{base}, {cast_info['casts_inserted']} casts inserted"
+                + ("" if quantized else f" ({typed_path})")
             )
         parsed = parser.parse_from_file(str(typed_path))
     else:
@@ -825,7 +1002,7 @@ def _export_tensorrt_onnx(
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_size)
 
-    if strong and precision in ("fp16", "bf16"):
+    if strong and base in ("fp16", "bf16"):
         pass  # the graph's types decide; no precision flag exists (or may be set)
     elif precision == "fp16":
         if builder.platform_has_fast_fp16:
@@ -965,10 +1142,33 @@ def _export_tensorrt_onnx(
         profile.set_shape(name, lo, opt, hi)
     config.add_optimization_profile(profile)
 
+    if quantized:
+        # Layer data types in the engine inspector, for the fused-GEMM audit.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+
     # Build engine
     serialized_engine = builder.build_serialized_network(network, config)
     if serialized_engine is None:
         raise RuntimeError("Failed to build TensorRT engine")
+
+    if quantized:
+        from sleap_nn.export.quantization.audit import (
+            audit_serialized_engine,
+            check_audit,
+        )
+
+        audit = audit_serialized_engine(
+            serialized_engine, precision, quant_info["n_gemms"], trt_logger
+        )
+        info["quantization"] = _quantization_record(
+            precision, quantization, quant_info, audit, trt
+        )
+        check_audit(audit)  # before writing an engine that runs layers unfused
+        if verbose:
+            print(
+                f"  {precision}: TensorRT fused {audit['fused']} of "
+                f"{audit['expected']} quantized GEMMs"
+            )
 
     # Save engine
     engine_path = save_path.with_suffix(".trt")

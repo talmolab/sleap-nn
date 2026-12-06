@@ -1302,6 +1302,42 @@ class CoordinateLossesConfig:
 
 
 @define
+class QATConfig:
+    """Quantization-aware training (QAT) for ``sleap-nn export --precision nvfp4``.
+
+    Swaps the selected ``nn.Linear`` layers for NVFP4 fake-quantized ones
+    (:class:`~sleap_nn.training.qat.NVFP4LinearQAT`: FP4 values in blocks of
+    ``block_size`` with FP8 block scales, as the TensorRT engine computes them,
+    straight-through gradients), after ``model_config.init_from`` is applied and
+    before distillation, compilation, the weight EMA and the optimizer are set up.
+    Each layer tracks its input's activation ``amax``; checkpoints carry it
+    (``nvfp4_act_amax``) and ``nvfp4_act_amax.json`` is written next to them,
+    where the exporter picks it up. The state dict is unchanged, so a QAT
+    checkpoint loads into a plain model. Off unless set (``null``), and training
+    without it is unchanged. See ``docs/guides/quantization-aware-training.md``.
+
+    Attributes:
+        format: (str) The quantized format; only ``"nvfp4"``. *Default*: ``"nvfp4"``.
+        targets: (list of str) Module-name globs of the linear layers to train
+            quantized (e.g. ``["backbone.enc.*.mlp.fc*"]``). ``None``: every linear
+            layer of the plain-ViT encoder (what the exporter quantizes by
+            default). *Default*: ``None``.
+        block_size: (int) Values per FP8 block scale (TensorRT: 16). *Default*:
+            ``16``.
+        amax_ema_decay: (float) Decay of each layer's running EMA of the batch
+            activation ``amax`` (training quantizes with ``max(batch amax, EMA)``;
+            the exported ``amax`` is the running maximum). *Default*: ``0.98``.
+    """
+
+    format: str = field(default="nvfp4", validator=validators.in_(["nvfp4"]))
+    targets: Optional[List[str]] = None
+    block_size: int = field(default=16, validator=validators.in_([16]))
+    amax_ema_decay: float = field(
+        default=0.98, validator=[validators.ge(0), validators.lt(1)]
+    )
+
+
+@define
 class TrainerConfig:
     """Configuration for trainer.
 
@@ -1348,6 +1384,8 @@ class TrainerConfig:
             keypoint autoencoder for ``centered_instance`` models
             (``CoordinateLossesConfig``); off by default, and left out of the
             saved ``training_config.yaml`` when unset.
+        qat: Experimental NVFP4 quantization-aware training (``QATConfig``); off by
+            default.
         zmq: Zmq config with publish and controller port addresses.
         precision: (str) Lightning training precision: `"32"` (full fp32), `"bf16-mixed"` (bf16 autocast, fp32 weights/optimizer; recommended on Ampere+ GPUs), or `"16-mixed"` (fp16 autocast with a gradient scaler). *Default*: `"32"`.
         float32_matmul_precision: (str) Passed to `torch.set_float32_matmul_precision` for the duration of `fit` on CUDA, and restored afterwards. `"high"` lets fp32 matmuls use TF32 tensor cores (~1.4-1.6x faster ViT training on Ampere+; ~10 mantissa bits for matmul inputs, fp32 accumulation); `"highest"` forces strict fp32 matmuls; `None` leaves the process setting untouched (PyTorch's default is `"highest"`). cuDNN convolutions already use TF32 by default (`torch.backends.cudnn.allow_tf32`) and are not affected. Has no effect under `bf16-mixed`/`16-mixed` autocast regions, only on ops that stay fp32. *Default*: `None`.
@@ -1410,6 +1448,7 @@ class TrainerConfig:
     gram_anchoring: Optional[GramAnchoringConfig] = None
     chain_losses: Optional[ChainLossesConfig] = None
     coordinate_losses: Optional[CoordinateLossesConfig] = None
+    qat: Optional[QATConfig] = None
     online_hard_keypoint_mining: Optional[HardKeypointMiningConfig] = field(
         factory=HardKeypointMiningConfig
     )
