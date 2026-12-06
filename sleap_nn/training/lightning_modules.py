@@ -1687,7 +1687,14 @@ class LightningModel(L.LightningModule):
         distiller = self.distiller
         if distiller is None:
             return loss
-        n_nodes = outputs[distiller.student_head].shape[1]
+        if distiller.student_head in outputs:
+            n_nodes = outputs[distiller.student_head].shape[1]
+        elif "SimCCX" in outputs:
+            n_nodes = outputs["SimCCX"].shape[1]
+        else:
+            raise KeyError(
+                f"Neither {distiller.student_head!r} nor 'SimCCX' found in student outputs {list(outputs)}."
+            )
         node_weights = self._get_node_weights(batch, n_nodes, X.device)
         terms = distiller.loss_terms(
             X,
@@ -2496,6 +2503,13 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             getattr(self.model.backbone, "prompt_vis_power", 1.0) or 1.0
         )
         cm_cfg = self.head_configs.centered_instance.confmaps
+        self._is_simcc = getattr(self.model, "simcc_head", None) is not None
+        self._simcc_split_ratio = (
+            float(self.model.simcc_spec.split_ratio)
+            if self._is_simcc and getattr(self.model, "simcc_spec", None) is not None
+            else 2.0
+        )
+        self._simcc_sigma_bins = float(cm_cfg.sigma) * self._simcc_split_ratio
         self._probpose_loss_weight = float(
             getattr(cm_cfg, "probpose_loss_weight", 0.002) or 0.0
         )
@@ -2508,6 +2522,9 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         )
         self._chirality_loss_weight = float(
             getattr(cm_cfg, "chirality_loss_weight", 0.0005) or 0.0
+        )
+        self._chirality_pos_weight = float(
+            getattr(cm_cfg, "chirality_pos_weight", 1.0) or 1.0
         )
         self._chirality_view_factored = bool(
             getattr(cm_cfg, "chirality_view_factored", False)
@@ -2694,8 +2711,17 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         if chirality_prior is not None:
             fwd_kwargs["chirality_prior"] = chirality_prior
         outputs = self.model(img, **fwd_kwargs)
-        if any(k in outputs for k in ("ProbPoseHead", "ImCorrCoords", "ChiralityHead")):
-            # The inference layer reads ProbPose, ImCorr, and Chirality outputs too.
+        if any(
+            k in outputs
+            for k in (
+                "SimCCX",
+                "SimCCCoords",
+                "ProbPoseHead",
+                "ImCorrCoords",
+                "ChiralityHead",
+            )
+        ):
+            # The inference layer reads SimCC, ProbPose, ImCorr, and Chirality outputs too.
             return outputs
         return outputs["CenteredInstanceConfmapsHead"]
 
@@ -2906,9 +2932,18 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             if ch_targets is not None and ch_valid is not None:
                 from sleap_nn.architectures.probpose import compute_chirality_loss
 
-                ch_loss, ch_m = compute_chirality_loss(ch_logits, ch_targets, ch_valid)
+                ch_loss, ch_m = compute_chirality_loss(
+                    ch_logits,
+                    ch_targets,
+                    ch_valid,
+                    pos_weight=getattr(self, "_chirality_pos_weight", 1.0),
+                )
                 self._log_epoch("train/chirality_loss", ch_loss.detach())
                 self._log_epoch("train/chirality_acc", ch_m["chirality_acc"])
+                if torch.isfinite(ch_m["chirality_pos_acc"]):
+                    self._log_epoch("train/chirality_pos_acc", ch_m["chirality_pos_acc"])
+                if torch.isfinite(ch_m["chirality_neg_acc"]):
+                    self._log_epoch("train/chirality_neg_acc", ch_m["chirality_neg_acc"])
                 if self._chirality_loss_weight > 0.0:
                     total = total + self._chirality_loss_weight * ch_loss
                 else:
@@ -2987,8 +3022,450 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             )
         return loss
 
+    def _accumulate_simcc_node_loss(
+        self, kl_per_node: torch.Tensor, valid_w: torch.Tensor
+    ) -> None:
+        """Accumulate per-node SimCC KL losses for epoch-end logging."""
+        kl_det = kl_per_node.detach().float()
+        active = (valid_w.detach().float() > 0.0).float()
+        sums = (kl_det * active).sum(dim=0)
+        counts = active.sum(dim=0)
+        if self._epoch_node_loss_sum is None:
+            self._epoch_node_loss_sum = sums
+            self._epoch_node_loss_count = counts
+        else:
+            self._epoch_node_loss_sum = self._epoch_node_loss_sum + sums
+            self._epoch_node_loss_count = self._epoch_node_loss_count + counts
+
+    def _accumulate_per_file_simcc_val_loss(
+        self, kl_per_node: torch.Tensor, valid_w: torch.Tensor, batch: Dict
+    ) -> None:
+        """Add a val batch's masked SimCC KL loss to per-file running sums."""
+        names = self.val_file_names
+        labels_idx = batch.get("labels_idx", None)
+        if not names or labels_idx is None:
+            return
+        kl_det = kl_per_node.detach().float()
+        w = valid_w.detach().float()
+        idx = torch.as_tensor(labels_idx, device=kl_det.device).reshape(-1).long()
+        if self._val_file_num is None:
+            n = len(names)
+            self._val_file_num = torch.zeros(
+                n, device=kl_det.device, dtype=torch.float64
+            )
+            self._val_file_den = torch.zeros(
+                n, device=kl_det.device, dtype=torch.float64
+            )
+        self._val_file_num.index_add_(0, idx, (w * kl_det).sum(1).double())
+        self._val_file_den.index_add_(0, idx, w.sum(1).double())
+
+    @staticmethod
+    def _simcc_px_err(
+        pred_coords: torch.Tensor, gt_kpts: torch.Tensor, valid_w: torch.Tensor
+    ) -> torch.Tensor:
+        """Detached mean L2 pixel error over valid in-crop keypoints."""
+        gt = gt_kpts.to(device=pred_coords.device, dtype=torch.float32)
+        if gt.ndim == 4 and gt.shape[1] == 1:
+            gt = gt.squeeze(1)
+        gt_safe = torch.nan_to_num(gt, nan=0.0, posinf=0.0, neginf=0.0)
+        dist = torch.linalg.norm(pred_coords.detach().float() - gt_safe, dim=-1)
+        w = (valid_w.detach().float() > 0.0).float()
+        denom = w.sum()
+        if float(denom.item()) <= 0.0:
+            return pred_coords.new_zeros((), dtype=torch.float32)
+        return (dist * w).sum() / denom
+
+    def _simcc_training_step(self, batch, batch_idx):
+        """Training step for SimCC-1D top-down pose models."""
+        from sleap_nn.architectures.simcc_head import (
+            compute_simcc_eoks_loss,
+            compute_simcc_kl_loss,
+            compute_simcc_ohkm_loss,
+        )
+
+        X = torch.squeeze(batch["instance_image"], dim=1)
+        X = normalize_on_gpu(X)
+        crop_hw = tuple(X.shape[-2:])
+        n_nodes = int(self.model.simcc_head.num_nodes)
+        prompt = self._prompt_from_batch(batch, X)
+
+        ch_targets = ch_valid = ch_signed = None
+        need_chirality = (
+            getattr(self.model, "chirality_head", None) is not None
+            or self._chirality_view_factored
+        )
+        if need_chirality and "instance" in batch:
+            from sleap_nn.architectures.probpose import compute_chirality_targets
+
+            nw_ch = self._get_node_weights(batch, n_nodes, X.device)
+            meta_sign = batch.get("chirality_sign", None)
+            if meta_sign is not None:
+                meta_sign = torch.as_tensor(
+                    meta_sign, device=X.device, dtype=torch.float32
+                )
+            ch_targets, ch_valid, ch_signed = compute_chirality_targets(
+                batch["instance"].to(device=X.device),
+                nw_ch,
+                self._chirality_ant_idx,
+                self._chirality_post_idx,
+                self._chirality_pairs,
+                metadata_sign=meta_sign,
+            )
+
+        # Exact algebraic view-factored chirality: permute bilateral GT targets
+        # (L <-> R) for positive-handedness (ventral) samples while ChiralityHead
+        # trains on original ch_targets.
+        train_batch = batch
+        if (
+            self._chirality_view_factored
+            and ch_signed is not None
+            and len(self._chirality_flip_idx) == n_nodes
+        ):
+            pos_mask = ch_signed > 0.0
+            f_idx = torch.as_tensor(
+                self._chirality_flip_idx, device=X.device, dtype=torch.long
+            )
+            train_batch = dict(batch)
+            if "instance" in train_batch and torch.is_tensor(train_batch["instance"]):
+                inst_t = train_batch["instance"].to(device=X.device)
+                if inst_t.ndim == 4:
+                    train_batch["instance"] = torch.where(
+                        pos_mask.view(-1, 1, 1, 1), inst_t[:, :, f_idx, :], inst_t
+                    )
+                elif inst_t.ndim == 3:
+                    train_batch["instance"] = torch.where(
+                        pos_mask.view(-1, 1, 1), inst_t[:, f_idx, :], inst_t
+                    )
+            if "node_weights" in train_batch and torch.is_tensor(
+                train_batch["node_weights"]
+            ):
+                nw_t = train_batch["node_weights"].to(device=X.device)
+                if nw_t.ndim == 3:
+                    train_batch["node_weights"] = torch.where(
+                        pos_mask.view(-1, 1, 1), nw_t[:, :, f_idx], nw_t
+                    )
+                elif nw_t.ndim == 2:
+                    train_batch["node_weights"] = torch.where(
+                        pos_mask.view(-1, 1), nw_t[:, f_idx], nw_t
+                    )
+            if "probpose_targets" in train_batch and torch.is_tensor(
+                train_batch["probpose_targets"]
+            ):
+                ppt = train_batch["probpose_targets"].to(device=X.device)
+                train_batch["probpose_targets"] = torch.where(
+                    pos_mask.view(-1, 1, 1), ppt[:, :, f_idx], ppt
+                )
+            if "probpose_mask" in train_batch and torch.is_tensor(
+                train_batch["probpose_mask"]
+            ):
+                ppm = train_batch["probpose_mask"].to(device=X.device)
+                train_batch["probpose_mask"] = torch.where(
+                    pos_mask.view(-1, 1), ppm[:, f_idx], ppm
+                )
+
+        outputs, backbone_outputs = self._forward_train(X, prompt=prompt)
+        nw = self._get_node_weights(train_batch, n_nodes, X.device)
+        loss, kl_node, valid_w = compute_simcc_kl_loss(
+            outputs["SimCCX"],
+            outputs["SimCCY"],
+            train_batch["instance"],
+            crop_hw,
+            nw,
+            split_ratio=self._simcc_split_ratio,
+            sigma_bins=self._simcc_sigma_bins,
+            return_per_node=True,
+        )
+        if self.online_mining is not None and self.online_mining:
+            loss = loss + compute_simcc_ohkm_loss(
+                kl_node,
+                valid_w,
+                hard_to_easy_ratio=self.hard_to_easy_ratio,
+                min_hard_keypoints=self.min_hard_keypoints,
+                max_hard_keypoints=self.max_hard_keypoints,
+                loss_scale=self.loss_scale,
+            )
+
+        if self.node_names is not None:
+            self._accumulate_simcc_node_loss(kl_node, valid_w)
+
+        self.log(
+            "loss",
+            loss,
+            prog_bar=True,
+            on_step=True,
+            on_epoch=False,
+            sync_dist=True,
+        )
+        self._log_epoch(
+            "train/simcc_px_err",
+            self._simcc_px_err(outputs["SimCCCoords"], train_batch["instance"], valid_w),
+        )
+        self._accumulate_loss(loss)
+
+        teacher_cp = None
+        if (
+            self.distiller is not None
+            and self._chirality_view_factored
+            and getattr(
+                getattr(self.distiller, "teacher", None),
+                "chirality_view_factored",
+                False,
+            )
+        ):
+            teacher_cp = "negative"
+        total = self._with_distillation(
+            loss,
+            X,
+            outputs,
+            backbone_outputs,
+            train_batch,
+            prompt=prompt,
+            chirality_prior=teacher_cp,
+        )
+
+        if "ProbPoseHead" in outputs:
+            pp_logits = outputs["ProbPoseHead"]
+            if "probpose_targets" in train_batch:
+                from sleap_nn.architectures.probpose import compute_probpose_loss
+
+                pp_loss, pp_metrics = compute_probpose_loss(
+                    pp_logits,
+                    train_batch["probpose_targets"],
+                    train_batch["probpose_mask"],
+                )
+                self._log_epoch("train/probpose_loss", pp_loss.detach())
+                self._log_epoch("train/probpose_in_crop_acc", pp_metrics["in_crop_acc"])
+                if self._probpose_loss_weight > 0.0:
+                    total = total + self._probpose_loss_weight * pp_loss
+                else:
+                    total = total + pp_logits.float().sum() * 0.0
+            else:
+                total = total + pp_logits.float().sum() * 0.0
+
+        if "ProbPoseEOKS" in outputs:
+            eoks_logits = outputs["ProbPoseEOKS"]
+            if "instance" in train_batch:
+                eoks_loss, _ = compute_simcc_eoks_loss(
+                    eoks_logits,
+                    outputs["SimCCCoords"],
+                    train_batch["instance"],
+                    nw,
+                    crop_hw,
+                )
+                self._log_epoch("train/eoks_loss", eoks_loss.detach())
+                if self._probpose_eoks_loss_weight > 0.0:
+                    total = total + self._probpose_eoks_loss_weight * eoks_loss
+                else:
+                    total = total + eoks_logits.float().sum() * 0.0
+            else:
+                total = total + eoks_logits.float().sum() * 0.0
+
+        if "ChiralityHead" in outputs:
+            ch_logits = outputs["ChiralityHead"]
+            if ch_targets is not None and ch_valid is not None:
+                from sleap_nn.architectures.probpose import compute_chirality_loss
+
+                ch_loss, ch_m = compute_chirality_loss(
+                    ch_logits,
+                    ch_targets,
+                    ch_valid,
+                    pos_weight=getattr(self, "_chirality_pos_weight", 1.0),
+                )
+                self._log_epoch("train/chirality_loss", ch_loss.detach())
+                self._log_epoch("train/chirality_acc", ch_m["chirality_acc"])
+                if torch.isfinite(ch_m["chirality_pos_acc"]):
+                    self._log_epoch("train/chirality_pos_acc", ch_m["chirality_pos_acc"])
+                if torch.isfinite(ch_m["chirality_neg_acc"]):
+                    self._log_epoch("train/chirality_neg_acc", ch_m["chirality_neg_acc"])
+                if self._chirality_loss_weight > 0.0:
+                    total = total + self._chirality_loss_weight * ch_loss
+                else:
+                    total = total + ch_logits.float().sum() * 0.0
+            else:
+                total = total + ch_logits.float().sum() * 0.0
+
+        if self.gram_anchor is not None and backbone_outputs is not None:
+            last_tap = backbone_outputs.get("last_tap", None)
+            if last_tap is not None:
+                gram_raw = self.gram_anchor.compute_loss(
+                    last_tap,
+                    X,
+                    normalize_fn=getattr(self.model.backbone, "_normalize", None),
+                )
+                gram_loss = self.gram_anchor.weight * gram_raw
+                total = total + gram_loss
+                self._log_epoch("train/gram_loss", gram_loss.detach())
+                self._log_epoch("train/gram_raw", gram_raw.detach())
+        return total
+
+    def _simcc_validation_step(self, batch, batch_idx):
+        """Validation step for SimCC-1D top-down pose models."""
+        from sleap_nn.architectures.simcc_head import (
+            compute_simcc_eoks_loss,
+            compute_simcc_kl_loss,
+            compute_simcc_ohkm_loss,
+        )
+
+        X = torch.squeeze(batch["instance_image"], dim=1)
+        X = normalize_on_gpu(X)
+        crop_hw = tuple(X.shape[-2:])
+        n_nodes = int(self.model.simcc_head.num_nodes)
+        prompt = self._prompt_from_batch(batch, X)
+
+        val_outputs = (
+            self.model(X, prompt=prompt) if prompt is not None else self.model(X)
+        )
+        nw = self._get_node_weights(batch, n_nodes, X.device)
+        val_loss, kl_node, valid_w = compute_simcc_kl_loss(
+            val_outputs["SimCCX"],
+            val_outputs["SimCCY"],
+            batch["instance"],
+            crop_hw,
+            nw,
+            split_ratio=self._simcc_split_ratio,
+            sigma_bins=self._simcc_sigma_bins,
+            return_per_node=True,
+        )
+        if self.online_mining is not None and self.online_mining:
+            val_loss = val_loss + compute_simcc_ohkm_loss(
+                kl_node,
+                valid_w,
+                hard_to_easy_ratio=self.hard_to_easy_ratio,
+                min_hard_keypoints=self.min_hard_keypoints,
+                max_hard_keypoints=self.max_hard_keypoints,
+                loss_scale=self.loss_scale,
+            )
+
+        if "ProbPoseHead" in val_outputs and "probpose_targets" in batch:
+            from sleap_nn.architectures.probpose import compute_probpose_loss
+
+            pp_loss, pp_metrics = compute_probpose_loss(
+                val_outputs["ProbPoseHead"],
+                batch["probpose_targets"],
+                batch["probpose_mask"],
+            )
+            self._log_epoch("val/probpose_loss", pp_loss.detach())
+            self._log_epoch("val/probpose_in_crop_acc", pp_metrics["in_crop_acc"])
+            self._log_epoch("val/probpose_oob_bce", pp_metrics["oob_bce"])
+
+        if "ProbPoseEOKS" in val_outputs and "instance" in batch:
+            eoks_loss, eoks_m = compute_simcc_eoks_loss(
+                val_outputs["ProbPoseEOKS"],
+                val_outputs["SimCCCoords"],
+                batch["instance"],
+                nw,
+                crop_hw,
+            )
+            self._log_epoch("val/eoks_loss", eoks_loss.detach())
+            self._log_epoch("val/eoks_mae", eoks_m["eoks_mae"])
+
+        if "ChiralityHead" in val_outputs and "instance" in batch:
+            from sleap_nn.architectures.probpose import (
+                compute_chirality_loss,
+                compute_chirality_targets,
+            )
+
+            meta_sign = batch.get("chirality_sign", None)
+            if meta_sign is not None:
+                meta_sign = torch.as_tensor(
+                    meta_sign, device=X.device, dtype=torch.float32
+                )
+            ch_tg, ch_vm, _ = compute_chirality_targets(
+                batch["instance"].to(device=X.device),
+                nw,
+                self._chirality_ant_idx,
+                self._chirality_post_idx,
+                self._chirality_pairs,
+                metadata_sign=meta_sign,
+            )
+            _, ch_m = compute_chirality_loss(
+                val_outputs["ChiralityHead"],
+                ch_tg,
+                ch_vm,
+                pos_weight=getattr(self, "_chirality_pos_weight", 1.0),
+            )
+            self._log_epoch("val/chirality_acc", ch_m["chirality_acc"])
+            if torch.isfinite(ch_m["chirality_pos_acc"]):
+                self._log_epoch("val/chirality_pos_acc", ch_m["chirality_pos_acc"])
+            if torch.isfinite(ch_m["chirality_neg_acc"]):
+                self._log_epoch("val/chirality_neg_acc", ch_m["chirality_neg_acc"])
+
+        self.log(
+            "val/loss",
+            val_loss,
+            prog_bar=True,
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+        )
+        self._log_epoch(
+            "val/simcc_px_err",
+            self._simcc_px_err(val_outputs["SimCCCoords"], batch["instance"], valid_w),
+        )
+        self._accumulate_per_file_simcc_val_loss(kl_node, valid_w, batch)
+
+        if self._collect_val_predictions:
+            bbox_prep_saved = batch["instance_bbox"].clone()
+            coords_np = val_outputs["SimCCCoords"].detach().float().cpu().numpy()
+            scores_np = val_outputs["SimCCPeakVals"].detach().float().cpu().numpy()
+            batch_size = len(batch["frame_idx"])
+            for i in range(batch_size):
+                eff = batch["eff_scale"][i].cpu().numpy()
+                pred_peaks_crop_prep = coords_np[i]
+                pred_peaks_crop = pred_peaks_crop_prep / eff
+                pred_scores = scores_np[i]
+
+                bbox_prep = bbox_prep_saved[i].squeeze(0).cpu().numpy()
+                bbox_top_left_orig = bbox_prep[0] / eff
+                pred_peaks_full = pred_peaks_crop + bbox_top_left_orig
+
+                gt_crop_prep = batch["instance"][i].squeeze(0).cpu().numpy()
+                gt_crop_orig = gt_crop_prep / eff
+                gt_full_orig = gt_crop_orig + bbox_top_left_orig
+
+                if "crop_affine_inv" in batch:
+                    M_inv = batch["crop_affine_inv"][i].squeeze(0).cpu().numpy()
+                    pred_peaks_full = (
+                        pred_peaks_crop_prep @ M_inv[:, :2].T + M_inv[:, 2]
+                    )
+                    gt_full_orig = gt_crop_prep @ M_inv[:, :2].T + M_inv[:, 2]
+                elif "crop_window" in batch:
+                    pred_peaks_full = _bbox_crop_points_to_frame(
+                        pred_peaks_crop_prep, batch, i
+                    )
+                    gt_full_orig = _bbox_crop_points_to_frame(gt_crop_prep, batch, i)
+
+                crop_id = len(self.val_ground_truth)
+                file_key = (
+                    {"labels_idx": int(batch["labels_idx"][i])}
+                    if "labels_idx" in batch
+                    else {}
+                )
+                self.val_predictions.append(
+                    {
+                        **file_key,
+                        "video_idx": batch["video_idx"][i].item(),
+                        "frame_idx": batch["frame_idx"][i].item(),
+                        "crop_id": crop_id,
+                        "pred_peaks": pred_peaks_full.reshape(1, -1, 2),
+                        "pred_scores": pred_scores.reshape(1, -1),
+                    }
+                )
+                self.val_ground_truth.append(
+                    {
+                        **file_key,
+                        "video_idx": batch["video_idx"][i].item(),
+                        "frame_idx": batch["frame_idx"][i].item(),
+                        "crop_id": crop_id,
+                        "gt_instances": gt_full_orig.reshape(1, -1, 2),
+                        "num_instances": 1,
+                    }
+                )
+
     def training_step(self, batch, batch_idx):
         """Training step."""
+        if getattr(self, "_is_simcc", False):
+            return self._simcc_training_step(batch, batch_idx)
         coord = self.coord_losses
         if coord is not None and coord.mode == "decoded":
             return self._decoded_step(batch, "train")
@@ -3117,6 +3594,9 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
 
     def validation_step(self, batch, batch_idx):
         """Perform validation step."""
+        if getattr(self, "_is_simcc", False):
+            self._simcc_validation_step(batch, batch_idx)
+            return
         coord = self.coord_losses
         if coord is not None and coord.mode == "decoded":
             self._decoded_step(batch, "val")
@@ -3163,8 +3643,17 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 self._chirality_pairs,
                 metadata_sign=meta_sign,
             )
-            _, ch_m = compute_chirality_loss(val_outputs["ChiralityHead"], ch_tg, ch_vm)
+            _, ch_m = compute_chirality_loss(
+                val_outputs["ChiralityHead"],
+                ch_tg,
+                ch_vm,
+                pos_weight=getattr(self, "_chirality_pos_weight", 1.0),
+            )
             self._log_epoch("val/chirality_acc", ch_m["chirality_acc"])
+            if torch.isfinite(ch_m["chirality_pos_acc"]):
+                self._log_epoch("val/chirality_pos_acc", ch_m["chirality_pos_acc"])
+            if torch.isfinite(ch_m["chirality_neg_acc"]):
+                self._log_epoch("val/chirality_neg_acc", ch_m["chirality_neg_acc"])
         if coord is not None:
             # Logged only: val/loss stays the confmap loss.
             self._coordinate_term(y_preds, batch, "val")

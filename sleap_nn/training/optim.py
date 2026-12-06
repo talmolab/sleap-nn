@@ -225,14 +225,17 @@ class SPDAdamW(torch.optim.AdamW):
 
     Param groups marked ``spd=True`` (the decayed weights of a pretrained encoder)
     are not decayed toward zero. Instead, after the AdamW step, each such tensor
-    is pulled back toward its anchor ``theta_0`` (the pretrained weights) when the
-    loss does not support its deviation from the anchor, i.e. when the descent
-    direction points against the deviation: ``-g_t^T (theta_{t-1} - theta_0) <
-    0``. A tensor whose gradient asks to move further from the anchor is left
-    alone. The pull is the fraction
-    ``min(1, spd_lambda * ||step|| / ||theta_t - theta_0||)`` of the current
-    deviation. Groups without ``spd`` (heads, decoders, biases and norms) get the
-    plain AdamW update with their own ``weight_decay``.
+    undergoes selective radial contraction toward its anchor ``theta_0`` (the
+    pretrained weights) ONLY when the tentative step moves further away from
+    ``theta_0`` (``d_new > d_old``):
+
+    ``r = clamp(spd_lambda * max(0, d_new - d_old) / max(d_new, eps), 0, 1)``,
+    ``theta_next = theta' - r * (theta' - theta_0)``,
+
+    so ``||theta_next - theta_0|| = d_old + (1 - spd_lambda) * (d_new - d_old)``
+    on outward steps while inward and tangential updates pass through unchanged.
+    Groups without ``spd`` (heads, decoders, biases and norms) get the plain
+    AdamW update with their own ``weight_decay``.
 
     Anchors come from ``spd_anchors`` (``id(param) -> tensor``), else from each SPD
     parameter's value when the optimizer is built. They are kept on the optimizer,
@@ -338,16 +341,15 @@ class SPDAdamW(torch.optim.AdamW):
             for group, wd in orig_wds:
                 group["weight_decay"] = wd
 
-        for p, prev, grad, lam in saved:
+        for p, prev, _grad, lam in saved:
             anchor = self._anchors[id(p)]
-            # Project only when -g^T (theta_prev - theta_0) < 0 (the loss does not
-            # support the deviation). Branchless, so no host sync per tensor.
-            inner = torch.sum((-grad.float()) * (prev - anchor).float())
-            step_norm = torch.linalg.vector_norm((p - prev).float())
+            # Selective radial contraction: attenuate only outward radial growth
+            # (d_new > d_old) so ||theta_next - theta_0|| = d_old + (1 - lam) * (d_new - d_old).
+            # Inward and tangential steps pass through unchanged. Branchless on GPU.
+            d_old = torch.linalg.vector_norm((prev - anchor).float())
             deviation = p - anchor
-            dev_norm = torch.linalg.vector_norm(deviation.float()).clamp_min(1e-8)
-            ratio = (lam * step_norm / dev_norm).clamp(0.0, 1.0)
-            ratio = torch.where(inner < 0.0, ratio, torch.zeros_like(ratio))
+            d_new = torch.linalg.vector_norm(deviation.float()).clamp_min(1e-12)
+            ratio = (lam * (d_new - d_old).clamp_min(0.0) / d_new).clamp(0.0, 1.0)
             p.addcmul_(deviation, ratio.to(dtype=p.dtype), value=-1.0)
 
         return loss

@@ -462,6 +462,8 @@ class CenteredInstanceConfmapsHead(Head):
         chirality_anterior_node: Optional[Any] = None,
         chirality_posterior_node: Optional[Any] = None,
         chirality_bilateral_pairs: Optional[Sequence[Sequence[Any]]] = None,
+        chirality_feature_source: str = "decoder",
+        chirality_pos_weight: float = 1.0,
     ) -> None:
         """Initialize the object with the specified attributes."""
         super().__init__(output_stride, loss_weight)
@@ -494,6 +496,8 @@ class CenteredInstanceConfmapsHead(Head):
             if chirality_bilateral_pairs is not None
             else None
         )
+        self.chirality_feature_source = str(chirality_feature_source or "decoder")
+        self.chirality_pos_weight = float(chirality_pos_weight)
 
     @property
     def channels(self) -> int:
@@ -569,6 +573,10 @@ class CenteredInstanceConfmapsHead(Head):
             chirality_anterior_node=config.get("chirality_anterior_node", None),
             chirality_posterior_node=config.get("chirality_posterior_node", None),
             chirality_bilateral_pairs=config.get("chirality_bilateral_pairs", None),
+            chirality_feature_source=str(
+                config.get("chirality_feature_source", "decoder") or "decoder"
+            ),
+            chirality_pos_weight=float(config.get("chirality_pos_weight", 1.0) or 1.0),
         )
 
 

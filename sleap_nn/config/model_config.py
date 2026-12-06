@@ -918,6 +918,14 @@ class CenteredInstanceConfMapsConfig:
             ``[left_node, right_node]`` pairs (by name or index into
             ``part_names``) used for chirality supervision and view-factored
             bilateral channel permutation. *Default*: ``None``.
+        chirality_feature_source: (str) Feature map fed into ``ChiralityHead``:
+            ``"decoder"`` (stride-4 decoder features, legacy default) or
+            ``"encoder"`` (pre-decoder encoder bottleneck / ``last_tap`` tokens,
+            avoiding view-blinded decoder features when ``chirality_view_factored``
+            is enabled). *Default*: ``"decoder"``.
+        chirality_pos_weight: (float) Positive-class BCE weight for
+            ``ChiralityHead`` to balance rare ventral/bottom-view samples.
+            *Default*: ``1.0``.
     """
 
     part_names: Optional[List[str]] = None
@@ -945,6 +953,10 @@ class CenteredInstanceConfMapsConfig:
     chirality_anterior_node: Optional[Any] = None
     chirality_posterior_node: Optional[Any] = None
     chirality_bilateral_pairs: Optional[List[List[Any]]] = None
+    chirality_feature_source: str = field(
+        default="decoder", validator=validators.in_(["decoder", "encoder"])
+    )
+    chirality_pos_weight: float = field(default=1.0, validator=validators.gt(0))
 
 
 @define

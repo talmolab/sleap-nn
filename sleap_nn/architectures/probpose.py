@@ -466,6 +466,7 @@ def compute_chirality_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
     valid_mask: torch.Tensor,
+    pos_weight: float = 1.0,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     """Compute masked BCE loss for :class:`ChiralityHead`.
 
@@ -473,9 +474,12 @@ def compute_chirality_loss(
         logits: ``(B, 1)`` or ``(B,)`` predicted handedness logits.
         targets: ``(B,)`` binary handedness targets in ``{0, 1}``.
         valid_mask: ``(B,)`` boolean mask of samples with valid targets.
+        pos_weight: Positive-class BCE weight (>0) to balance rare positive
+            (e.g. ventral/bottom-view) examples. Default ``1.0``.
 
     Returns:
-        ``(loss, metrics)`` with detached ``chirality_acc``.
+        ``(loss, metrics)`` with detached ``chirality_acc``,
+        ``chirality_pos_acc``, and ``chirality_neg_acc``.
     """
     device = logits.device
     with torch.autocast(device_type=device.type, enabled=False):
@@ -484,14 +488,41 @@ def compute_chirality_loss(
         vm = valid_mask.to(device=device, dtype=torch.bool).reshape(-1)
         if not bool(vm.any()):
             z = lg.sum() * 0.0
-            return z, {"chirality_acc": z.detach()}
-        bce = F.binary_cross_entropy_with_logits(lg, tg, reduction="none")
+            return z, {
+                "chirality_acc": z.detach(),
+                "chirality_pos_acc": z.detach(),
+                "chirality_neg_acc": z.detach(),
+            }
+        pw = torch.tensor(float(pos_weight), device=device, dtype=torch.float32)
+        bce = F.binary_cross_entropy_with_logits(
+            lg, tg, pos_weight=pw, reduction="none"
+        )
         wf = vm.float()
-        loss = (bce * wf).sum() / wf.sum().clamp_min(1.0)
+        # Normalize by effective class-balanced weight sum so loss scale stays stable.
+        eff_w = wf * torch.where(tg > 0.5, pw, torch.ones_like(tg))
+        loss = (bce * wf).sum() / eff_w.sum().clamp_min(1.0)
         with torch.no_grad():
             pred = (lg >= 0.0).float()
             acc = ((pred == tg).float() * wf).sum() / wf.sum().clamp_min(1.0)
-        return loss, {"chirality_acc": acc}
+            pos_m = vm & (tg > 0.5)
+            neg_m = vm & (tg <= 0.5)
+            pos_acc = (
+                ((pred == tg).float() * pos_m.float()).sum()
+                / pos_m.float().sum().clamp_min(1.0)
+                if bool(pos_m.any())
+                else torch.tensor(float("nan"), device=device)
+            )
+            neg_acc = (
+                ((pred == tg).float() * neg_m.float()).sum()
+                / neg_m.float().sum().clamp_min(1.0)
+                if bool(neg_m.any())
+                else torch.tensor(float("nan"), device=device)
+            )
+        return loss, {
+            "chirality_acc": acc,
+            "chirality_pos_acc": pos_acc,
+            "chirality_neg_acc": neg_acc,
+        }
 
 
 def apply_view_factored_chirality_swap(
@@ -503,6 +534,10 @@ def apply_view_factored_chirality_swap(
     chirality_probs: Optional[torch.Tensor] = None,
     keys: Sequence[str] = (
         "CenteredInstanceConfmapsHead",
+        "SimCCX",
+        "SimCCY",
+        "SimCCCoords",
+        "SimCCPeakVals",
         "ImCorrCoords",
         "ImCorrDelta",
         "ProbPoseHead",
