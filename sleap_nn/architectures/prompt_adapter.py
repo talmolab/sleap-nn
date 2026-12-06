@@ -24,6 +24,10 @@ channels drawn for the other instances that overlap the crop (their element-wise
 maximum). :class:`SpatialPromptAdapter` projects the maps into the patch-token
 grid with a zero-initialized strided ``Conv2d``, so a new adapter (and an
 all-zero prompt) leaves the model's output unchanged.
+:class:`TokenSpacePromptAdapter` (``pretrained.prompt_token_space``) instead
+average-pools the maps to the token grid and applies a zero-initialized ``1x1``
+conv: the same for maps that are constant within each patch, ``patch**2``
+times fewer weights, and it also takes maps drawn at token resolution.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from typing import Any, Iterable, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 #: ``preprocessing.prompt_mode`` values: the target's channels only, or the
@@ -961,6 +966,19 @@ def augment_neighbor_prompt_keypoints(
     return out_k, out_v
 
 
+def _match_prompt_channels(prompt: torch.Tensor, channels: int) -> torch.Tensor:
+    """Zero-pad (a target-only prompt) or cut ``prompt`` to ``channels``."""
+    c_in = prompt.shape[1]
+    if c_in < channels:
+        pad = prompt.new_zeros(
+            (prompt.shape[0], channels - c_in) + tuple(prompt.shape[2:])
+        )
+        return torch.cat([prompt, pad], dim=1)
+    if c_in > channels:
+        return prompt[:, :channels]
+    return prompt
+
+
 class SpatialPromptAdapter(nn.Module):
     """Zero-initialized patch-embedding residual adapter for spatial prompts.
 
@@ -1001,15 +1019,7 @@ class SpatialPromptAdapter(nn.Module):
         A prompt with fewer channels than the adapter (a target-only prompt for
         a neighbour-aware adapter) is zero-padded; extra channels are dropped.
         """
-        c_in = prompt.shape[1]
-        if c_in < self.in_channels:
-            pad = prompt.new_zeros(
-                (prompt.shape[0], self.in_channels - c_in) + tuple(prompt.shape[2:])
-            )
-            prompt = torch.cat([prompt, pad], dim=1)
-        elif c_in > self.in_channels:
-            prompt = prompt[:, : self.in_channels]
-        return self.proj(prompt)
+        return self.proj(_match_prompt_channels(prompt, self.in_channels))
 
     @staticmethod
     def add_to_patch_embeddings(pe: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
@@ -1045,3 +1055,71 @@ class SpatialPromptAdapter(nn.Module):
             f"Incompatible patch_embed shape {tuple(pe.shape)} for prompt delta "
             f"{tuple(delta.shape)}."
         )
+
+
+class TokenSpacePromptAdapter(nn.Module):
+    """Zero-initialized prompt adapter acting on the ViT token grid.
+
+    The prompt is average-pooled to the token grid (one cell per patch) and
+    projected by a ``1x1`` ``Conv2d`` whose weight and bias start at exactly
+    zero. For prompts that are constant within each patch this equals a
+    :class:`SpatialPromptAdapter` whose kernel is constant over the patch
+    (``weight_1x1 = weight_PxP.sum((-2, -1))``; see
+    ``training/weight_transfer.py``), with ``patch**2`` times fewer weights and
+    FLOPs, and it also takes prompts drawn at token resolution (for export).
+
+    Args:
+        in_channels: Prompt channels.
+        embed_dim: The ViT hidden size.
+        patch_size: The encoder's patch size (informational; pooling follows the
+            ratio of the prompt to the token grid).
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        embed_dim: int = 768,
+        patch_size: int = 16,
+    ) -> None:
+        """Initialize the zero-init token-space prompt projection."""
+        super().__init__()
+        self.in_channels = int(in_channels)
+        self.embed_dim = int(embed_dim)
+        self.patch_size = int(patch_size)
+        self.proj = nn.Conv2d(self.in_channels, self.embed_dim, 1, bias=True)
+        self.reset_zero_init()
+
+    def reset_zero_init(self) -> None:
+        """Zero-initialize projection weights and bias for exact identity parity."""
+        nn.init.zeros_(self.proj.weight)
+        if self.proj.bias is not None:
+            nn.init.zeros_(self.proj.bias)
+
+    def forward(
+        self, prompt: torch.Tensor, token_hw: Optional[Tuple[int, int]] = None
+    ) -> torch.Tensor:
+        """Project a prompt to ``(B, embed_dim, gh, gw)`` token deltas.
+
+        Args:
+            prompt: ``(B, C_p, H, W)`` prompt, at image or token resolution. A
+                prompt with fewer channels than the adapter (target-only for a
+                neighbour-aware adapter) is zero-padded; extra channels are
+                dropped.
+            token_hw: The token grid ``(gh, gw)``. A prompt of another size is
+                average-pooled to it when its size is an exact multiple (e.g.
+                ``16 * gh`` by ``16 * gw``), else resized bilinearly. ``None``
+                takes the prompt as already on the grid.
+        """
+        prompt = _match_prompt_channels(prompt, self.in_channels)
+        if token_hw is not None:
+            gh, gw = int(token_hw[0]), int(token_hw[1])
+            ph, pw = int(prompt.shape[-2]), int(prompt.shape[-1])
+            if (ph, pw) != (gh, gw):
+                if gh > 0 and gw > 0 and ph % gh == 0 and pw % gw == 0:
+                    k = (ph // gh, pw // gw)
+                    prompt = F.avg_pool2d(prompt, kernel_size=k, stride=k)
+                else:
+                    prompt = F.interpolate(
+                        prompt, size=(gh, gw), mode="bilinear", align_corners=False
+                    )
+        return self.proj(prompt)

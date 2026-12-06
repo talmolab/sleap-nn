@@ -131,8 +131,9 @@ def _load_training_config(
         )
 
         config = load_saved_config(p / "training_config.yaml")
-        # Options of other builds: ignored when off, refused when on.
-        check_unsupported_saved_keys(config, quiet=not warn)
+        # Options of other builds: ignored when off (or at the encoder's own
+        # value), refused when on.
+        check_unsupported_saved_keys(config, quiet=not warn, ckpt_dir=p)
         # Prompt / oriented-crop options need their node lists.
         check_spatial_crop_options(config)
         if warn:

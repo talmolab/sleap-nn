@@ -14,6 +14,9 @@ whose architecture differs in places (``model_config.init_from``):
   row (see `detr_class_names`).
 * Learned positional embeddings on a different token grid are resized
   (bicubic), keeping prefix (CLS / register) tokens.
+* A spatial-prompt adapter kernel moves between image space (``P x P``) and
+  token space (``1x1``, ``prompt_token_space``): summed over the patch, or spread
+  evenly over it.
 * Anything else that does not fit is skipped (the target keeps its init) and
   reported -- never a silent ``strict=False``. With ``strict=True`` (the default
   of the ``.ckpt`` forms of ``pretrained_*_weights``) a skipped tensor raises.
@@ -56,6 +59,9 @@ _POS_EMBED_SUFFIXES = (
     "position_embedding.weight",
 )
 _LAYER_SCALE_NAMES = {"gamma", "gamma_1", "gamma_2", "lambda1"}
+# A spatial-prompt adapter's kernel: (D, C, P, P) in image space, (D, C, 1, 1) in
+# token space (`_convert_prompt_kernel`).
+_PROMPT_PROJ_WEIGHT = "prompt_adapter.proj.weight"
 
 #: Head name and class-row name of the never-positive extra logit of a
 #: ``bbox_detr`` class head (``len(categories) + 1`` logits).
@@ -413,6 +419,33 @@ def _resize_pos_embed(
     return None
 
 
+def _convert_prompt_kernel(
+    src: torch.Tensor, tgt_shape: torch.Size
+) -> Optional[torch.Tensor]:
+    """A spatial-prompt kernel converted between image and token space.
+
+    A ``SpatialPromptAdapter`` projects each ``P x P`` patch of the prompt with a
+    ``(D, C, P, P)`` kernel; a ``TokenSpacePromptAdapter`` average-pools the
+    patch and applies a ``(D, C, 1, 1)`` kernel. Summing the patch kernel over
+    its window gives the token-space kernel (equal outputs for prompts that are
+    constant within each patch, i.e. the patch kernel's low-frequency part);
+    spreading a ``1x1`` kernel evenly over the patch (``/ P**2``) gives a patch
+    kernel with exactly equal outputs for every prompt.
+
+    Returns:
+        The converted kernel, or ``None`` when the shapes are not such a pair.
+    """
+    if src.dim() != 4 or len(tgt_shape) != 4 or src.shape[:2] != tgt_shape[:2]:
+        return None
+    s, t = tuple(src.shape[2:]), tuple(tgt_shape[2:])
+    if t == (1, 1) and s[0] == s[1] > 1:
+        return src.float().sum(dim=(-2, -1), keepdim=True).to(src.dtype)
+    if s == (1, 1) and t[0] == t[1] > 1:
+        spread = src.float().expand(*src.shape[:2], *t) / float(t[0] * t[1])
+        return spread.to(src.dtype).contiguous()
+    return None
+
+
 def _remap_channels(
     src: torch.Tensor,
     tgt: torch.Tensor,
@@ -512,7 +545,8 @@ def transfer_state_dict(
         source_part_names: Source node names, overriding ``source_heads`` for
             every per-node head (for checkpoints that do not record them).
         interpolate_pos_embed: Resize learned positional embeddings to the target
-            grid instead of skipping them.
+            grid instead of skipping them, and convert a prompt adapter's kernel
+            between image and token space (``_convert_prompt_kernel``).
         source: Label for the report.
 
     Returns:
@@ -671,6 +705,16 @@ def transfer_state_dict(
             else:
                 new_sd[key] = out
                 report.resized[key] = f"{tuple(src.shape)} -> {tuple(tgt.shape)}"
+        elif (
+            interpolate_pos_embed
+            and key.endswith(_PROMPT_PROJ_WEIGHT)
+            and (out := _convert_prompt_kernel(src, tgt.shape)) is not None
+        ):
+            new_sd[key] = out
+            report.resized[key] = (
+                f"{tuple(src.shape)} -> {tuple(tgt.shape)} (prompt adapter kernel "
+                "converted between image and token space)"
+            )
         else:
             report.skipped[key] = (
                 f"shape {tuple(src.shape)} != target {tuple(tgt.shape)}"
@@ -702,7 +746,8 @@ def init_from_checkpoint(
         remap_nodes: Copy per-node head channels by node name.
         node_map: ``{target node: source node}`` overrides.
         source_part_names: Source node names (overrides the checkpoint's).
-        interpolate_pos_embed: Resize learned positional embeddings.
+        interpolate_pos_embed: Resize learned positional embeddings (and
+            convert prompt adapter kernels between image and token space).
         strict: Raise if any selected source tensor had to be skipped.
 
     Returns:

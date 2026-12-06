@@ -81,7 +81,11 @@ sleap-nn export MODEL_PATH [options]
 |--------|-------------|--------|---------|
 | `-o`, `--output` | Output directory | `PATH` | `<model dir>/exported` (top-down pair: `<centroid dir>/exported_topdown`; multi-class top-down pair: `<centroid dir>/exported_multi_class_topdown`) |
 | `-f`, `--format` | Export format | `onnx`, `tensorrt`, `both` | `onnx` |
-| `--precision` | TensorRT precision (see [Precision](#tensorrt-precision)) | `fp32`, `fp16`, `tf32`, `bf16` | `fp16` |
+| `--precision` | TensorRT precision (see [Precision](#tensorrt-precision)) | `fp32`, `fp16`, `tf32`, `bf16`, `mxfp8`, `nvfp4` | `fp16` |
+| `--calibration` | `nvfp4`: held-out labels (`.slp`, repeatable) whose frames calibrate each quantized layer's activation range at the export's input size (box detectors) | `PATH` | none |
+| `--calibration-frames` | `--calibration`: frames, evenly spaced over the files | `INT` | `16` |
+| `--act-amax` | `nvfp4`: per-layer activation ranges (JSON, e.g. a QAT run's `nvfp4_act_amax.json`); default: the one saved with the model | `PATH` | model's own |
+| `--quant-targets` | `mxfp8` / `nvfp4`: module-name globs of the linear layers to quantize (repeatable) | `TEXT` | the plain-ViT encoder's linear layers |
 | `--max-instances` | Max instances per frame | `INT` | `20` |
 | `--max-batch-size` | Max batch size (TensorRT profile; larger batches run in chunks of it) | `INT` | `8` |
 | `--opt-batch-size` | TensorRT: batch the engine's kernels are tuned for (profile `opt`, recorded in `model.trt.metadata.json`; for throughput, the batch you run); ignored for `--format onnx` (noted in the metadata). Unset, the engine is tuned for batch 1 | `INT` | unset |
@@ -112,6 +116,8 @@ workspace, `--verify/--no-verify`), see the
 | `tf32` | fp32 with TensorRT's TF32 kernels (10-bit mantissa in matrix products) | TensorRT >= 10.13 |
 | `fp16` | fp16 (fp16's range: large activations can overflow); plain-ViT backbones keep their attention logits in fp32 by default ([below](#fp16-for-vit-backbones-fp32-attention-logits)) | TensorRT >= 10.13 |
 | `bf16` | bf16 (fp32's range, 8 significant bits); in graphs that compute coordinates (box detectors, peaks found in the graph) every layer outside the backbone stays fp32; transposed convolutions always | TensorRT >= 10.13 and a GPU with compute capability >= 8.0 (judged on the `--device` GPU, where the engine is built) |
+| `mxfp8` | **Experimental.** The `fp16` engine with the plain-ViT encoder's linear layers as block-scaled FP8 GEMMs (32 values per power-of-two scale); no calibration ([below](#mxfp8-and-nvfp4-blackwell)) | TensorRT >= 11, compute capability >= 10.0 (Blackwell), onnx >= 1.18 |
+| `nvfp4` | **Experimental.** As `mxfp8` with FP4 GEMMs (16 values per FP8 scale, fp32 global scale); needs each layer's activation range: `--calibration`, `--act-amax` or a [QAT](quantization-aware-training.md) model ([below](#mxfp8-and-nvfp4-blackwell)) | TensorRT >= 11, compute capability >= 10.0 (Blackwell), onnx >= 1.18 |
 
 How the reduced precisions are built depends on the TensorRT version:
 
@@ -153,7 +159,9 @@ How the reduced precisions are built depends on the TensorRT version:
   explicitly excluding sensitive probability, coordinate, and refinement sub-scopes
   (`probpose_head/Softmax`, `probpose_head/mlp/mlp.3`,
   `probpose_head/eoks_mlp/eoks_mlp.3`, `window_soft_argmax`, `/Sigmoid`,
-  `imcorr_head`, `chirality_head`) so they remain strictly in fp32 (recorded in
+  `imcorr_head`, `chirality_head`, and `wsa_decode`, the refined-peaks graph's
+  decode: peak search, soft-argmax, output scaling and sigmoids, also kept fp32
+  by a whole-graph rewrite) so they remain strictly in fp32 (recorded in
   `model.trt.metadata.json` under `graph_casts.exclude_scopes` and
   `graph_casts.fp32_nodes_in_scope["excluded scope"]`). Combined with `--fuse-bn`
   (on by default), direct ViT decoders also contain zero `BatchNormalization` ops,
@@ -260,6 +268,110 @@ tracing, so the exported graph computes only those confidence maps (see
 [Predicting a subset of nodes](inference-guide.md#predicting-a-subset-of-nodes)).
 The export's metadata and copied `training_config.yaml` describe the kept nodes.
 
+#### MXFP8 and NVFP4 (Blackwell)
+
+!!! warning "Experimental"
+    `--precision mxfp8` / `nvfp4` need TensorRT 11 and a Blackwell GPU (compute
+    capability 10.0 or newer), and were validated on one GPU (RTX PRO 6000
+    Blackwell, compute capability 12.0) with one model family (DINOv3 ViT-B
+    `bbox_detr` detectors). The options and the graphs may change without a
+    deprecation period. Check the engines against `fp16` on your own data.
+
+Blackwell GPUs multiply block-scaled 8- and 4-bit numbers natively. These two
+precisions build the `fp16` engine above (FP16-E: fp32 attention logits, fp32
+normalizations, and in graphs that compute coordinates fp16 only inside the
+backbone) and turn the **linear layers of the plain-ViT encoder** (for a DINOv3
+ViT-B: `qkv`, `proj`, `fc1`, `fc2` of each of the 12 blocks, 48 layers) into
+block-scaled GEMMs. Everything else -- the attention products, the patch
+embedding, decoders and heads -- is unchanged.
+
+| | `mxfp8` | `nvfp4` |
+|---|---|---|
+| Weights | FP8 E4M3, one power-of-two (E8M0) scale per 32 values along the input dimension | FP4 E2M1 (`0, 0.5, 1, 1.5, 2, 3, 4, 6`), one FP8 scale per 16 values, one fp32 global scale per layer |
+| Activations | quantized by TensorRT at run time, per 32 values | quantized by TensorRT at run time, per 16 values, with a **static** global scale `amax / 2688` per layer |
+| Calibration | none | each layer's activation range (`amax`); values beyond it are clipped |
+| Engine size (DINOv3 ViT-B detector) | 130 MB (fp16: 216 MB) | 91 MB |
+
+Weights are quantized from the checkpoint's fp32 weights, at export (FP4 rounds to
+nearest with ties to even, the same as quantization-aware training). The layers are
+found in the exported graph by their weight values, not by node names
+(as `MatMul`, or `Gemm` for a layer applied to a 2-D input; a layer that runs
+twice is quantized at both calls). Selected layers whose weights are in no node
+of the graph (they never run, e.g. encoder blocks after the last tapped one) are
+left out with a warning and listed as `not_in_graph` in the metadata.
+`--quant-targets` picks other layers by module-name glob (`fnmatch` on names such as
+`backbone.enc.timm_model.blocks.0.mlp.fc1`); a layer's input size must be a
+multiple of the block size (32 / 16).
+
+**Activation ranges for `nvfp4`.** The static global scale must cover each layer's
+whole input: in DINOv2 / v3 encoders the class and register tokens reach activations
+an order of magnitude larger than the patch tokens' (in one detector, block 2's
+`fc2` input reaches ~1,040 against 7 to 210 in the other layers). The range of each
+layer is the largest of:
+
+- the range saved by [quantization-aware training](quantization-aware-training.md)
+  (the `nvfp4_act_amax` entry of a `.ckpt`, else `nvfp4_act_amax.json` next to the
+  weights, which `--format safetensors` exports keep), or a JSON given with
+  `--act-amax`;
+- with `--calibration labels.slp`: the full-tensor maximum (every token) of each
+  layer's input over `--calibration-frames` frames (default 16, evenly spaced over the
+  files), prepared exactly as the exported detector's runtime prepares frames, at
+  this export's input size (so export each resolution separately). Use held-out
+  (validation) labels. `--calibration` prepares frames for box detectors; for other
+  models pass `--act-amax`.
+
+With neither, `nvfp4` refuses to build (there is no default range). `mxfp8` needs no
+ranges (`--calibration` / `--act-amax` are ignored).
+
+**What the export checks.** The rewritten graph
+(`tensorrt_graph/model.<precision>.onnx`, opset 23 with TensorRT's `trt` domain
+operators, `FLOAT8E4M3FN` / `FLOAT4E2M1` weights; E8M0 scales stored as `UINT8`,
+which TensorRT requires) passes `onnx.checker` (full check). It is for TensorRT only:
+onnxruntime has no `trt` domain, so never run it there (`model.onnx` stays the fp32
+graph). After the build the engine is inspected (detailed profiling verbosity): the
+export fails unless TensorRT fused every quantized layer into a block-scaled GEMM
+(`FP8` + `FP8UE8M0` inputs for MXFP8, `FP4E2M1` + `FP8` for NVFP4), instead of
+writing an engine that runs them unfused. `model.trt.metadata.json` records a
+`quantization` block: format, block size, scale types, the layers, how many GEMMs
+were fused (`n_fused`, `gemm_types`), the `amax` per layer and where it came from
+(`amax_source`, `calibration` with the files and their hash), the graph's opset,
+and what the engine requires (TensorRT >= 11, compute capability >= 10.0).
+
+```bash
+# MXFP8 (no calibration)
+sleap-nn export models/detector -o exports/det_768_mxfp8 --format tensorrt \
+  --precision mxfp8 --device cuda --input-height 768 --input-width 1024 \
+  --max-batch-size 32 --opt-batch-size 16 --workspace-size-gb 10
+
+# NVFP4 of a quantization-aware-trained detector (its nvfp4_act_amax.json is used),
+# max-merged with ranges calibrated on validation frames at this size
+sleap-nn export models/detector_qat -o exports/det_576_nvfp4 --format tensorrt \
+  --precision nvfp4 --device cuda --input-height 576 --input-width 768 \
+  --calibration labels.val.slp --max-batch-size 32 --opt-batch-size 16 \
+  --workspace-size-gb 10
+```
+
+Large batch profiles of ViT-B detectors need more TensorRT workspace than the
+default (`--workspace-size-gb 10` at batch 32 and 768 x 1024).
+
+Measured on an RTX PRO 6000 Blackwell Max-Q (TensorRT 11.5) with a DINOv3 ViT-B
+`bbox_detr` detector, exported as above at four sizes: engine throughput at
+batch 16 (frames per second, the engine alone). Engines: 216 MB (`fp16`),
+130 MB (`mxfp8`), 90 MB (`nvfp4`).
+
+| Input | `fp16` fps | `mxfp8` fps | `nvfp4` fps |
+|---|---|---|---|
+| 768 x 1024 | 184 | 193 (1.05x) | 224 (1.22x) |
+| 576 x 768 | 371 | 414 (1.12x) | 496 (1.34x) |
+| 480 x 640 | 627 | 705 (1.12x) | 855 (1.36x) |
+| 384 x 512 | 951 | 1108 (1.17x) | 1372 (1.44x) |
+
+The quantized layers are the encoder's GEMMs; the speedup grows as they take a
+larger share of the run time at smaller inputs. `nvfp4` loses more accuracy than
+`mxfp8`; fine-tune with [NVFP4 quantization-aware
+training](quantization-aware-training.md) before exporting to it, and check
+both against `fp16` on your own data.
+
 ---
 
 ## Model Types
@@ -361,7 +473,16 @@ Alternatively, a stage-2 `centered_instance` model can be exported with
 peak finding and auxiliary heads (`imcorr_xy`, `probpose`, `probpose_eoks`,
 `chirality`, plus optional `confmaps` via `--export-confmaps`) into the exported
 graph and runs natively in `sleap-nn predict -m exports/detector -m exports/pose`
-and `Predictor.from_export_dir(["exports/detector", "exports/pose"])`.
+and `Predictor.from_export_dir(["exports/detector", "exports/pose"])`. A model with
+token-space prompts (`pretrained.prompt_token_space`, the default of the
+pixel-shuffle ViT decoders) takes its `prompt_maps` on the token grid, `(batch, C,
+H/16, W/16)`; the runtime pools the prompts it draws at crop size to it. For
+example, a 288×192 pose model at the batch its pipeline runs:
+
+```bash
+sleap-nn export models/pose -o exports/pose --format both --precision fp16 \
+    --peak-refinement window_soft_argmax --opt-batch-size 64 --max-batch-size 128
+```
 
 ### Multi-Class
 

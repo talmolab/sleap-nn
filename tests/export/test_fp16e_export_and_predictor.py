@@ -283,10 +283,16 @@ def test_export_to_tensorrt_opt_batch_size_forwarding(monkeypatch, tmp_path):
     assert build_info["opt_batch_size"] == 12
 
 
-def _make_full_pose_run_dir(tmp_path: Path, name: str = "pose_run") -> Path:
+def _make_full_pose_run_dir(
+    tmp_path: Path, name: str = "pose_run", vit_decoder: str = "classic"
+) -> Path:
     """Create a synthetic centered_instance checkpoint with All-BN ViT decoder,
     detail skip, ProbPose+EOKS, ImCorr, view-factored Chirality, oriented crops,
-    and symmetrized spatial prompts (zero domain terms)."""
+    and symmetrized spatial prompts (zero domain terms).
+
+    ``vit_decoder="pixshuf_s4_s8"``: the pixel-shuffle decoder instead (no SAGE,
+    detail skip or deconv options), with its token-space prompt adapter.
+    """
     import lightning as L
 
     from sleap_nn.config.training_job_config import TrainingJobConfig
@@ -351,6 +357,13 @@ def _make_full_pose_run_dir(tmp_path: Path, name: str = "pose_run") -> Path:
         "prompt_sigma": 6.0,
         "prompt_vis_power": 1.0,
     }
+    if vit_decoder != "classic":
+        pretrained = cfg.model_config.backbone_config.pretrained
+        pretrained.vit_decoder = vit_decoder
+        for key in list(pretrained):
+            if key.startswith(("vit_decoder_", "vit_sage_", "vit_detail_skip")):
+                if key not in ("vit_decoder_channels", "vit_detail_skip_channels"):
+                    del pretrained[key]
     cfg.model_config.head_configs.single_instance = None
     cfg.model_config.head_configs.centered_instance = {
         "confmaps": {

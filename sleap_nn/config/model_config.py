@@ -1402,9 +1402,45 @@ UNSUPPORTED_SAVED_KEYS = {
 }
 _DETR_LEAF = "model_config.head_configs.bbox_detr.detr"
 
+#: :data:`UNSUPPORTED_SAVED_KEYS` that are also accepted at the encoder's own
+#: value, where they change nothing: builds with structured pruning of a plain
+#: ViT saved its head count and MLP width (``vit_num_heads: 12`` for a ViT-B).
+#: Key -> the :func:`~sleap_nn.architectures.pretrained.encoder_dims` entry it
+#: must equal.
+ENCODER_NATIVE_SAVED_KEYS = {
+    "model_config.backbone_config.pretrained": {
+        "vit_num_heads": "num_heads",
+        "vit_mlp_dim": "mlp_dim",
+    },
+}
 
-def check_unsupported_keys(leaf, where: str, drop: bool = False, quiet: bool = False):
+
+def _encoder_native_value(leaf, dim: str, ckpt_dir=None):
+    """The ``pretrained`` leaf's encoder's own ``dim`` (see `encoder_dims`)."""
+    from pathlib import Path
+
+    from sleap_nn.architectures.pretrained import encoder_dims
+    from sleap_nn.config.utils import BACKBONE_CONFIG_FILENAME
+
+    hf_config_path = leaf.get("_hf_config_path")
+    if hf_config_path is None and ckpt_dir is not None:
+        local = Path(ckpt_dir) / BACKBONE_CONFIG_FILENAME
+        if local.is_file():
+            hf_config_path = local
+    return encoder_dims(
+        leaf.get("model_name"),
+        revision=leaf.get("revision"),
+        hf_config_path=hf_config_path,
+    )[dim]
+
+
+def check_unsupported_keys(
+    leaf, where: str, drop: bool = False, quiet: bool = False, ckpt_dir=None
+):
     """Accept the :data:`UNSUPPORTED_SAVED_KEYS` of ``where`` when off, refuse them on.
+
+    The :data:`ENCODER_NATIVE_SAVED_KEYS` are also accepted when they equal the
+    encoder's own value (read from its config, without weights).
 
     Args:
         leaf: The config node at ``where`` (``dict``, ``DictConfig`` or attrs
@@ -1413,24 +1449,52 @@ def check_unsupported_keys(leaf, where: str, drop: bool = False, quiet: bool = F
         drop: Also remove the keys found (in place), so the config merges into
             the schema.
         quiet: Do not log the warning for keys found (only refuse).
+        ckpt_dir: The model folder the config came from, if any; its
+            ``backbone_config.json`` is read for the encoder's own values
+            (offline).
 
     Returns:
         The full paths of the keys found.
 
     Raises:
-        ValueError: If one of them holds anything but its "off" value.
+        ValueError: If one of them holds anything but its "off" value (or, for
+            :data:`ENCODER_NATIVE_SAVED_KEYS`, the encoder's own value).
     """
     from omegaconf import DictConfig, open_dict
 
     keys = UNSUPPORTED_SAVED_KEYS.get(where, {})
     if leaf is None or not hasattr(leaf, "get") or not keys:
         return []
+    natives = ENCODER_NATIVE_SAVED_KEYS.get(where, {})
     found = []
     for key, off in keys.items():
         if key not in leaf:
             continue
         value = leaf.get(key)
-        if value != off:
+        if value != off and key in natives:
+            try:
+                own = _encoder_native_value(leaf, natives[key], ckpt_dir)
+            except Exception as e:  # noqa: BLE001 - re-raised with context
+                raise ValueError(
+                    f"`{where}.{key}: {value}` must be `{off}` or the encoder's own "
+                    f"value, which could not be read ({type(e).__name__}: {e})."
+                ) from e
+            if own is None:
+                # The encoder's config does not determine it (e.g. a gated MLP of
+                # an unknown layout): not checked; a mismatch fails at weight load.
+                logger.warning(
+                    f"`{where}.{key}: {value}`: the encoder's own value could not be "
+                    "determined from its config; accepted without checking."
+                )
+            elif value != own:
+                raise ValueError(
+                    f"`{where}.{key}: {value}` is not supported by this version of "
+                    f"sleap-nn: only `{off}` or the encoder's own value ({own}) are "
+                    "(structured pruning of the encoder is not implemented). This "
+                    "config was saved by a build with that option; remove the key "
+                    "or set it to one of those values."
+                )
+        elif value != off:
             raise ValueError(
                 f"`{where}.{key}: {value}` is not supported by this version of "
                 f"sleap-nn (only `{off}`, which turns it off). This config was saved "
@@ -1446,7 +1510,7 @@ def check_unsupported_keys(leaf, where: str, drop: bool = False, quiet: bool = F
     if found and not quiet:
         logger.warning(
             f"Ignoring {found}: options this version of sleap-nn does not implement, "
-            "set to their 'off' value."
+            "set to their 'off' value (or to the encoder's own value)."
         )
     return found
 
@@ -1459,13 +1523,17 @@ def check_unsupported_detr_keys(leaf, quiet: bool = True):
     return check_unsupported_keys(leaf, _DETR_LEAF, quiet=quiet)
 
 
-def check_unsupported_saved_keys(cfg, drop: bool = False, quiet: bool = False):
+def check_unsupported_saved_keys(
+    cfg, drop: bool = False, quiet: bool = False, ckpt_dir=None
+):
     """:func:`check_unsupported_keys` on every path of a full saved config.
 
     Args:
         cfg: A full training config (``DictConfig``).
         drop: Remove the keys found (in place).
         quiet: Do not log the warning for keys found (only refuse).
+        ckpt_dir: The model folder the config came from, if any (see
+            :func:`check_unsupported_keys`).
 
     Returns:
         The full paths of the keys found.
@@ -1475,7 +1543,9 @@ def check_unsupported_saved_keys(cfg, drop: bool = False, quiet: bool = False):
     found = []
     for where in UNSUPPORTED_SAVED_KEYS:
         node = OmegaConf.select(cfg, where, default=None)
-        found += check_unsupported_keys(node, where, drop=drop, quiet=quiet)
+        found += check_unsupported_keys(
+            node, where, drop=drop, quiet=quiet, ckpt_dir=ckpt_dir
+        )
     return found
 
 
@@ -2519,11 +2589,22 @@ class PretrainedConfig:
             ``"classic"`` (ViTPose: ``log2(token_stride / output_stride)`` blocks
             of deconv 4x4/s2 + BatchNorm + ReLU on the last tapped layer) or
             ``"simple"`` (ViTPose: ReLU + bilinear upsampling, no parameters,
-            and the heads' output conv becomes 3x3 as in ViTPose).
+            and the heads' output conv becomes 3x3 as in ViTPose), or
+            ``"pixshuf_s4"`` / ``"pixshuf_s4_s8"`` (two ``1x1 conv +
+            PixelShuffle(2) + GELU`` stages with a depthwise 3x3 between them, no
+            transposed convs or norms; ``_s8`` also gates a 3-stage stride-8 conv
+            stem on the image into the stride-8 map; need ``output_stride: 4``
+            and token stride 16, and default to token-space prompts, see
+            ``prompt_token_space``).
             The direct decoders take one tapped layer (default: the last) and
             ignore ``vit_neck``, ``neck_channels`` and ``detail_stem``; use
-            ``output_stride: 4`` as in ViTPose. *Default*: ``"unet"``.
+            ``output_stride: 4`` as in ViTPose. The pixel-shuffle decoders also
+            ignore the other ``vit_decoder_*``, the ``vit_detail_skip*`` (except
+            ``vit_detail_skip_channels``) and the ``vit_sage_*`` options.
+            *Default*: ``"unet"``.
         vit_decoder_channels: (int) Channels of the ``"classic"`` deconv blocks.
+            For the pixel-shuffle decoders, the channels at stride 8 (``256``
+            means 96), with ``max(32, channels // 2)`` at stride 4.
             *Default*: ``256``.
         vit_final_norm: (bool) Normalize the last-layer tap with the encoder's own
             pretrained final norm (as ViTPose does) instead of a fresh LayerNorm.
@@ -2548,8 +2629,8 @@ class PretrainedConfig:
             from the image by a small conv stem (module ``vit_detail_skip_net``)
             to a direct decoder's output, zero-initialized; needs
             ``output_stride: 4``. *Default*: ``False``.
-        vit_detail_skip_channels: (int) Hidden channels of the detail skip.
-            *Default*: ``64``.
+        vit_detail_skip_channels: (int) Hidden channels of the detail skip; also
+            the width of the ``"pixshuf_s4_s8"`` stride-8 stem. *Default*: ``64``.
         vit_detail_skip_norm: (str) Experimental. Norm override for
             ``ViTDetailSkip``: ``"batch"`` or ``"group"``. ``None`` inherits
             ``vit_decoder_norm``. *Default*: ``None``.
@@ -2577,6 +2658,15 @@ class PretrainedConfig:
         prompt_vis_power: (float) Power applied to stage-1 visibilities before
             drawing them at inference (``1.0``: use the data config's value).
             *Default*: ``1.0``.
+        prompt_token_space: (bool) Which prompt adapter: ``true`` average-pools
+            the prompt to the token grid and projects it with a zero-initialized
+            ``1x1`` conv (``TokenSpacePromptAdapter``, weight ``(hidden,
+            prompt_channels, 1, 1)``); ``false`` projects the full-resolution
+            prompt with a ``patch x patch`` strided conv
+            (``SpatialPromptAdapter``, weight ``(hidden, prompt_channels, P,
+            P)``). Prompts are drawn at crop resolution either way. ``None``:
+            token space for ``vit_decoder: pixshuf_*``, image space otherwise.
+            *Default*: ``None``.
     """
 
     source: str = "hf"
@@ -2636,6 +2726,7 @@ class PretrainedConfig:
     prompt_channels: int = 0
     prompt_sigma: float = 16.0
     prompt_vis_power: float = 1.0
+    prompt_token_space: Optional[bool] = None
 
 
 @define
@@ -2766,7 +2857,9 @@ class InitFromConfig:
         source_part_names: (List[str]) Source node names, for checkpoints that do
             not record them. *Default*: ``None``.
         interpolate_pos_embed: (bool) Resize learned positional embeddings on a
-            different grid instead of skipping them. *Default*: ``True``.
+            different grid instead of skipping them, and convert a spatial-prompt
+            adapter's kernel between image space (``P x P``) and token space
+            (``1x1``, ``prompt_token_space``). *Default*: ``True``.
         reinit: (List[str]) Selectors re-initialized AFTER loading, e.g.
             ``["head"]`` or ``["blocks[-2:]", "neck", "decoder", "head"]``.
             *Default*: ``None``.

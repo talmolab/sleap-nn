@@ -74,11 +74,16 @@ from torch import nn
 
 from sleap_nn.architectures.common import FreezableEncoderMixin, run_encoder
 from sleap_nn.architectures.encoder_decoder import Decoder
-from sleap_nn.architectures.prompt_adapter import SpatialPromptAdapter
+from sleap_nn.architectures.prompt_adapter import (
+    SpatialPromptAdapter,
+    TokenSpacePromptAdapter,
+)
 from sleap_nn.architectures.vit_neck import (
     PYRAMID_SCALES,
     VIT_DIRECT_DECODERS,
+    VIT_PIXSHUF_DECODERS,
     DetailStem,
+    PixelShufflePoseDecoder,
     SAGEMultiDepthFusion,
     ViTDetailSkip,
     ViTPoseDecoder,
@@ -271,6 +276,92 @@ def _patch_size(config: Any) -> int:
 def _default_token_stride(patch_size: int) -> int:
     """Nearest power of two to the patch size (14 -> 16, 16 -> 16, 8 -> 8)."""
     return int(2 ** round(math.log2(patch_size)))
+
+
+_ENCODER_DIMS_CACHE: Dict[Tuple[str, Optional[str], Optional[str]], Dict] = {}
+
+
+def encoder_dims(
+    model_name: str,
+    revision: Optional[str] = None,
+    hf_config_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Optional[int]]:
+    """The block dimensions of a plain-ViT encoder, read without loading weights.
+
+    Used to accept saved configs that state an encoder's own head count or MLP
+    width (``vit_num_heads`` / ``vit_mlp_dim``, see
+    :data:`~sleap_nn.config.model_config.ENCODER_NATIVE_SAVED_KEYS`).
+
+    Args:
+        model_name: HF Hub id or local directory (``timm/...`` ids included).
+        revision: Optional HF revision.
+        hf_config_path: A saved HF config to read instead (a model folder's
+            ``backbone_config.json``), offline.
+
+    Returns:
+        ``{"num_heads", "mlp_dim", "embed_dim"}``; ``None`` where the config
+        does not say. ``timm`` models are built on the meta device to read them.
+    """
+    key = (
+        str(model_name),
+        revision,
+        str(hf_config_path) if hf_config_path is not None else None,
+    )
+    if key in _ENCODER_DIMS_CACHE:
+        return dict(_ENCODER_DIMS_CACHE[key])
+    _import_transformers()
+    from transformers import AutoConfig
+
+    if hf_config_path is not None:
+        config = AutoConfig.from_pretrained(str(hf_config_path), local_files_only=True)
+    else:
+        config = AutoConfig.from_pretrained(model_name, revision=revision)
+    if getattr(config, "model_type", "") == "timm_wrapper":
+        import timm
+
+        with torch.device("meta"):
+            model = timm.create_model(
+                config.architecture,
+                pretrained=False,
+                **dict(getattr(config, "model_args", None) or {}),
+            )
+        blocks = getattr(model, "blocks", None)
+        block = blocks[0] if blocks is not None and len(blocks) else None
+        attn = getattr(block, "attn", None)
+        # The MLP's hidden width is what its output projection reads: `Mlp.fc1`'s
+        # outputs, a gated MLP's (SwiGLU, GluMlp) gated width.
+        fc2 = getattr(getattr(block, "mlp", None), "fc2", None)
+        dims = {
+            "num_heads": getattr(attn, "num_heads", None),
+            "mlp_dim": getattr(fc2, "in_features", None),
+            "embed_dim": getattr(model, "embed_dim", None),
+        }
+    else:
+        vision = _vision_config(config)
+        hidden = getattr(vision, "hidden_size", None)
+        mlp = getattr(vision, "intermediate_size", None)
+        ratio = getattr(vision, "mlp_ratio", None)
+        if getattr(vision, "use_swiglu_ffn", False):
+            # HF DINOv2's SwiGLU FFN narrows `hidden * mlp_ratio` to 2/3, rounded up
+            # to a multiple of 8 (`Dinov2SwiGLUFFN`); other SwiGLU encoders: unknown.
+            mlp = None
+            if str(getattr(vision, "model_type", "")).startswith("dinov2") and (
+                hidden is not None and ratio is not None
+            ):
+                mlp = (int(int(hidden * ratio) * 2 / 3) + 7) // 8 * 8
+        elif mlp is None and hidden is not None and ratio is not None:
+            mlp = int(hidden * ratio)
+        dims = {
+            "num_heads": getattr(vision, "num_attention_heads", None),
+            "mlp_dim": mlp,
+            "embed_dim": hidden,
+        }
+    dims = {
+        k: (int(v) if isinstance(v, (int, np.integer)) else None)
+        for k, v in dims.items()
+    }
+    _ENCODER_DIMS_CACHE[key] = dims
+    return dict(dims)
 
 
 def _default_layers(num_layers: int, num_taps: int) -> List[int]:
@@ -587,11 +678,19 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         vit_decoder: How a plain ViT's tokens reach the output stride (Case C):
             ``"unet"`` (the pyramid neck + sleap UNet decoder, the default),
             ``"classic"`` (ViTPose: deconv 4x4/s2 + BN + ReLU blocks on the last
-            tapped layer) or ``"simple"`` (ViTPose: ReLU + bilinear upsampling,
-            with a 3x3 head conv instead of the usual 1x1).
+            tapped layer), ``"simple"`` (ViTPose: ReLU + bilinear upsampling,
+            with a 3x3 head conv instead of the usual 1x1), or ``"pixshuf_s4"`` /
+            ``"pixshuf_s4_s8"`` (:class:`~sleap_nn.architectures.vit_neck.
+            PixelShufflePoseDecoder`: two ``1x1 conv + PixelShuffle(2)`` stages
+            to ``output_stride`` 4; ``_s8`` also gates a stride-8 stem on the
+            normalized image into the stride-8 map).
             The direct decoders bypass the neck, so ``vit_neck``,
-            ``neck_channels`` and ``detail_stem`` do not apply.
-        vit_decoder_channels: Channels of the ``"classic"`` deconv blocks.
+            ``neck_channels`` and ``detail_stem`` do not apply; the pixel-shuffle
+            ones also ignore the ``vit_decoder_*`` norm/upsample/PEPA-TCSU,
+            ``vit_detail_skip*`` and ``vit_sage_*`` options.
+        vit_decoder_channels: Channels of the ``"classic"`` deconv blocks. For
+            the pixel-shuffle decoders: the stride-8 channels (the default
+            ``256`` means 96), with ``max(32, channels // 2)`` at stride 4.
         vit_final_norm: Normalize a tap of the encoder's last layer with the
             encoder's own (pretrained) final norm instead of a fresh LayerNorm.
             ``None`` turns it on for the direct decoders (as ViTPose does) and
@@ -610,7 +709,8 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             (:class:`~sleap_nn.architectures.vit_neck.ViTDetailSkip`, module
             ``vit_detail_skip_net``) to a direct decoder's output; needs
             ``output_stride`` 4.
-        vit_detail_skip_channels: Hidden channels of the detail skip.
+        vit_detail_skip_channels: Hidden channels of the detail skip; also the
+            width of the ``"pixshuf_s4_s8"`` stride-8 stem.
         vit_detail_skip_norm: Optional norm override (``"batch"`` or
             ``"group"``) for ``ViTDetailSkip``; ``None`` inherits
             ``vit_decoder_norm``.
@@ -627,6 +727,15 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         spatial_heads: Whether the model has a spatial head; decides what
             ``mode="auto"`` means for a plain ViT (see ``_resolve_mode``). Set by
             `Model`, not by the config.
+        prompt_channels: Input channels of the zero-initialized spatial prompt
+            adapter (plain ViTs; ``0``: none).
+        prompt_token_space: Which prompt adapter: ``True`` average-pools the
+            prompt to the token grid and projects it with a ``1x1`` conv
+            (:class:`~sleap_nn.architectures.prompt_adapter.
+            TokenSpacePromptAdapter`), ``False`` projects the full-resolution
+            prompt with a ``patch x patch`` strided conv
+            (:class:`~sleap_nn.architectures.prompt_adapter.SpatialPromptAdapter`).
+            ``None`` uses token space for the pixel-shuffle decoders only.
     """
 
     #: Runs its encoder through `run_encoder` (`encoder_autocast` applies).
@@ -684,6 +793,7 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         prompt_channels: int = 0,
         prompt_sigma: float = 16.0,
         prompt_vis_power: float = 1.0,
+        prompt_token_space: Optional[bool] = None,
         hf_config_path: Optional[Union[str, Path]] = None,
         skip_image_processor: bool = False,
     ) -> None:
@@ -749,7 +859,9 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         self.prompt_channels = int(prompt_channels or 0)
         self.prompt_sigma = float(prompt_sigma)
         self.prompt_vis_power = float(prompt_vis_power or 1.0)
-        self.prompt_adapter: Optional[SpatialPromptAdapter] = None
+        self.prompt_adapter: Optional[
+            Union[SpatialPromptAdapter, TokenSpacePromptAdapter]
+        ] = None
         self._skip_image_processor = bool(skip_image_processor)
 
         _import_transformers()  # actionable error if the extra is missing
@@ -830,7 +942,8 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             )
             if value != default
         ]
-        if ignored and not self.direct_decoder:
+        pixshuf = self.direct_decoder and vit_decoder in VIT_PIXSHUF_DECODERS
+        if ignored and not (self.direct_decoder and not pixshuf):
             logger.warning(
                 f"{ignored} apply to the direct ViT decoders (vit_decoder "
                 "'classic' / 'simple') only; ignored here."
@@ -842,6 +955,14 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             if vit_final_norm is None
             else bool(vit_final_norm)
         )
+        # Unset: token-space prompts for the pixel-shuffle decoders only.
+        self.prompt_token_space = (
+            pixshuf if prompt_token_space is None else bool(prompt_token_space)
+        )
+        if prompt_token_space is not None and not self.prompt_channels:
+            logger.warning(
+                "prompt_token_space only applies with prompt_channels > 0; ignored."
+            )
         if self.token_path:
             knobs = {"out_indices": out_indices}
             if self.mode == "tokens":
@@ -872,7 +993,7 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                 path = f"direct '{vit_decoder}' decoder"
             else:
                 path = "pyramid-neck"
-            if not (self.direct_decoder and vit_decoder == "classic"):
+            if not (self.direct_decoder and (vit_decoder == "classic" or pixshuf)):
                 knobs["vit_decoder_channels"] = (
                     None if vit_decoder_channels == 256 else vit_decoder_channels
                 )
@@ -940,7 +1061,12 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                     )
                     logger.error(message)
                     raise ValueError(message)
-                self.prompt_adapter = SpatialPromptAdapter(
+                adapter = (
+                    TokenSpacePromptAdapter
+                    if self.prompt_token_space
+                    else SpatialPromptAdapter
+                )
+                self.prompt_adapter = adapter(
                     in_channels=self.prompt_channels,
                     embed_dim=self.hidden_size,
                     patch_size=self.patch_size,
@@ -1139,7 +1265,9 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             sc for sc in PYRAMID_SCALES if self.token_stride / sc >= self.output_stride
         ]
         direct = getattr(self, "direct_decoder", False)
-        sage_layers = getattr(self, "vit_sage_layers", None) if direct else None
+        # SAGE fuses taps before the ViTPose decoders only (pixshuf ignores it).
+        sage = direct and self.vit_decoder not in VIT_PIXSHUF_DECODERS
+        sage_layers = getattr(self, "vit_sage_layers", None) if sage else None
         if sage_layers is not None:
             if len(sage_layers) < 2:
                 message = (
@@ -1674,12 +1802,14 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         self.middle_blocks = nn.ModuleList([_FiltersHolder(x_in_shape)])
 
     def _build_direct_decoder(self, max_stride: int) -> None:
-        """Case C with ``vit_decoder`` classic/simple: ViTPose-style decoder.
+        """Case C with a direct ``vit_decoder``: ViTPose-style or pixel-shuffle.
 
         The last tapped token map (stride ``token_stride``) is upsampled straight
-        to ``output_stride`` by a :class:`ViTPoseDecoder`; no pyramid neck and no
-        UNet decoder are built. The head reads the single output at
-        ``output_stride``; pooled heads (class vectors) read the token map.
+        to ``output_stride`` by a :class:`ViTPoseDecoder` (``classic`` /
+        ``simple``) or a :class:`PixelShufflePoseDecoder` (``pixshuf_*``); no
+        pyramid neck and no UNet decoder are built. The head reads the single
+        output at ``output_stride``; pooled heads (class vectors) read the token
+        map.
         """
         if self.output_stride > self.token_stride:
             message = (
@@ -1698,7 +1828,20 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             )
             logger.error(message)
             raise ValueError(message)
+        pixshuf = self.vit_decoder in VIT_PIXSHUF_DECODERS
+        if pixshuf and (self.output_stride != 4 or self.token_stride != 16):
+            message = (
+                f"vit_decoder '{self.vit_decoder}' upsamples the stride-16 token "
+                "grid 4x, so it needs output_stride 4 and token_stride 16 (got "
+                f"output_stride={self.output_stride}, token_stride="
+                f"{self.token_stride})."
+            )
+            logger.error(message)
+            raise ValueError(message)
         self._probe_tokens()
+        if pixshuf:
+            self._build_pixshuf_decoder()
+            return
         if self.vit_sage_layers and len(self.layers) >= 2:
             self.sage_fusion = SAGEMultiDepthFusion(
                 in_channels=self.hidden_size,
@@ -1743,6 +1886,39 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         # Class-vectors head reads middle_blocks[-1].filters (the token map).
         self.middle_blocks = nn.ModuleList([_FiltersHolder(self.hidden_size)])
 
+    def _build_pixshuf_decoder(self) -> None:
+        """``vit_decoder: pixshuf_s4|pixshuf_s4_s8``: a :class:`PixelShufflePoseDecoder`.
+
+        ``vit_decoder_channels`` sets the stride-8 channels (its default, 256,
+        means 96), with ``max(32, mid // 2)`` at stride 4; ``vit_detail_skip_channels``
+        is the width of the ``_s8`` image stem. There is no SAGE fusion and no
+        detail skip.
+        """
+        mid = 96 if self.vit_decoder_channels == 256 else self.vit_decoder_channels
+        self.vit_dec = PixelShufflePoseDecoder(
+            in_channels=self.hidden_size,
+            mid_channels=mid,
+            out_channels=max(32, mid // 2),
+            use_s8_stem=self.vit_decoder == "pixshuf_s4_s8",
+            in_img_channels=self.in_channels,
+            detail_channels=self.vit_detail_skip_channels,
+        )
+        stem = (
+            f", a stride-8 image stem {self.vit_detail_skip_channels} wide "
+            "(vit_detail_skip_channels)"
+            if self.vit_dec.detail_stem is not None
+            else ""
+        )
+        logger.info(
+            f"vit_decoder '{self.vit_decoder}': {mid} channels at stride 8 "
+            f"(vit_decoder_channels {self.vit_decoder_channels}), "
+            f"{self.vit_dec.out_channels} at stride 4{stem}."
+        )
+        self.max_stride = self.token_stride
+        self.decoder_stride_to_filters = {self.output_stride: self.vit_dec.out_channels}
+        self.head_kernel_size = self.vit_dec.head_kernel_size
+        self.middle_blocks = nn.ModuleList([_FiltersHolder(self.hidden_size)])
+
     def _build_encoder_only(self, strides: List[int], channels: List[int]) -> None:
         """Case B: expose a pooled bottleneck for a class-vectors/embedding head."""
         self.max_stride = strides[-1]
@@ -1756,7 +1932,8 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
     def fuse_bn_for_export(self) -> int:
         """Algebraically fold ``Conv2d/ConvTranspose2d + BatchNorm2d`` in decoder/neck.
 
-        Folds :attr:`vit_dec` (including ``PEPATCSUUpsample``),
+        Folds :attr:`vit_dec` (including ``PEPATCSUUpsample`` and the
+        pixel-shuffle decoder's stride-8 stem),
         :attr:`vit_detail_skip_net`, and :attr:`sage_fusion` in-place so
         exported ONNX/TensorRT graphs emit zero ``BatchNormalization`` ops.
         Call only in ``eval()`` mode prior to export or inference.
@@ -1777,7 +1954,8 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         The LightningModule applies xavier init to the whole model (clobbering the
         encoder), then calls this to restore the pretrained weights — mirroring the
         convnext/swint ImageNet-load ordering. Also re-zeroes any zero-initialized
-        spatial prompt adapter, detail skip, PEPA-TCSU, and SAGE fusion modules so
+        spatial prompt adapter, detail skip, PEPA-TCSU, and SAGE fusion modules,
+        and resets the pixel-shuffle decoder's stem gate, so
         ``init_weights='xavier'`` never breaks identity parity at initialization.
         """
         if getattr(self, "prompt_adapter", None) is not None:
@@ -1927,6 +2105,7 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             prompt_channels=get("prompt_channels", 0),
             prompt_sigma=get("prompt_sigma", 16.0),
             prompt_vis_power=get("prompt_vis_power", 1.0),
+            prompt_token_space=get("prompt_token_space", None),
             hf_config_path=get("_hf_config_path", None),
             skip_image_processor=bool(get("_skip_image_processor", False)),
         )
@@ -2121,11 +2300,15 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         if self.prompt_adapter is not None:
             if prompt is not None:
                 p = prompt
-                if p.shape[-2:] != size:
-                    p = F.interpolate(
-                        p, size=size, mode="bilinear", align_corners=False
-                    )
-                prompt_delta = self.prompt_adapter(p)
+                if isinstance(self.prompt_adapter, TokenSpacePromptAdapter):
+                    # Pooled (or resized) to the token grid by the adapter.
+                    prompt_delta = self.prompt_adapter(p, token_hw=(gh, gw))
+                else:
+                    if p.shape[-2:] != size:
+                        p = F.interpolate(
+                            p, size=size, mode="bilinear", align_corners=False
+                        )
+                    prompt_delta = self.prompt_adapter(p)
             elif self.prompt_adapter.proj.bias is not None:
                 # Match Conv2d(zeros) == proj.bias so eager prompt=None equals
                 # prompt=zeros (and 2-input ONNX/TRT exports fed zero prompts)
@@ -2200,7 +2383,9 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             x: Input tensor ``(B, in_channels, H, W)`` in ``[0, 1]`` (grayscale is
                 already replicated to 3 channels upstream in `Model.forward`).
             prompt: Optional ``(B, prompt_channels, H, W)`` spatial prompt map
-                injected into ViT patch embeddings via :attr:`prompt_adapter`.
+                injected into ViT patch embeddings via :attr:`prompt_adapter`. A
+                token-space adapter also takes it at the token grid
+                ``(H / token_stride, W / token_stride)``.
 
         Returns:
             Case A/C: ``{"outputs": [...], "strides": [...], "middle_output":
@@ -2240,7 +2425,11 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                 if self.sage_fusion is not None and len(feats) >= 2
                 else tokens
             )
-            dec_out = self.vit_dec(dec_in)
+            if isinstance(self.vit_dec, PixelShufflePoseDecoder):
+                # Its stride-8 stem (if any) reads the normalized image.
+                dec_out = self.vit_dec(dec_in, x)
+            else:
+                dec_out = self.vit_dec(dec_in)
             detail_s2 = None
             if self.vit_detail_skip_net is not None:
                 dec_out, detail_s2 = self.vit_detail_skip_net.fuse_with_stride2(

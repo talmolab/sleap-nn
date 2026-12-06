@@ -203,8 +203,9 @@ class TensorRTBackend:
                 wrappers).
             extra_inputs: Optional mapping of secondary input names (e.g.
                 ``"prompt_maps"``) to tensors for multi-input engines. Any
-                omitted secondary input defaults to zeros matching ``x``'s
-                batch and spatial shape.
+                omitted secondary input defaults to zeros with ``x``'s batch and
+                the input's own static height and width (a token-grid prompt),
+                else ``x``'s.
 
         Returns:
             Dict mapping engine output names to torch tensors on CUDA.
@@ -290,8 +291,15 @@ class TensorRTBackend:
                 e_ch = (
                     int(e_shape[1]) if len(e_shape) >= 4 and int(e_shape[1]) > 0 else 1
                 )
+                # The input's own static height / width (a token-grid prompt),
+                # else the primary input's.
+                e_hw = (
+                    tuple(int(d) for d in e_shape[2:4])
+                    if len(e_shape) >= 4 and min(int(d) for d in e_shape[2:4]) > 0
+                    else tuple(x.shape[2:])
+                )
                 t = torch.zeros(
-                    (x.shape[0], e_ch, *x.shape[2:]),
+                    (x.shape[0], e_ch, *e_hw),
                     dtype=extra_dtype,
                     device=self._cuda_device,
                 )

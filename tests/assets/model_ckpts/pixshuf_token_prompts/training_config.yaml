@@ -1,0 +1,274 @@
+data_config:
+  train_labels_path:
+  - train.slp
+  val_labels_path:
+  - val.slp
+  preprocessing:
+    ensure_rgb: true
+    crop_size:
+    - 288
+    - 192
+    crop_mode: bbox
+    crop_bbox_padding: 0.0
+    crop_bbox_min_size: 35.64
+    crop_pipeline: warp
+    crop_bbox_categories:
+    - body
+    crop_bbox_jitter: 0.05
+    crop_bbox_jitter_tail: 0.2
+    crop_bbox_jitter_tail_p: 0.2
+    crop_bbox_jitter_min_cover: 0.5
+    prompt_mode: kpt4_nbr
+    prompt_sigma: 24.0
+    prompt_dropout_p: 0.45
+    prompt_kpt_drop_p: 0.15
+    prompt_jitter_sigma: 0.08
+    prompt_jitter_tail_sigma: 0.16
+    prompt_vis_power: 2.0
+    crop_truncate_p: 0.2
+    oriented_crop: true
+    oriented_crop_anterior: 1.35
+    oriented_crop_posterior: 2.0
+    oriented_crop_vis_threshold: 0.45
+    oriented_crop_fallback_p: 0.25
+    oriented_crop_zero_target_prompt_on_fallback: true
+    oriented_crop_heading_flip_180_p: 0.12
+    prompt_nodes:
+    - nose
+    - left_ear
+    - right_ear
+    - tail_base
+    prompt_edges:
+    - - - nose
+        - - left_ear
+          - right_ear
+      - tail_base
+    prompt_symmetrize_pairs:
+    - - left_ear
+      - right_ear
+    oriented_crop_anterior_indices:
+    - nose
+    - - left_ear
+      - right_ear
+    oriented_crop_anterior_scales:
+    - 1.0
+    - 1.3
+    oriented_crop_posterior_indices:
+    - tail_base
+  skeletons:
+  - nodes:
+    - name: nose
+    - name: left_ear
+    - name: right_ear
+    - name: neck
+    - name: body_center
+    - name: tail_base
+    - name: left_midside
+    - name: left_hip
+    - name: right_midside
+    - name: right_hip
+    - name: head_midpoint
+    - name: mid_back
+    - name: mid_backend
+    - name: t0
+    - name: t1
+    - name: t2
+    - name: tail_tip
+    edges:
+    - source:
+        name: nose
+      destination:
+        name: head_midpoint
+    - source:
+        name: head_midpoint
+      destination:
+        name: left_ear
+    - source:
+        name: head_midpoint
+      destination:
+        name: right_ear
+    - source:
+        name: nose
+      destination:
+        name: left_ear
+    - source:
+        name: nose
+      destination:
+        name: right_ear
+    - source:
+        name: head_midpoint
+      destination:
+        name: neck
+    - source:
+        name: neck
+      destination:
+        name: mid_back
+    - source:
+        name: mid_back
+      destination:
+        name: body_center
+    - source:
+        name: body_center
+      destination:
+        name: mid_backend
+    - source:
+        name: mid_backend
+      destination:
+        name: tail_base
+    - source:
+        name: neck
+      destination:
+        name: left_midside
+    - source:
+        name: neck
+      destination:
+        name: right_midside
+    - source:
+        name: body_center
+      destination:
+        name: left_midside
+    - source:
+        name: body_center
+      destination:
+        name: right_midside
+    - source:
+        name: body_center
+      destination:
+        name: left_hip
+    - source:
+        name: body_center
+      destination:
+        name: right_hip
+    - source:
+        name: tail_base
+      destination:
+        name: left_hip
+    - source:
+        name: tail_base
+      destination:
+        name: right_hip
+    - source:
+        name: tail_base
+      destination:
+        name: t0
+    - source:
+        name: t0
+      destination:
+        name: t1
+    - source:
+        name: t1
+      destination:
+        name: t2
+    - source:
+        name: t2
+      destination:
+        name: tail_tip
+    symmetries:
+    - - name: left_ear
+      - name: right_ear
+    - - name: left_hip
+      - name: right_hip
+    - - name: left_midside
+      - name: right_midside
+    name: ''
+model_config:
+  backbone_config:
+    pretrained:
+      source: hf
+      model_name: timm/vit_base_patch16_dinov3.lvd1689m
+      weights: true
+      mode: decoder
+      freeze: false
+      revision: null
+      normalize: true
+      image_mean: null
+      image_std: null
+      out_indices: null
+      in_channels: 3
+      filters_rate: 2.0
+      convs_per_block: 2
+      kernel_size: 3
+      up_interpolate: true
+      output_stride: 4
+      max_stride: 16
+      layers: null
+      vit_neck: dpt
+      neck_channels: null
+      token_stride: null
+      gradient_checkpointing: false
+      encoder_lr_scale: 1.0
+      layer_decay: null
+      detail_stem: false
+      detail_channels: null
+      drop_path_rate: 0.2
+      vit_decoder: pixshuf_s4_s8
+      vit_decoder_channels: 256
+      vit_decoder_norm: batch
+      vit_decoder_upsample: deconv
+      vit_decoder_pepa_tcsu: false
+      vit_decoder_pepa_tcsu_norm: batch
+      vit_final_norm: null
+      vit_detail_skip: false
+      vit_detail_skip_channels: 64
+      vit_detail_skip_norm: batch
+      vit_detail_skip_strip: false
+      vit_detail_skip_anchor_gate: true
+      vit_sage_layers: null
+      vit_sage_bottleneck: 64
+      vit_sage_norm: batch
+      vit_num_heads: 12
+      vit_mlp_dim: 3072
+      prompt_channels: 10
+      prompt_sigma: 24.0
+      prompt_vis_power: 2.0
+  head_configs:
+    centered_instance:
+      confmaps:
+        part_names:
+        - nose
+        - left_ear
+        - right_ear
+        - neck
+        - body_center
+        - tail_base
+        - left_midside
+        - left_hip
+        - right_midside
+        - right_hip
+        - head_midpoint
+        - mid_back
+        - mid_backend
+        - t0
+        - t1
+        - t2
+        - tail_tip
+        anchor_part: null
+        centroid_method: null
+        centroid_fallback: null
+        sigma: 1.75
+        output_stride: 4
+        loss_weight: 1.0
+        probpose_head: true
+        probpose_loss_weight: 0.002
+        probpose_eoks_head: true
+        probpose_eoks_loss_weight: 0.002
+        cosine_head: false
+        cosine_scale: 1.5
+        imcorr_head: false
+        imcorr_proj_channels: 16
+        imcorr_window: 5
+        imcorr_hidden_dim: 32
+        imcorr_max_offset: 4.0
+        imcorr_loss_weight: 0.01
+        chirality_head: true
+        chirality_view_factored: true
+        chirality_loss_weight: 0.0005
+        chirality_anterior_node: nose
+        chirality_posterior_node: tail_base
+        chirality_bilateral_pairs:
+        - - left_ear
+          - right_ear
+        - - left_midside
+          - right_midside
+        - - left_hip
+          - right_hip

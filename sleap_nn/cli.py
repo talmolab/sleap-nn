@@ -1,6 +1,7 @@
 """Unified CLI for SLEAP-NN using rich-click for styled output."""
 
 import __main__
+import contextlib
 import functools
 import math
 import subprocess
@@ -4423,6 +4424,15 @@ def _common_inference_options(f):
             "for a single exported model directory and without a CUDA device.",
         ),
         click.option(
+            "--video_plugin",
+            type=click.Choice(["opencv", "pyav"], case_sensitive=False),
+            default=None,
+            help="Plugin that decodes the videos of this run (sleap-io's default "
+            "video plugin): `opencv` or `pyav`. PyAV usually decodes faster. The "
+            "two can decode some pixels differently, so predictions can differ "
+            "slightly. Default: sleap-io's default (OpenCV).",
+        ),
+        click.option(
             "--memory_format",
             type=click.Choice(["contiguous", "channels_last"]),
             default="contiguous",
@@ -5351,7 +5361,28 @@ def predict(**kwargs):
 
     Single unified inference entry point.
     """
-    return _run_inference_impl(**kwargs)
+    with _default_video_plugin(kwargs.pop("video_plugin", None)):
+        return _run_inference_impl(**kwargs)
+
+
+@contextlib.contextmanager
+def _default_video_plugin(plugin: Optional[str]):
+    """sleap-io's default video plugin set to ``plugin`` for the block.
+
+    ``--video_plugin``: every video the run opens (a video file, or the videos of
+    a ``.slp``) is read with it. ``None`` leaves sleap-io's default.
+    """
+    if not plugin:
+        yield
+        return
+    import sleap_io as sio
+
+    previous = sio.get_default_video_plugin()
+    sio.set_default_video_plugin(plugin)
+    try:
+        yield
+    finally:
+        sio.set_default_video_plugin(previous)
 
 
 @cli.command("infer", hidden=True, context_settings=CONTEXT_SETTINGS)
@@ -5365,7 +5396,8 @@ def infer(**kwargs):
         DeprecationWarning,
         stacklevel=2,
     )
-    return _run_inference_impl(**kwargs)
+    with _default_video_plugin(kwargs.pop("video_plugin", None)):
+        return _run_inference_impl(**kwargs)
 
 
 @cli.command(context_settings=CONTEXT_SETTINGS)

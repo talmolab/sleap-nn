@@ -327,3 +327,36 @@ otherwise.
   --format safetensors` strips training-only `distiller.*`, `chain_losses.*`,
   `*.trace_head.*`, and `*.dataset_residual_head.*` keys so checkpoints reload
   strictly (`strict=True`).
+
+## Configs saved by other builds
+
+A config saved by another sleap-nn build (a development branch or a fork)
+can carry options this release does not have. What happens to them:
+
+- **Unknown keys** of `backbone_config.pretrained` and `head_configs.bbox_detr.detr`
+  are logged at prediction ("IGNORED") and refused at training; unknown keys of a
+  head (`model_config.head_configs.<model type>.<head>`, e.g.
+  `centered_instance.confmaps.num_datasets`) now stop model construction with a
+  `ValueError` naming the keys, instead of the head constructor's `TypeError`
+  ("unexpected keyword argument"). Remove keys that are at their off value; a key
+  that is on means the model needs the build that trained it.
+- **Options this release lacks** are accepted at their off value and refused
+  otherwise: `bbox_detr.detr.egss_loss_coef` (`0`) and `fsqi_p4_only` (`false`),
+  and the structured-pruning keys `pretrained.vit_num_heads` / `vit_mlp_dim`
+  (`null`, or the encoder's own value, e.g. `vit_num_heads: 12` / `vit_mlp_dim:
+  3072` for a ViT-B, which change nothing). The encoder's own values are read from
+  its config without loading weights (offline from a model folder's
+  `backbone_config.json`).
+- **Renamed top-down options** (`prompt_role_nodes`, `prompt_bilateral_merge`,
+  oriented crops without node lists, the earlier chain-loss section): see
+  [Upgrading configs written for earlier versions of these options](topdown-pose-options.md#upgrading-configs-written-for-earlier-versions-of-these-options).
+- **Pixel-shuffle decoders and token-space prompts** (`vit_decoder: pixshuf_s4` /
+  `pixshuf_s4_s8`, a `(hidden, C, 1, 1)` `prompt_adapter.proj.weight`) are
+  supported (see [Pretrained backbones](pretrained-backbones.md#vit-knobs)); such
+  configs need no new key, since `prompt_token_space` defaults to token space for
+  those decoders.
+
+To bring such a model over, edit its `training_config.yaml` once (rename as in the
+table linked above, drop the keys that are off), keep the weights as they are, and
+check that the checkpoint loads strictly: the model then predicts as it did in the
+build that trained it.

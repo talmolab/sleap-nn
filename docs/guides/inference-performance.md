@@ -318,6 +318,32 @@ because the GPU's `uint8` resize rounds differently from the CPU's: on an
 RTX 6000 Ada, 5–13% of resized pixels came out 1 grey level apart (never
 more). That's why it is opt-in: without it, results are exactly as before.
 
+### Video decoding (`video_plugin`)
+
+`sleap-nn predict --video_plugin pyav` decodes the run's videos with PyAV
+instead of sleap-io's default plugin (OpenCV). It sets sleap-io's default video
+plugin for the run, so it applies to a video file and to the videos of a `.slp`,
+and restores the previous default afterwards:
+
+```bash
+sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
+    --device cuda --batch_size 16 --video_plugin pyav
+```
+
+From Python, set the default before opening the videos:
+
+```python
+import sleap_io as sio
+
+sio.set_default_video_plugin("pyav")  # every video opened after this
+```
+
+PyAV usually decodes faster than OpenCV, and the gap grows with frame size.
+Combine it with `--upload_batches` when the CPU resize is the bottleneck. The
+two plugins can decode a few pixels differently (e.g. the chroma of a color
+video), so predictions can differ slightly between them; with the same plugin,
+predictions are unchanged.
+
 ### Channels-last (`memory_format`)
 
 `sleap-nn predict --memory_format channels_last` (or
