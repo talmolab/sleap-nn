@@ -84,7 +84,9 @@ CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
 @click.option("--device", type=str, default="cpu", show_default=True)
 @click.option(
     "--precision",
-    type=click.Choice(["fp32", "fp16", "tf32", "bf16"], case_sensitive=False),
+    type=click.Choice(
+        ["fp32", "fp16", "tf32", "bf16", "mxfp8", "nvfp4"], case_sensitive=False
+    ),
     default="fp16",
     show_default=True,
     help="TensorRT precision mode. 'fp16' keeps a plain-ViT backbone's attention "
@@ -92,8 +94,48 @@ CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
     "compute capability >= 8.0 and keeps fp32's range where fp16 overflows; in graphs "
     "that compute coordinates (box detectors, peaks found in the graph) every layer "
     "outside the backbone is kept in fp32. TensorRT 11 builds fp16 / bf16 strongly "
-    "typed (Cast nodes in the graph; see --strongly-typed). Reduced precision still "
+    "typed (Cast nodes in the graph; see --strongly-typed). Experimental 'mxfp8' / "
+    "'nvfp4' (TensorRT >= 11, Blackwell GPU: compute capability >= 10.0): the fp16 "
+    "engine with the plain-ViT encoder's linear layers (or --quant-targets) as "
+    "block-scaled FP8 / FP4 GEMMs; nvfp4 needs activation ranges (--calibration, "
+    "--act-amax, or a QAT model's nvfp4_act_amax.json). Reduced precision still "
     "moves outputs: check accuracy on your data against fp32.",
+)
+@click.option(
+    "--calibration",
+    "calibration",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    multiple=True,
+    default=(),
+    help="--precision nvfp4: labels (.slp, repeatable) whose frames calibrate each "
+    "quantized layer's activation range at this export's input size (box "
+    "detectors). Use held-out (validation) labels. Max-merged with a QAT model's "
+    "saved ranges.",
+)
+@click.option(
+    "--calibration-frames",
+    type=int,
+    default=16,
+    show_default=True,
+    help="--calibration: how many frames, evenly spaced over the files.",
+)
+@click.option(
+    "--act-amax",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="--precision nvfp4: JSON of per-layer activation ranges (amax), e.g. the "
+    "nvfp4_act_amax.json written by quantization-aware training. Default: the "
+    "model's own (its checkpoint's nvfp4_act_amax entry, else nvfp4_act_amax.json "
+    "beside it), if any.",
+)
+@click.option(
+    "--quant-targets",
+    type=str,
+    multiple=True,
+    default=(),
+    help="--precision mxfp8 / nvfp4: glob(s) on module names of the linear layers "
+    "to quantize (repeatable), e.g. 'backbone.enc.*.mlp.fc*'. Default: every linear "
+    "layer of the plain-ViT encoder.",
 )
 @click.option(
     "--strongly-typed",
@@ -251,6 +293,10 @@ def export(
     dist_penalty_weight: float,
     device: str,
     precision: str,
+    calibration: tuple,
+    calibration_frames: int,
+    act_amax: Optional[Path],
+    quant_targets: tuple,
     strongly_typed: bool,
     force_precision: bool,
     fp32_attention_logits: Optional[bool],
@@ -366,17 +412,26 @@ def export(
             f"--max-batch-size ({max_batch_size})."
         )
 
+    quantized = _check_quantization_options(
+        fmt,
+        precision,
+        calibration,
+        calibration_frames,
+        act_amax,
+        quant_targets,
+        n_models=len(model_paths),
+    )
     if fp32_attention_logits:
         if fmt not in ("tensorrt", "both"):
             raise click.ClickException(
                 "--fp32-attention-logits shapes TensorRT engines: use --format "
                 "tensorrt or both."
             )
-        if precision.lower() != "fp16":
+        if precision.lower() != "fp16" and not quantized:
             raise click.ClickException(
-                f"--fp32-attention-logits applies to --precision fp16, not "
-                f"{precision}: bf16 already accumulates in fp32, and fp32 / tf32 keep "
-                "everything in fp32."
+                f"--fp32-attention-logits applies to --precision fp16 (and mxfp8 / "
+                f"nvfp4, built on fp16), not {precision}: bf16 already accumulates in "
+                "fp32, and fp32 / tf32 keep everything in fp32."
             )
         try:
             import tensorrt as _trt
@@ -1202,12 +1257,39 @@ def export(
                     for m in hl.modules()
                 )
             )
-            if precision.lower() == "fp16" and coords_in_graph and has_fp16_pose_head:
+            # mxfp8 / nvfp4 quantize linear layers of this same FP16-E graph.
+            if (
+                (precision.lower() == "fp16" or quantized)
+                and coords_in_graph
+                and has_fp16_pose_head
+            ):
                 trt_scope = POSE_HEAD_FP16_SCOPES
                 trt_fp16_exclude = POSE_HEAD_FP32_EXCLUDE_SCOPES
             else:
                 trt_scope = BACKBONE_SCOPE if coords_in_graph else None
                 trt_fp16_exclude = None
+            quant_spec = None
+            if quantized:
+                quant_spec = _build_quantization_spec(
+                    precision.lower(),
+                    torch_model=torch_model,
+                    wrapper=wrapper,
+                    model_type=model_type,
+                    model_path=model_path,
+                    ckpt_path=ckpt_path,
+                    cfg=cfg,
+                    backbone_type=backbone_type,
+                    quant_targets=quant_targets,
+                    act_amax=act_amax,
+                    calibration=calibration,
+                    calibration_frames=calibration_frames,
+                    graph_shape=tuple(trt_input_shape),
+                    input_scale=resolved_scale,
+                    max_hw=metadata_max_hw,
+                    input_dtype=input_dtype,
+                    input_channels=input_channels,
+                    device=device,
+                )
             build_info = {}
             try:
                 export_to_tensorrt(
@@ -1229,6 +1311,7 @@ def export(
                     force_precision=force_precision,
                     fp32_islands=fp32_islands,
                     extra_inputs=extra_inputs,
+                    quantization=quant_spec,
                 )
             except BaseException:
                 # A failed build still prints the warnings held back above.
@@ -1795,6 +1878,241 @@ def _emit_deferred_warnings(deferred: list, build_info: dict) -> None:
         return
     for warn in deferred:
         warn()
+
+
+#: Model types whose graph input is a model-input-sized frame that `--calibration`
+#: can prepare with the runtime's own preprocessing (ExportedBBoxLayer).
+_CALIBRATION_MODEL_TYPES = ("bbox_centernet", "bbox_ssd", "bbox_detr")
+
+
+def _check_quantization_options(
+    fmt: str,
+    precision: str,
+    calibration: tuple,
+    calibration_frames: int,
+    act_amax: Optional[Path],
+    quant_targets: tuple,
+    n_models: int,
+) -> bool:
+    """Validate the mxfp8 / nvfp4 options; return whether the export is quantized.
+
+    Raises:
+        click.ClickException: Quantization options without a quantized precision,
+            a quantized precision without a TensorRT format, a bundle, or a bad
+            frame count.
+    """
+    quantized = precision.lower() in ("mxfp8", "nvfp4")
+    given = [
+        name
+        for name, val in (
+            ("--calibration", calibration),
+            ("--act-amax", act_amax),
+            ("--quant-targets", quant_targets),
+        )
+        if val
+    ]
+    if not quantized:
+        if given:
+            raise click.ClickException(
+                f"{', '.join(given)} apply to --precision mxfp8 / nvfp4 only."
+            )
+        return False
+    if fmt not in ("tensorrt", "both"):
+        raise click.ClickException(
+            f"--precision {precision} builds TensorRT engines: use --format tensorrt "
+            "or both."
+        )
+    if n_models != 1:
+        raise click.ClickException(
+            f"--precision {precision} exports one model directory at a time (export "
+            "each stage on its own and run them with `sleap-nn predict -m ... -m ...`)."
+        )
+    if calibration_frames < 1:
+        raise click.ClickException("--calibration-frames must be at least 1.")
+    if precision.lower() == "mxfp8" and (calibration or act_amax):
+        click.echo(
+            "Note: mxfp8 needs no activation ranges (TensorRT scales activations per "
+            "32-value block at run time): --calibration / --act-amax are ignored."
+        )
+    return True
+
+
+def _build_quantization_spec(
+    fmt: str,
+    *,
+    torch_model,
+    wrapper,
+    model_type: str,
+    model_path: Path,
+    ckpt_path: Path,
+    cfg,
+    backbone_type: str,
+    quant_targets: tuple,
+    act_amax: Optional[Path],
+    calibration: tuple,
+    calibration_frames: int,
+    graph_shape: tuple,
+    input_scale: float,
+    max_hw: tuple,
+    input_dtype: str,
+    input_channels: int,
+    device: str,
+):
+    """The layers (and NVFP4 activation ranges) of an mxfp8 / nvfp4 export.
+
+    NVFP4 ranges: ``--act-amax``, else the model's saved QAT ranges
+    (``nvfp4_act_amax.json`` / checkpoint), max-merged with ``--calibration`` run
+    at this export's input size; an error when there are none.
+    """
+    from sleap_nn.export.quantization import QUANT_FORMATS, QuantizationSpec
+    from sleap_nn.export.quantization import calibration as qcal
+    from sleap_nn.export.quantization.targets import select_quant_targets
+
+    try:
+        modules = select_quant_targets(
+            torch_model, list(quant_targets) or None, QUANT_FORMATS[fmt]
+        )
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+    click.echo(f"{fmt}: quantizing {len(modules)} linear layers")
+    spec = QuantizationSpec(
+        format=fmt, modules=modules, patterns=list(quant_targets) or None
+    )
+    if fmt != "nvfp4":
+        return spec
+
+    names = list(modules)  # legacy "<block>:<sub>" keys resolve among these
+    sources = {}
+    try:
+        if act_amax is not None:
+            saved = qcal.load_act_amax(act_amax, names)
+            sources["file"] = str(act_amax)
+        else:
+            saved, where = qcal.find_saved_amax(model_path, ckpt_path, names)
+            if saved is not None:
+                sources["qat"] = where
+    except ValueError as e:
+        raise click.ClickException(f"Activation amax: {e}") from e
+    live = None
+    if calibration:
+        if model_type not in _CALIBRATION_MODEL_TYPES:
+            raise click.ClickException(
+                f"--calibration prepares frames for box detectors "
+                f"({', '.join(_CALIBRATION_MODEL_TYPES)}), not {model_type}: pass "
+                "--act-amax (e.g. the nvfp4_act_amax.json of quantization-aware "
+                "training)."
+            )
+        live, spec.calibration = _calibrate_detector(
+            wrapper,
+            modules,
+            calibration,
+            calibration_frames,
+            cfg=cfg,
+            backbone_type=backbone_type,
+            graph_shape=graph_shape,
+            input_scale=input_scale,
+            max_hw=max_hw,
+            input_dtype=input_dtype,
+            input_channels=input_channels,
+            device=device,
+        )
+        sources["calibration"] = (
+            f"{spec.calibration['n_frames']} frames at "
+            f"{graph_shape[2]}x{graph_shape[3]}"
+        )
+    # Layers that never run need none; any other missing range is refused when the
+    # graph is rewritten.
+    amax = qcal.merge_amax(saved, live)
+    if not any(n in amax for n in modules):
+        raise click.ClickException(
+            "--precision nvfp4 needs each quantized layer's activation range (amax): "
+            "calibrate on held-out labels (--calibration val.slp), or export a "
+            "quantization-aware-trained model (its nvfp4_act_amax.json is picked up "
+            "from the model directory, or pass --act-amax)."
+        )
+    spec.act_amax = amax
+    spec.amax_source = {
+        "merge": "per-layer max" if len(sources) > 1 else "single source",
+        **sources,
+    }
+    return spec
+
+
+def _calibrate_detector(
+    wrapper,
+    modules,
+    labels_paths,
+    n_frames: int,
+    *,
+    cfg,
+    backbone_type: str,
+    graph_shape: tuple,
+    input_scale: float,
+    max_hw: tuple,
+    input_dtype: str,
+    input_channels: int,
+    device: str,
+):
+    """Full-tensor activation amax of ``modules`` on frames prepared as at run time.
+
+    Frames go through the exported detector's own host preprocessing
+    (:class:`~sleap_nn.inference.layers.bbox.ExportedBBoxLayer`: size matcher incl.
+    the resize mode, input scale, stride padding) to exactly the graph's input,
+    then through the export wrapper.
+    """
+    from sleap_nn.export.quantization import calibration as qcal
+    from sleap_nn.inference.layers.backends.torch_backend import TorchBackend
+    from sleap_nn.inference.layers.bbox import ExportedBBoxLayer
+    from sleap_nn.inference.layers.configs import PreprocessConfig
+
+    pre = cfg.data_config.preprocessing
+    layer = ExportedBBoxLayer(
+        backend=TorchBackend(wrapper, device=device),
+        decoder=None,
+        input_dtype=input_dtype,
+        input_channels=input_channels,
+        output_stride=1,
+        max_stride=int(cfg.model_config.backbone_config[backbone_type]["max_stride"]),
+        preprocess_config=PreprocessConfig(
+            scale=float(input_scale),
+            max_height=max_hw[0],
+            max_width=max_hw[1],
+            ensure_rgb=pre.get("ensure_rgb") or None,
+            ensure_grayscale=pre.get("ensure_grayscale") or None,
+            resize_mode=pre.get("resize_mode") or "letterbox",
+        ),
+    )
+    try:
+        frames, refs = qcal.calibration_frames(labels_paths, n_frames)
+    except ValueError as e:
+        raise click.ClickException(f"--calibration: {e}") from e
+
+    def prepare(x):
+        out, _ = layer.preprocess(x)
+        if tuple(out.shape[1:]) != tuple(graph_shape[1:]):
+            raise click.ClickException(
+                f"--calibration: frames were prepared to {tuple(out.shape[1:])}, but "
+                f"the graph takes {tuple(graph_shape[1:])}."
+            )
+        return out.float()
+
+    def run():
+        for batch in qcal.frame_batches(frames, prepare, batch_size=4, device=device):
+            wrapper(batch)
+
+    click.echo(
+        f"nvfp4: calibrating activation ranges on {len(frames)} frames at "
+        f"{graph_shape[2]}x{graph_shape[3]}"
+    )
+    amax = qcal.calibrate_act_amax(modules, run)
+    files = [str(p) for p in labels_paths]
+    record = {
+        "n_frames": len(frames),
+        "files": files,
+        "file_hash": qcal.hash_files(files),
+        "input_hw": [int(graph_shape[2]), int(graph_shape[3])],
+    }
+    return amax, record
 
 
 def _record_build(path: Path, info: dict) -> None:
