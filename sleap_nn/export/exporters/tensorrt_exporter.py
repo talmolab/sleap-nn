@@ -31,7 +31,9 @@ POSE_HEAD_FP16_SCOPES: Tuple[str, ...] = (
 #: Sub-scopes kept strictly in fp32 under FP16-E even when matched by
 #: :data:`POSE_HEAD_FP16_SCOPES` (or whole-graph fp16): ProbPose spatial softmax and
 #: final logit projections, window soft-argmax peak refinement, output sigmoids,
-#: image-correlated coordinate refinement, and chirality classification head.
+#: image-correlated coordinate refinement, chirality classification head, and the
+#: refined-peaks graph's decode (``RefinedPeaksONNXWrapper.wsa_decode``: peak
+#: search, soft-argmax, output scaling and sigmoids).
 POSE_HEAD_FP32_EXCLUDE_SCOPES: Tuple[str, ...] = (
     "probpose_head/Softmax",
     "probpose_head/mlp/mlp.3",
@@ -40,6 +42,7 @@ POSE_HEAD_FP32_EXCLUDE_SCOPES: Tuple[str, ...] = (
     "/Sigmoid",
     "imcorr_head",
     "chirality_head",
+    "wsa_decode",
 )
 
 
@@ -992,9 +995,11 @@ def input_profiles(
     The first input (the image) takes ``min_shape`` / ``opt_shape`` /
     ``max_shape``. Every other ``(B, C, H, W)`` input (e.g. ``prompt_maps``) takes
     the same batch range and spatial size with its own channel count, so
-    ``--opt-batch-size`` / ``--max-batch-size`` apply to all inputs alike. A static
-    ONNX dimension (a RoPE backbone's height/width, or a batch the torch.export
-    fallback pinned) admits only its own value: the profile is clamped to it
+    ``--opt-batch-size`` / ``--max-batch-size`` apply to all inputs alike; a static
+    height / width of such an input is its own grid (a token-space prompt is
+    ``H / 16`` by ``W / 16``) and is taken as it is. A static ONNX dimension of the
+    image (a RoPE backbone's height/width, or a batch the torch.export fallback
+    pinned) admits only its own value: the profile is clamped to it
     (:func:`_pin_static_dims`).
 
     Args:
@@ -1014,13 +1019,18 @@ def input_profiles(
     for name, dims in inputs[1:]:
         dims = tuple(dims)
         c = int(dims[1]) if len(dims) >= 4 and int(dims[1]) > 0 else lo[1]
+
+        def own(i: int, default: int) -> int:
+            # A static height / width of this input (e.g. a token grid) is its own.
+            return int(dims[i]) if len(dims) >= 4 and int(dims[i]) > 0 else default
+
         out[name] = tuple(
             tuple(x)
             for x in _pin_static_dims(
                 dims,
-                (lo[0], c, lo[2], lo[3]),
-                (opt[0], c, opt[2], opt[3]),
-                (hi[0], c, hi[2], hi[3]),
+                (lo[0], c, own(2, lo[2]), own(3, lo[3])),
+                (opt[0], c, own(2, opt[2]), own(3, opt[3])),
+                (hi[0], c, own(2, hi[2]), own(3, hi[3])),
             )
         )
     return out

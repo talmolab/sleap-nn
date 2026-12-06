@@ -1,0 +1,63 @@
+{
+  "transformers_version": "5.10.2",
+  "architectures": null,
+  "output_hidden_states": false,
+  "return_dict": true,
+  "dtype": null,
+  "chunk_size_feed_forward": 0,
+  "is_encoder_decoder": false,
+  "problem_type": null,
+  "architecture": "vit_base_patch16_dinov3",
+  "initializer_range": 0.02,
+  "do_pooling": true,
+  "model_args": null,
+  "_name_or_path": "timm/vit_base_patch16_dinov3.lvd1689m",
+  "num_features": 768,
+  "global_pool": "avg",
+  "pretrained_cfg": {
+    "tag": "lvd1689m",
+    "custom_load": false,
+    "input_size": [
+      3,
+      256,
+      256
+    ],
+    "min_input_size": [
+      3,
+      128,
+      128
+    ],
+    "fixed_input_size": false,
+    "interpolation": "bicubic",
+    "crop_pct": 1.0,
+    "crop_mode": "center",
+    "mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "pool_size": null,
+    "first_conv": "patch_embed.proj",
+    "classifier": "head",
+    "license": "dinov3"
+  },
+  "model_type": "timm_wrapper",
+  "output_attentions": false,
+  "num_classes": 0,
+  "label_names": [],
+  "sleap_nn_image_mean": [
+    0.48500001430511475,
+    0.4560000002384186,
+    0.4059999883174896
+  ],
+  "sleap_nn_image_std": [
+    0.2290000021457672,
+    0.2240000069141388,
+    0.22499999403953552
+  ]
+}

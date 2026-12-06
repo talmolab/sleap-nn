@@ -569,6 +569,9 @@ def export(
         metadata_oriented_crop_zero_target_prompt_on_fallback = None
         metadata_chirality_flip_idx = None
         metadata_peak_graph = None
+        metadata_prompt_space = None
+        metadata_prompt_hw = None
+        metadata_prompt_stride = None
         prompt_channels = 0
         onnx_dynamic_axes = None
 
@@ -1018,16 +1021,25 @@ def export(
             nh, nw = _network_only_hw(resolved_crop_size, resolved_scale, ns)
             input_shape = (input_shape[0], input_shape[1], nh, nw)
 
-        extra_inputs = (
-            {
+        extra_inputs = None
+        if (network_only or refined_peaks) and prompt_channels > 0:
+            prompt_hw = tuple(input_shape[2:4])
+            if refined_peaks:
+                try:
+                    prompt_hw = wrapper.prompt_hw(prompt_hw)
+                except ValueError as e:
+                    # Token-space adapters pool a full-resolution prompt in the graph.
+                    logger.warning(f"{e} The graph takes the prompt at crop size.")
+                    wrapper.prompt_space, wrapper.prompt_stride = "image", 1
+            metadata_prompt_space = wrapper.prompt_space if refined_peaks else "image"
+            metadata_prompt_stride = wrapper.prompt_stride if refined_peaks else 1
+            metadata_prompt_hw = (int(prompt_hw[0]), int(prompt_hw[1]))
+            extra_inputs = {
                 "prompt_maps": (
-                    (input_shape[0], prompt_channels, input_shape[2], input_shape[3]),
+                    (input_shape[0], prompt_channels, *metadata_prompt_hw),
                     torch.float32,
                 )
             }
-            if (network_only or refined_peaks) and prompt_channels > 0
-            else None
-        )
 
         export_to_onnx(
             wrapper,
@@ -1114,6 +1126,9 @@ def export(
             oriented_crop_zero_target_prompt_on_fallback=(
                 metadata_oriented_crop_zero_target_prompt_on_fallback
             ),
+            prompt_space=metadata_prompt_space,
+            prompt_hw=metadata_prompt_hw,
+            prompt_stride=metadata_prompt_stride,
             chirality_flip_idx=metadata_chirality_flip_idx,
             peak_graph=metadata_peak_graph,
         )
@@ -1262,6 +1277,9 @@ def export(
                 oriented_crop_zero_target_prompt_on_fallback=(
                     metadata_oriented_crop_zero_target_prompt_on_fallback
                 ),
+                prompt_space=metadata_prompt_space,
+                prompt_hw=metadata_prompt_hw,
+                prompt_stride=metadata_prompt_stride,
                 chirality_flip_idx=metadata_chirality_flip_idx,
                 peak_graph=metadata_peak_graph,
             )

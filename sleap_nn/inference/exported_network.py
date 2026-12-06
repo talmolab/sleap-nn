@@ -21,7 +21,7 @@ from __future__ import annotations
 import contextvars
 import json
 from pathlib import Path
-from typing import Dict, Optional, Union
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 from torch import nn
@@ -207,6 +207,19 @@ class ExportedNetwork(nn.Module):
             self.prompt_sigma = 16.0
             self.prompt_vis_power = 1.0
 
+        # Where the graph takes its prompt (exports before these fields: "image").
+        self.prompt_space = str(meta.get("prompt_space") or "image")
+        raw_prompt_hw = meta.get("prompt_hw")
+        self.prompt_hw = (
+            (int(raw_prompt_hw[0]), int(raw_prompt_hw[1])) if raw_prompt_hw else None
+        )
+        self.prompt_stride = int(meta.get("prompt_stride") or 1)
+        if self.prompt_space == "token" and self.prompt_hw is None:
+            raise ValueError(
+                f"{self.export_dir}: export_metadata.json has prompt_space 'token' "
+                "but no prompt_hw; re-export the model."
+            )
+
         raw_sym_pairs = meta.get("prompt_symmetrize_pairs")
         self.prompt_symmetrize_pairs = (
             [(int(pair[0]), int(pair[1])) for pair in raw_sym_pairs]
@@ -347,6 +360,41 @@ class ExportedNetwork(nn.Module):
             return None
         return Model._build_chirality_flip_idx(list(part_names), pairs)
 
+    def _prompt_grid(self, image_hw) -> Tuple[int, int]:
+        """Height and width of the graph's prompt input for images of ``image_hw``.
+
+        The image's own size, except for a token-space graph: its token grid
+        (``prompt_hw`` in the metadata).
+        """
+        if self.prompt_space == "token":
+            return self.prompt_hw
+        return int(image_hw[0]), int(image_hw[1])
+
+    def _fit_prompt(self, prompt: torch.Tensor, prompt_hw) -> torch.Tensor:
+        """A prompt drawn at crop resolution, brought to the graph's prompt input.
+
+        As the checkpoint pipeline packs it: zero-padded (smaller) or bilinearly
+        resized (larger) to the network input's size; for a token-space graph that
+        size is ``prompt_hw`` times the token stride, and the prompt is then
+        average-pooled by the stride, as the model's ``TokenSpacePromptAdapter``
+        pools it. A prompt already of ``prompt_hw`` passes as it is.
+        """
+        if tuple(prompt.shape[-2:]) == tuple(prompt_hw):
+            return prompt
+        s = self.prompt_stride if self.prompt_space == "token" else 1
+        th, tw = prompt_hw[0] * s, prompt_hw[1] * s
+        ph, pw = prompt.shape[-2], prompt.shape[-1]
+        if (ph, pw) != (th, tw):
+            if ph <= th and pw <= tw:
+                prompt = torch.nn.functional.pad(prompt, (0, tw - pw, 0, th - ph))
+            else:
+                prompt = torch.nn.functional.interpolate(
+                    prompt, size=(th, tw), mode="bilinear", align_corners=False
+                )
+        if s > 1:
+            prompt = torch.nn.functional.avg_pool2d(prompt, kernel_size=s, stride=s)
+        return prompt
+
     def forward(
         self, img: torch.Tensor, prompt: Optional[torch.Tensor] = None
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
@@ -387,34 +435,15 @@ class ExportedNetwork(nn.Module):
             torch.zeros((1,) + tuple(img.shape[1:]), dtype=img.dtype, device=img.device)
         ]
         if pc > 0 and self._prompt_input_name is not None:
+            prompt_hw = self._prompt_grid(img.shape[-2:])
             if prompt is None:
                 prompt_t = torch.zeros(
-                    (n, pc, img.shape[-2], img.shape[-1]),
-                    dtype=torch.float32,
-                    device=img.device,
+                    (n, pc, *prompt_hw), dtype=torch.float32, device=img.device
                 )
             else:
-                prompt_t = prompt.to(dtype=torch.float32)
-                if prompt_t.shape[-2:] != img.shape[-2:]:
-                    th, tw = img.shape[-2], img.shape[-1]
-                    ph, pw = prompt_t.shape[-2], prompt_t.shape[-1]
-                    if ph <= th and pw <= tw:
-                        prompt_t = torch.nn.functional.pad(
-                            prompt_t, (0, tw - pw, 0, th - ph)
-                        )
-                    else:
-                        prompt_t = torch.nn.functional.interpolate(
-                            prompt_t,
-                            size=(th, tw),
-                            mode="bilinear",
-                            align_corners=False,
-                        )
+                prompt_t = self._fit_prompt(prompt.to(dtype=torch.float32), prompt_hw)
             p_chunks = [prompt_t[i : i + step] for i in range(0, n, step)] or [
-                torch.zeros(
-                    (1, pc, img.shape[-2], img.shape[-1]),
-                    dtype=torch.float32,
-                    device=img.device,
-                )
+                torch.zeros((1, pc, *prompt_hw), dtype=torch.float32, device=img.device)
             ]
             parts = [
                 self.backend(chunk, extra_inputs={self._prompt_input_name: p_chunk})

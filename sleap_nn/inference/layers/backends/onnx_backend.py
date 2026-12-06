@@ -93,6 +93,10 @@ class ONNXBackend:
     _input_specs: list[Tuple[str, Optional[np.dtype], Optional[int]]] = attrs.field(
         factory=list, init=False, repr=False
     )
+    # Static (height, width) of each input, ``None`` where either is dynamic.
+    _input_hw: Dict[str, Optional[Tuple[int, int]]] = attrs.field(
+        factory=dict, init=False, repr=False
+    )
     _output_names: list[str] = attrs.field(factory=list, init=False, repr=False)
 
     def __attrs_post_init__(self) -> None:
@@ -131,6 +135,12 @@ class ONNXBackend:
                 else None
             )
             self._input_specs.append((in_info.name, in_dtype, in_ch))
+            hw = list(in_shape[2:4]) if in_ch is not None else []
+            self._input_hw[in_info.name] = (
+                (int(hw[0]), int(hw[1]))
+                if len(hw) == 2 and all(isinstance(d, int) and d > 0 for d in hw)
+                else None
+            )
 
         self._input_name, self._input_dtype, self._input_channels = self._input_specs[0]
         self._output_names = [out.name for out in self._session.get_outputs()]
@@ -166,8 +176,9 @@ class ONNXBackend:
                 handoff (most exported wrappers expect ``uint8``).
             extra_inputs: Optional mapping of secondary input names (e.g.
                 ``"prompt_maps"``) to tensors for multi-input graphs. Any
-                omitted secondary input defaults to zeros matching the primary
-                input's batch and spatial shape.
+                omitted secondary input defaults to zeros with the primary
+                input's batch and the secondary input's own static height and
+                width (a token-grid prompt), else the primary input's.
 
         Returns:
             Dict mapping the session's output names to torch tensors.
@@ -185,8 +196,8 @@ class ONNXBackend:
                 if dtype is not None and arr.dtype != dtype:
                     arr = arr.astype(dtype)
             else:
-                shape = (np_x.shape[0], ch or 1, *np_x.shape[2:])
-                arr = np.zeros(shape, dtype=dtype or np.float32)
+                hw = self._input_hw.get(name) or np_x.shape[2:]
+                arr = np.zeros((np_x.shape[0], ch or 1, *hw), dtype=dtype or np.float32)
             feed[name] = arr
 
         outputs = self._session.run(None, feed)
@@ -200,8 +211,10 @@ class ONNXBackend:
         dummy = np.zeros(input_shape, dtype=self._input_dtype or np.float32)
         feed = {self._input_name: dummy}
         for name, dtype, ch in self._input_specs[1:]:
-            shape = (input_shape[0], ch or 1, *input_shape[2:])
-            feed[name] = np.zeros(shape, dtype=dtype or np.float32)
+            hw = self._input_hw.get(name) or input_shape[2:]
+            feed[name] = np.zeros(
+                (input_shape[0], ch or 1, *hw), dtype=dtype or np.float32
+            )
         self._session.run(None, feed)
 
     # ──────────────────────────────────────────────────────────────────

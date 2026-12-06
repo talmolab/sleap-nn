@@ -6,6 +6,7 @@ model configuration without actually instantiating the model itself.
 """
 
 import contextlib
+import inspect
 import threading
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
@@ -135,6 +136,25 @@ def _pad_to_stride_traced(x: torch.Tensor, max_stride: int) -> torch.Tensor:
     return torch.nn.functional.pad(x, (0, pad_w, 0, pad_h))
 
 
+def _pad_prompt_to_stride_traced(
+    prompt: torch.Tensor, image: torch.Tensor, max_stride: int
+) -> torch.Tensor:
+    """Pad a spatial prompt like its (unpadded) ``image``, in a traced graph.
+
+    A prompt of the image's size is padded to ``max_stride``
+    (:func:`_pad_to_stride_traced`). A smaller prompt is on the token grid (a
+    token-space prompt, ``image / token_stride``, which the export of a
+    ``TokenSpacePromptAdapter`` model takes): it is padded to the matching multiple
+    of its grid, ``max_stride / token_stride``, so it stays the padded image's
+    token grid.
+    """
+    if prompt.shape[-2] >= image.shape[-2] and prompt.shape[-1] >= image.shape[-1]:
+        return _pad_to_stride_traced(prompt, max_stride)
+    # Token-grid prompts are exported at a static size.
+    ratio = max(1, int(image.shape[-2]) // max(1, int(prompt.shape[-2])))
+    return _pad_to_stride_traced(prompt, max(1, max_stride // ratio))
+
+
 def get_backbone(
     backbone: str, backbone_config: DictConfig, spatial_heads: bool = False
 ) -> nn.Module:
@@ -183,6 +203,35 @@ def get_backbone(
     return backbones[backbone].from_config(backbone_config)
 
 
+def _make_head(head_cls: type, leaf, path: str) -> Head:
+    """``head_cls(**leaf)``, refusing keys the head does not take.
+
+    Inference reads saved configs without the schema, so a key from another
+    sleap-nn build would otherwise end in a bare ``TypeError`` ("unexpected
+    keyword argument").
+
+    Args:
+        head_cls: The `Head` class.
+        leaf: Its config leaf (``model_config.head_configs.<type>.<head>``).
+        path: The leaf's path below ``model_config.head_configs``, for the
+            message.
+    """
+    params = inspect.signature(head_cls.__init__).parameters
+    takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    unknown = [k for k in leaf.keys() if k not in params or k == "self"]
+    if unknown and not takes_any:
+        message = (
+            f"`model_config.head_configs.{path}` has option(s) this version of "
+            f"sleap-nn does not know: {unknown}. The config was probably saved by "
+            "another sleap-nn build; remove those keys if they are off (their "
+            "default), or use the build that trained the model. See 'Configs saved "
+            "by other builds' in docs/guides/upgrading-0.4.md."
+        )
+        logger.error(message)
+        raise ValueError(message)
+    return head_cls(**leaf)
+
+
 def get_head(model_type: str, head_config: DictConfig) -> Head:
     """Get a head `nn.Module` based on the provided name.
 
@@ -210,25 +259,71 @@ def get_head(model_type: str, head_config: DictConfig) -> Head:
     """
     heads = []
     if model_type == "single_instance":
-        heads.append(SingleInstanceConfmapsHead(**head_config.confmaps))
+        heads.append(
+            _make_head(
+                SingleInstanceConfmapsHead,
+                head_config.confmaps,
+                f"{model_type}.confmaps",
+            )
+        )
 
     elif model_type == "centered_instance":
-        heads.append(CenteredInstanceConfmapsHead(**head_config.confmaps))
+        heads.append(
+            _make_head(
+                CenteredInstanceConfmapsHead,
+                head_config.confmaps,
+                f"{model_type}.confmaps",
+            )
+        )
 
     elif model_type == "centroid":
-        heads.append(CentroidConfmapsHead(**head_config.confmaps))
+        heads.append(
+            _make_head(
+                CentroidConfmapsHead, head_config.confmaps, f"{model_type}.confmaps"
+            )
+        )
 
     elif model_type == "bottomup":
-        heads.append(MultiInstanceConfmapsHead(**head_config.confmaps))
-        heads.append(PartAffinityFieldsHead(**head_config.pafs))
+        heads.append(
+            _make_head(
+                MultiInstanceConfmapsHead,
+                head_config.confmaps,
+                f"{model_type}.confmaps",
+            )
+        )
+        heads.append(
+            _make_head(PartAffinityFieldsHead, head_config.pafs, f"{model_type}.pafs")
+        )
 
     elif model_type == "multi_class_bottomup":
-        heads.append(MultiInstanceConfmapsHead(**head_config.confmaps))
-        heads.append(ClassMapsHead(**head_config.class_maps))
+        heads.append(
+            _make_head(
+                MultiInstanceConfmapsHead,
+                head_config.confmaps,
+                f"{model_type}.confmaps",
+            )
+        )
+        heads.append(
+            _make_head(
+                ClassMapsHead, head_config.class_maps, f"{model_type}.class_maps"
+            )
+        )
 
     elif model_type == "multi_class_topdown":
-        heads.append(CenteredInstanceConfmapsHead(**head_config.confmaps))
-        heads.append(ClassVectorsHead(**head_config.class_vectors))
+        heads.append(
+            _make_head(
+                CenteredInstanceConfmapsHead,
+                head_config.confmaps,
+                f"{model_type}.confmaps",
+            )
+        )
+        heads.append(
+            _make_head(
+                ClassVectorsHead,
+                head_config.class_vectors,
+                f"{model_type}.class_vectors",
+            )
+        )
 
     elif model_type == "bottomup_segmentation":
         # SegmentationHead takes only output_stride/loss_weight; the leaf's other
@@ -240,8 +335,12 @@ def get_head(model_type: str, head_config: DictConfig) -> Head:
                 output_stride=seg.output_stride, loss_weight=seg.loss_weight
             )
         )
-        heads.append(InstanceCenterHead(**head_config.center))
-        heads.append(CenterOffsetHead(**head_config.offsets))
+        heads.append(
+            _make_head(InstanceCenterHead, head_config.center, f"{model_type}.center")
+        )
+        heads.append(
+            _make_head(CenterOffsetHead, head_config.offsets, f"{model_type}.offsets")
+        )
 
     elif model_type == "centered_instance_segmentation":
         # Top-down crop-centered segmentation: a lone foreground-mask head on a
@@ -301,8 +400,10 @@ def get_head(model_type: str, head_config: DictConfig) -> Head:
                 loss_weight=center.loss_weight,
             )
         )
-        heads.append(BBoxSizeHead(**head_config.size))
-        heads.append(BBoxOffsetHead(**head_config.offset))
+        heads.append(_make_head(BBoxSizeHead, head_config.size, f"{model_type}.size"))
+        heads.append(
+            _make_head(BBoxOffsetHead, head_config.offset, f"{model_type}.offset")
+        )
 
     elif model_type == "bbox_ssd":
         # SSD-style detector: one multi-scale anchor head over the pyramid levels.
@@ -675,11 +776,11 @@ class Model(nn.Module):
                 or torch.onnx.is_in_onnx_export()
             )
         ):
-            x = _pad_to_stride_traced(x, int(self.backbone_config.max_stride))
             if prompt is not None:
-                prompt = _pad_to_stride_traced(
-                    prompt, int(self.backbone_config.max_stride)
+                prompt = _pad_prompt_to_stride_traced(
+                    prompt, x, int(self.backbone_config.max_stride)
                 )
+            x = _pad_to_stride_traced(x, int(self.backbone_config.max_stride))
 
         if self.model_type == "bbox_detr":
             # The whole DETR backbone is the encoder (`encoder_autocast`).

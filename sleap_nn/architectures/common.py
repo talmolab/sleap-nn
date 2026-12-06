@@ -63,7 +63,15 @@ def outputs_to_float32(out: Any) -> Any:
             out[key] = outputs_to_float32(out[key])
         return out
     if isinstance(out, list):
-        return [outputs_to_float32(v) for v in out]
+        items = [outputs_to_float32(v) for v in out]
+        if type(out) is list:
+            return items
+        # A list subclass (e.g. a feature list carrying extra attributes) keeps
+        # its type and attributes.
+        res = type(out)(items)
+        for attr, val in vars(out).items():
+            setattr(res, attr, outputs_to_float32(val))
+        return res
     if isinstance(out, tuple):
         items = [outputs_to_float32(v) for v in out]
         return type(out)(*items) if hasattr(out, "_fields") else type(out)(items)

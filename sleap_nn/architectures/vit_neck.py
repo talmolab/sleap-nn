@@ -17,7 +17,11 @@ outputs of a hierarchical backbone, so heads need no changes.
 
 :class:`ViTPoseDecoder` is the lighter alternative (``vit_decoder: classic`` /
 ``simple``): no pyramid and no UNet decoder, just the last token map upsampled
-to the output stride as in ViTPose.
+to the output stride as in ViTPose. :class:`PixelShufflePoseDecoder`
+(``vit_decoder: pixshuf_s4`` / ``pixshuf_s4_s8``) is lighter still: two
+``1x1 conv + PixelShuffle(2)`` stages to stride 4, with no transposed
+convolutions, optionally fused with a stride-8 image stem
+(:class:`Stride8DetailStem`).
 """
 
 import math
@@ -193,8 +197,12 @@ class DetailStem(nn.Module):
         return feats
 
 
-# Decoders that read a plain ViT's last token map directly (no pyramid, no UNet).
-VIT_DIRECT_DECODERS = ("classic", "simple")
+# Decoders that read a plain ViT's last token map directly (no pyramid, no UNet):
+# the ViTPose ones (`ViTPoseDecoder`) and the pixel-shuffle ones
+# (`PixelShufflePoseDecoder`; `_s8` adds the stride-8 image stem).
+VIT_POSE_DECODERS = ("classic", "simple")
+VIT_PIXSHUF_DECODERS = ("pixshuf_s4", "pixshuf_s4_s8")
+VIT_DIRECT_DECODERS = VIT_POSE_DECODERS + VIT_PIXSHUF_DECODERS
 VIT_DECODER_NORMS = ("batch", "group")
 VIT_DECODER_UPSAMPLES = ("deconv", "pixelshuffle")
 
@@ -519,9 +527,9 @@ class ViTPoseDecoder(nn.Module):
     ) -> None:
         """Initialize the decoder."""
         super().__init__()
-        if kind not in VIT_DIRECT_DECODERS:
+        if kind not in VIT_POSE_DECODERS:
             raise ValueError(
-                f"Unknown ViT decoder {kind!r}; use one of {VIT_DIRECT_DECODERS}."
+                f"Unknown ViT decoder {kind!r}; use one of {VIT_POSE_DECODERS}."
             )
         if norm_type not in VIT_DECODER_NORMS:
             raise ValueError(
@@ -656,6 +664,191 @@ class ViTPoseDecoder(nn.Module):
                 x, scale_factor=self.upsample, mode="bilinear", align_corners=False
             )
         return x
+
+
+class Stride8DetailStem(nn.Module):
+    """Stride-8 image stem gated into a stride-8 decoder map.
+
+    Three ``3x3`` stride-2 ``Conv2d + BatchNorm2d + ReLU`` stages take the
+    (normalized) image to stride 8 (``in_channels -> max(16, mid/2) -> mid ->
+    mid``), a ``1x1`` conv projects to ``out_channels``, and the result is
+    blended into the decoder map through a learned scalar gate:
+    ``feat + sigmoid(anchor_gamma) * (stem - feat)``. The gate starts nearly
+    closed (``sigmoid(-3) ~ 0.05``). Every BatchNorm folds into its conv
+    (:func:`fold_all_conv_bn_for_export`), so exported graphs have no
+    normalization ops.
+
+    Args:
+        in_channels: Image channels.
+        mid_channels: Channels of the last two stages.
+        out_channels: Channels of the decoder map it is fused into.
+        anchor_gamma_init: Initial gate logit.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        mid_channels: int = 64,
+        out_channels: int = 96,
+        anchor_gamma_init: float = -3.0,
+    ) -> None:
+        """Initialize the stem."""
+        super().__init__()
+        self.in_channels = int(in_channels)
+        self.mid_channels = int(mid_channels)
+        self.out_channels = int(out_channels)
+        self.anchor_gamma_init = float(anchor_gamma_init)
+        c1 = max(16, self.mid_channels // 2)
+        c2 = self.mid_channels
+        self.stem = nn.Sequential(
+            nn.Conv2d(self.in_channels, c1, 3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(c1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(c1, c2, 3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(c2),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(c2, c2, 3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(c2),
+            nn.ReLU(inplace=True),
+        )
+        self.proj = nn.Conv2d(c2, self.out_channels, kernel_size=1, bias=True)
+        self.anchor_gamma = nn.Parameter(
+            torch.tensor([self.anchor_gamma_init], dtype=torch.float32)
+        )
+
+    def reset_zero_init(self) -> None:
+        """Restore the initial gate logit (after a global weight init)."""
+        with torch.no_grad():
+            self.anchor_gamma.fill_(self.anchor_gamma_init)
+
+    def fuse_bn_for_export(self) -> int:
+        """Fold the stem's ``Conv2d + BatchNorm2d`` pairs in place."""
+        return fold_all_conv_bn_for_export(self)
+
+    def forward(self, image: torch.Tensor, feat: torch.Tensor) -> torch.Tensor:
+        """Blend the stem's stride-8 map of ``image`` into ``feat``.
+
+        Args:
+            image: ``(B, in_channels, H, W)`` normalized image.
+            feat: ``(B, out_channels, H/8, W/8)`` decoder map. The stem output is
+                bilinearly resized to its size if they differ.
+
+        Returns:
+            ``(B, out_channels, H/8, W/8)``.
+        """
+        d_s8 = self.proj(self.stem(image))
+        if d_s8.shape[-2:] != feat.shape[-2:]:
+            d_s8 = F.interpolate(
+                d_s8, size=feat.shape[-2:], mode="bilinear", align_corners=False
+            )
+        gate = torch.sigmoid(self.anchor_gamma)
+        return feat + gate * (d_s8 - feat)
+
+
+class PixelShufflePoseDecoder(nn.Module):
+    """Stride-16 token map to a stride-4 map with two pixel-shuffle stages.
+
+    ``1x1 Conv -> PixelShuffle(2) -> GELU`` takes the token map to stride 8
+    with ``mid_channels``; a depthwise ``3x3`` conv, then ``1x1 Conv ->
+    PixelShuffle(2) -> GELU`` take it to stride 4 with ``out_channels``. No
+    transposed convolutions and no normalization, so it is cheap on TensorRT.
+    With ``use_s8_stem`` a :class:`Stride8DetailStem` on the normalized image
+    is gated into the stride-8 map (``vit_decoder: pixshuf_s4_s8``), adding
+    real image detail the token grid lacks.
+
+    Attributes:
+        out_channels: Channels of the output map.
+        head_kernel_size: Kernel size of the head conv reading the output (1).
+        detail_stem: The :class:`Stride8DetailStem` (``None`` without
+            ``use_s8_stem``).
+
+    Args:
+        in_channels: Channels of the token map (the ViT hidden size).
+        mid_channels: Channels at stride 8.
+        out_channels: Channels at stride 4.
+        use_s8_stem: Add the stride-8 image stem; :meth:`forward` then needs
+            the image.
+        in_img_channels: Image channels (for the stem).
+        detail_channels: Width of the stem's stages.
+        anchor_gamma_init: Initial gate logit of the stem.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 768,
+        mid_channels: int = 96,
+        out_channels: int = 48,
+        use_s8_stem: bool = False,
+        in_img_channels: int = 3,
+        detail_channels: int = 64,
+        anchor_gamma_init: float = -3.0,
+    ) -> None:
+        """Initialize the decoder."""
+        super().__init__()
+        self.in_channels = int(in_channels)
+        self.mid_channels = int(mid_channels)
+        self.out_channels = int(out_channels)
+        self.use_s8_stem = bool(use_s8_stem)
+        self.head_kernel_size = 1
+        if self.mid_channels < 1 or self.out_channels < 1:
+            raise ValueError(
+                "PixelShufflePoseDecoder needs positive channel counts, got "
+                f"mid_channels={mid_channels}, out_channels={out_channels}."
+            )
+        self.up1 = nn.Sequential(
+            nn.Conv2d(self.in_channels, self.mid_channels * 4, kernel_size=1),
+            nn.PixelShuffle(2),
+            nn.GELU(),
+        )
+        self.detail_stem: Optional[Stride8DetailStem] = None
+        if self.use_s8_stem:
+            self.detail_stem = Stride8DetailStem(
+                in_channels=int(in_img_channels),
+                mid_channels=int(detail_channels),
+                out_channels=self.mid_channels,
+                anchor_gamma_init=float(anchor_gamma_init),
+            )
+        self.up2 = nn.Sequential(
+            nn.Conv2d(
+                self.mid_channels,
+                self.mid_channels,
+                kernel_size=3,
+                padding=1,
+                groups=self.mid_channels,
+            ),
+            nn.Conv2d(self.mid_channels, self.out_channels * 4, kernel_size=1),
+            nn.PixelShuffle(2),
+            nn.GELU(),
+        )
+
+    def reset_identity_init(self) -> None:
+        """Restore the stem's initial gate logit (after a global weight init)."""
+        if self.detail_stem is not None:
+            self.detail_stem.reset_zero_init()
+
+    def fuse_bn_for_export(self) -> int:
+        """Fold the stem's ``Conv2d + BatchNorm2d`` pairs in place."""
+        return fold_all_conv_bn_for_export(self)
+
+    def forward(
+        self, token_map: torch.Tensor, image: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """Upsample ``(B, C, H/16, W/16)`` tokens to ``(B, out_channels, H/4, W/4)``.
+
+        Args:
+            token_map: The last tapped token map.
+            image: ``(B, in_img_channels, H, W)`` normalized image; required
+                with the stride-8 stem, ignored without it.
+        """
+        feat = self.up1(token_map)
+        if self.detail_stem is not None:
+            if image is None:
+                raise ValueError(
+                    "PixelShufflePoseDecoder with use_s8_stem needs the normalized "
+                    "image (forward(token_map, image))."
+                )
+            feat = self.detail_stem(image, feat)
+        return self.up2(feat)
 
 
 class ViTDetailSkip(nn.Module):

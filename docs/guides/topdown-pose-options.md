@@ -83,6 +83,20 @@ detector's keypoints to `prompt_nodes` **by name** (a node the detector does not
 predict is an empty channel), raises visibilities to `prompt_vis_power`, and draws
 neighbours only from the detections that passed the detector's score threshold.
 
+**Token-space prompts.** By default the adapter projects the full-resolution
+maps into the patch tokens with a `patch × patch` strided conv. With
+`pretrained.prompt_token_space: true` (the default for the
+[pixel-shuffle decoders](pretrained-backbones.md#vit-knobs), `vit_decoder:
+pixshuf_*`) it instead average-pools the maps to the token grid (one cell per
+patch) and applies a zero-initialized 1×1 conv: `patch²` times fewer adapter
+weights and FLOPs, the same result for maps that are constant within each patch,
+and the adapter also accepts maps drawn at token resolution `(H/16, W/16)`, which
+refined-peaks exports take as a 256× smaller input (see
+[Refined-peaks graph](#refined-peaks-graph)). Prompts are still drawn at crop
+resolution in training and inference; nothing else changes. `init_from` converts
+the adapter's kernel between the two forms (see the
+[pretrained backbones guide](pretrained-backbones.md#vit-knobs)).
+
 ## Oriented crops
 
 `oriented_crop: true` rotates every crop so the axis from a *back* point to a
@@ -261,10 +275,19 @@ For `vit_decoder: classic` (ViTPose's deconvolution decoder):
   older untruncated checkpoints under `strict=True`.
 - **Algebraic BatchNorm folding (`fuse_bn_for_export`)**:
   `Conv2d`/`ConvTranspose2d + BatchNorm2d` pairs across `ViTPoseDecoder`,
-  `PEPATCSUUpsample`, `ViTDetailSkip`, and `SAGEMultiDepthFusion` fold in place
+  `PEPATCSUUpsample`, `ViTDetailSkip`, `SAGEMultiDepthFusion` and the
+  pixel-shuffle decoder's stride-8 stem fold in place
   before ONNX tracing (`sleap-nn export --fuse-bn`, on by default; disable with
   `--no-fuse-bn`), leaving zero `BatchNormalization` ops in exported direct
   decoders.
+
+`vit_decoder: pixshuf_s4` / `pixshuf_s4_s8` (`PixelShufflePoseDecoder`) is a
+lighter alternative to `classic`: two `1x1 conv + PixelShuffle(2) + GELU` stages
+from stride 16 to stride 4, with an optional stride-8 image stem (`_s8`,
+`vit_detail_skip_channels` wide) gated into the stride-8 map. The options above
+except BatchNorm folding do not apply to it, and it defaults to token-space
+prompts (see [Spatial prompts](#spatial-prompts) and the
+[pretrained backbones guide](pretrained-backbones.md#vit-knobs)).
 
 ## Window soft-argmax refinement
 
@@ -381,8 +404,13 @@ both from external runtimes and natively through `sleap-nn predict` /
 
 - inputs, `float32`, dynamic batch on every input, static height and width:
   `image` `(batch, C, H, W)` in `[0, 255]` (scaled in the graph), and, for a
-  model with spatial prompts, `prompt_maps` `(batch, prompt_channels, H, W)`
-  drawn by the caller;
+  model with spatial prompts, `prompt_maps` drawn by the caller:
+  `(batch, prompt_channels, H, W)`, or, for a model with
+  [token-space prompts](#spatial-prompts) (`pretrained.prompt_token_space`, the
+  pixel-shuffle decoders' default), `(batch, prompt_channels, H/16, W/16)`: the
+  maps drawn at crop size, average-pooled over each 16×16 patch (the token
+  grid; the crop must be a multiple of 16 there, else the graph takes crop-size
+  prompts and pools them itself);
 - outputs, `float32`:
   - `peaks_px` `(batch, nodes, 2)`: each node's global confidence-map maximum
     refined by a window soft-argmax (`--soft-argmax-window`, default 5;
@@ -405,13 +433,17 @@ post-graph by the caller (and automatically by `sleap-nn predict` /
 `Predictor.from_export_dir`). The node count is static and the graph has no
 data-dependent ops. `export_metadata.json` records the layout under `peak_graph`
 (refinement, window, beta, stride, inputs, outputs, auxiliary head flags,
-`bn_layers_fused`, `thresholds_applied: false`) as well as `chirality_flip_idx`,
-`prompt_symmetrize_pairs`, and `oriented_crop_zero_target_prompt_on_fallback`.
-`--nodes` / `--node-prefix` slice the model first. `--opt-batch-size` /
-`--max-batch-size` shape the TensorRT profile of every input. Under strongly
-typed `--precision fp16`, pose graphs with auxiliary or cosine heads use
-multi-scope FP16-E precision scoping (see
-[TensorRT precision](export.md#tensorrt-precision)).
+`bn_layers_fused`, `thresholds_applied: false`) as well as
+`chirality_flip_idx`, `prompt_symmetrize_pairs`,
+`oriented_crop_zero_target_prompt_on_fallback`, and where the prompt input lives:
+`prompt_space` (`image` or `token`), `prompt_hw` (its height and width) and
+`prompt_stride` (16 for `token`, 1 for `image`). `--nodes` / `--node-prefix`
+slice the model first. `--opt-batch-size` / `--max-batch-size` shape the
+TensorRT profile of every input (a token-space `prompt_maps` keeps its token
+grid). The decode (peak search, soft-argmax, output scaling, sigmoids) is the
+graph's `wsa_decode` submodule: under strongly typed `--precision fp16`, pose
+graphs with auxiliary or cosine heads use multi-scope FP16-E precision scoping,
+which keeps it in fp32 (see [TensorRT precision](export.md#tensorrt-precision)).
 
 The graph's peaks match `sleap-nn predict --integral_refinement
 window_soft_argmax` except on exact ties of a node's maximum: the graph takes
@@ -429,6 +461,11 @@ coordinates; `--peak_threshold`, `--probpose_threshold`, `--chirality_view`,
 `--flip_test` is refused for refined-peaks exports (use a checkpoint or
 `--network-only` export for flip-test), and the legacy `sleap-nn track` command
 runs no exported models. TensorRT engines of these graphs are not tested in CI.
+For a token-space graph the runtime average-pools the prompts it draws at crop
+size to `prompt_hw` (a prompt already of that size passes as it is), and a crop
+without prompts gets zeros of that size, as do the ONNX Runtime and TensorRT
+backends for an omitted prompt input (they size it from the graph's own static
+height and width).
 
 ## Upgrading configs written for earlier versions of these options
 
@@ -444,6 +481,7 @@ edit loads strictly into the edited config.
 |-------------|--------------|
 | `prompt_mode: kpt4` / `kpt4_nbr` | still read, as `keypoints` / `keypoints_neighbors`; add `prompt_nodes` and `prompt_edges` |
 | `prompt_role_nodes` (or no node list at all) | `prompt_nodes` (the four role nodes, in role order) and `prompt_edges` |
+| `prompt_bilateral_merge: true` (in `preprocessing` or `pretrained`) | `prompt_symmetrize_pairs: [[b, c]]` (the second and third role nodes) |
 | `oriented_crop: true` without node lists | add `oriented_crop_anterior_indices`, `oriented_crop_anterior_scales`, `oriented_crop_posterior_indices` |
 | the earlier chain-loss section, its chain list and its scale-pair list | `trainer_config.chain_losses`, `keypoint_chains` and `scale_pairs` |
 

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
 import torch
 from loguru import logger
@@ -66,6 +67,58 @@ def has_rope(model: torch.nn.Module) -> bool:
         "rope" in name or "rotary" in name
         for name in (type(m).__name__.lower() for m in model.modules())
     )
+
+
+@contextlib.contextmanager
+def constant_rope_tables(model: torch.nn.Module) -> Iterator[int]:
+    """Trace rotary position tables as constants instead of computing them in-graph.
+
+    A timm RoPE module (one with ``get_embed(shape)``, e.g. DINOv3's) builds its
+    sin/cos table from the token grid with float ops (the angles, ``Sin``, ``Cos``).
+    A RoPE graph is exported at a static height and width (:func:`has_rope`), so
+    the table is a constant of the graph anyway. Computed in the graph it costs
+    ops and, where an fp16 rewrite reduces the backbone, precision: on a
+    DINOv3 pose model, angles and sin/cos in fp16 made the 99th-percentile
+    keypoint error of the FP16-E engine 2-4x larger. Inside this context each
+    such module's ``get_embed`` computes its table eagerly, outside the trace, in
+    the module's own precision (fp32), so the graph holds it as an initializer (a
+    reduced graph casts that once). Eager calls are unchanged.
+
+    Yields:
+        The number of RoPE modules frozen.
+    """
+    patched = []
+    for module in model.modules():
+        kind = type(module).__name__.lower()
+        get_embed = getattr(module, "get_embed", None)
+        if ("rope" not in kind and "rotary" not in kind) or not callable(get_embed):
+            continue
+
+        def frozen(shape=None, _get_embed=get_embed):
+            state = torch._C._get_tracing_state()
+            if state is None:
+                return _get_embed(shape)
+            # Compute outside the trace: the tracer records the result as a constant.
+            torch._C._set_tracing_state(None)
+            try:
+                grid = None if shape is None else [int(s) for s in shape]
+                with torch.no_grad():
+                    return _get_embed(grid).detach().clone()
+            finally:
+                torch._C._set_tracing_state(state)
+
+        # Restored on exit: the instance attribute this shadows (an enclosing
+        # context's), or none.
+        patched.append((module, module.__dict__.get("get_embed")))
+        module.get_embed = frozen
+    try:
+        yield len(patched)
+    finally:
+        for module, previous in reversed(patched):
+            if previous is None:
+                vars(module).pop("get_embed", None)
+            else:
+                module.get_embed = previous
 
 
 def _without_spatial_axes(
@@ -218,16 +271,18 @@ def export_to_onnx(
     def _export_torchscript(opset: int) -> None:
         # Default to the legacy TorchScript exporter: it is fast and exports every
         # current wrapper (including the multi-stage top-down / multi-class ones that
-        # the torch.export-based exporter cannot trace).
-        torch.onnx.export(
-            model,
-            export_args,
-            save_path.as_posix(),
-            opset_version=opset,
-            do_constant_folding=do_constant_folding,
-            dynamo=False,
-            **common,
-        )
+        # the torch.export-based exporter cannot trace). A RoPE model's tables are
+        # traced as constants of its (static) token grid.
+        with constant_rope_tables(model) if rope else contextlib.nullcontext():
+            torch.onnx.export(
+                model,
+                export_args,
+                save_path.as_posix(),
+                opset_version=opset,
+                do_constant_folding=do_constant_folding,
+                dynamo=False,
+                **common,
+            )
 
     torch.onnx.register_custom_op_symbolic(
         "aten::_upsample_bicubic2d_aa",

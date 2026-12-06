@@ -287,9 +287,10 @@ backbone it logs a warning and applies only `encoder_lr_scale`.
 | `neck_channels` | `null` → `[h/8, h/4, h/2, h]` for hidden size `h` (ViT-S: `[48, 96, 192, 384]`; ViT-B: `[96, 192, 384, 768]`) | Channels of the 4 neck levels, finest first. |
 | `detail_stem` | `false` | Add a light conv stream on the image (ViTMatte-style) whose stride-2/4/8 features are concatenated into the pyramid as decoder skips, so the decoder sees real image detail below the token stride. ~0.3 M parameters. |
 | `detail_channels` | `null` → `[32, 64, 128]` | Detail-stem channels at strides 2, 4, 8 (exactly three values). |
-| `vit_decoder` | `unet` | `unet`: the pyramid neck + sleap UNet decoder above. `classic` / `simple`: a ViTPose-style head on the last tap with no neck or UNet decoder -- `classic` is `log2(token_stride / output_stride)` blocks of deconv 4×4/s2 + BatchNorm + ReLU (2 blocks, 256 channels at `output_stride: 4`); `simple` is ReLU + bilinear upsampling with no parameters, and the heads' output conv becomes 3×3 (ViTPose's final conv) instead of sleap-nn's usual 1×1. Both match ViTPose's heads. Use `output_stride: 4`. |
-| `vit_decoder_channels` | `256` | Channels of the `classic` deconv blocks. |
-| `vit_final_norm` | `null` → on for `classic`/`simple`, off for `unet` | Pass a last-layer tap through the encoder's own pretrained final norm (`layernorm` / `norm` / `post_layernorm`, as ViTPose does) instead of a fresh LayerNorm. That norm is then an encoder parameter (frozen with `freeze`, restored with the pretrained weights) rather than being excluded as unreachable. |
+| `vit_decoder` | `unet` | `unet`: the pyramid neck + sleap UNet decoder above. `classic` / `simple`: a ViTPose-style head on the last tap with no neck or UNet decoder -- `classic` is `log2(token_stride / output_stride)` blocks of deconv 4×4/s2 + BatchNorm + ReLU (2 blocks, 256 channels at `output_stride: 4`); `simple` is ReLU + bilinear upsampling with no parameters, and the heads' output conv becomes 3×3 (ViTPose's final conv) instead of sleap-nn's usual 1×1. Both match ViTPose's heads. Use `output_stride: 4`. `pixshuf_s4` / `pixshuf_s4_s8`: the lighter pixel-shuffle decoder (see **Pixel-shuffle decoder** below); needs `output_stride: 4` and token stride 16. |
+| `vit_decoder_channels` | `256` | Channels of the `classic` deconv blocks. For `pixshuf_*`: the channels at stride 8 (`256` means 96), with `max(32, channels / 2)` at stride 4. |
+| `vit_final_norm` | `null` → on for the direct decoders (`classic`/`simple`/`pixshuf_*`), off for `unet` | Pass a last-layer tap through the encoder's own pretrained final norm (`layernorm` / `norm` / `post_layernorm`, as ViTPose does) instead of a fresh LayerNorm. That norm is then an encoder parameter (frozen with `freeze`, restored with the pretrained weights) rather than being excluded as unreachable. |
+| `prompt_token_space` | `null` → on for `pixshuf_*`, off otherwise | With `prompt_channels > 0` (spatial prompts, see [Top-down pose options](topdown-pose-options.md#spatial-prompts)): `true` average-pools the prompt to the token grid and adds it through a zero-initialized 1×1 conv (`TokenSpacePromptAdapter`, weight `(hidden, prompt_channels, 1, 1)`); `false` projects the full-resolution prompt with a zero-initialized `patch × patch` strided conv (`SpatialPromptAdapter`, weight `(hidden, prompt_channels, patch, patch)`). Prompts are drawn at crop resolution either way. |
 | `freeze` | `false` | Freeze the ViT. The tap LayerNorms, neck, decoder, and heads still train. |
 | `drop_path_rate` | `null` (checkpoint's own) | Stochastic depth, ramped linearly from `0` at the first block to this value at the last, as in timm and the ViTPose/MAE fine-tuning recipes (0.1–0.3 is typical). Passed to timm models and set on HF configs that have the field. HF DINOv2 and DINOv3-ViT apply the rate uniformly to every block; sleap-nn converts them to the linear ramp so one value means the same regularization across families. Families without stochastic depth (CLIP, SigLIP, ViT, MAE) log a warning and ignore it. Active in training only. |
 | `encoder_lr_scale` | `1.0` | **Deprecated** here: set `trainer_config.optimizer.encoder_lr_scale` (see **Learning rates** below). |
@@ -405,12 +406,51 @@ memory, because it upsamples 768-channel maps. Both decode to a single
 
 ```yaml
       output_stride: 4
-      vit_decoder: classic    # unet (default) | classic | simple
+      vit_decoder: classic    # unet (default) | classic | simple | pixshuf_s4 | pixshuf_s4_s8
       vit_decoder_channels: 256
-      vit_final_norm: null    # null = on for classic/simple, off for unet
+      vit_final_norm: null    # null = on for the direct decoders, off for unet
 ```
 
 with the head's `output_stride: 4`.
+
+**Pixel-shuffle decoder.** `vit_decoder: pixshuf_s4` takes the last tap from
+stride 16 to stride 4 with no transposed convolutions and no normalization, which
+keeps TensorRT engines small and fast:
+
+```
+pixshuf_s4     last layer -> final norm -> 1x1 conv + PixelShuffle(2) + GELU      (stride 8, 96 ch)
+                            -> depthwise 3x3 -> 1x1 conv + PixelShuffle(2) + GELU  (stride 4, 48 ch) -> 1x1 head conv
+pixshuf_s4_s8  the same, with a stride-8 image stem gated into the stride-8 map:
+               map + sigmoid(g) * (stem(image) - map), g starts at -3
+```
+
+The `_s8` stem is three 3×3 stride-2 `Conv + BatchNorm + ReLU` stages on the
+normalized image (`vit_detail_skip_channels` wide, default 64) and a 1×1
+projection; it adds real image detail the token grid lacks. Its BatchNorms fold
+into the convs at export (`--fuse-bn`, on by default), so the graph has no
+normalization ops. `vit_decoder_channels` keeps its default of 256, which means
+96 channels at stride 8 (48 at stride 4); any other value is the stride-8
+channel count. `vit_decoder_norm`, `vit_decoder_upsample`,
+`vit_decoder_pepa_tcsu*`, `vit_detail_skip` (and its `_norm`, `_strip`,
+`_anchor_gate` options) and `vit_sage_*` do not apply (the ones set log a
+warning). These decoders default to token-space prompts (`prompt_token_space`):
+
+```yaml
+      output_stride: 4
+      max_stride: 16
+      vit_decoder: pixshuf_s4_s8
+      vit_detail_skip_channels: 64   # width of the stride-8 stem
+      prompt_channels: 10            # with data_config prompts (optional)
+      prompt_token_space: null       # null = token space for pixshuf_*
+```
+
+A token-space adapter (`(hidden, C, 1, 1)`) and an image-space one
+(`(hidden, C, patch, patch)`) have different weights, so a checkpoint of one does
+not load strictly into the other. `model_config.init_from` converts between them:
+an image-space kernel summed over the patch gives the token-space kernel (equal
+outputs for prompts that are constant within each patch), and a token-space
+kernel spread evenly over the patch gives an image-space kernel with equal
+outputs for every prompt.
 
 ### Freeze vs. fine-tune
 
@@ -537,7 +577,12 @@ checkpoint's timm `pretrained_cfg` (`timm/...` models) or its
   at their crop size, so this costs nothing there; a combined top-down export
   is fixed only when its centroid model uses RoPE. For a whole-frame RoPE
   model, set `--input-height`/`--input-width` to your frame size. TensorRT
-  profiles are clamped to the fixed size, with a warning.
+  profiles are clamped to the fixed size, with a warning. The rotary sin/cos
+  tables of a `timm/` RoPE module are traced as fp32 constants of that grid
+  (`onnx_exporter.constant_rope_tables`) rather than computed in the graph:
+  the same fp32 outputs with fewer ops, and in an fp16 engine the tables are
+  only rounded, not computed in fp16 (which made the 99th-percentile keypoint
+  error of a DINOv3 pose model's FP16-E engine 2-4x larger).
 - **`dtype`.** `transformers` v5 defaults to `dtype="auto"`, which can silently
   load fp16/bf16. sleap-nn forces `float32` in the backbone factory.
 - **Re-ID (`embedding`) has three trainer-applied overrides.** `mode` resolves to

@@ -153,7 +153,9 @@ How the reduced precisions are built depends on the TensorRT version:
   explicitly excluding sensitive probability, coordinate, and refinement sub-scopes
   (`probpose_head/Softmax`, `probpose_head/mlp/mlp.3`,
   `probpose_head/eoks_mlp/eoks_mlp.3`, `window_soft_argmax`, `/Sigmoid`,
-  `imcorr_head`, `chirality_head`) so they remain strictly in fp32 (recorded in
+  `imcorr_head`, `chirality_head`, and `wsa_decode`, the refined-peaks graph's
+  decode: peak search, soft-argmax, output scaling and sigmoids, also kept fp32
+  by a whole-graph rewrite) so they remain strictly in fp32 (recorded in
   `model.trt.metadata.json` under `graph_casts.exclude_scopes` and
   `graph_casts.fp32_nodes_in_scope["excluded scope"]`). Combined with `--fuse-bn`
   (on by default), direct ViT decoders also contain zero `BatchNormalization` ops,
@@ -361,7 +363,16 @@ Alternatively, a stage-2 `centered_instance` model can be exported with
 peak finding and auxiliary heads (`imcorr_xy`, `probpose`, `probpose_eoks`,
 `chirality`, plus optional `confmaps` via `--export-confmaps`) into the exported
 graph and runs natively in `sleap-nn predict -m exports/detector -m exports/pose`
-and `Predictor.from_export_dir(["exports/detector", "exports/pose"])`.
+and `Predictor.from_export_dir(["exports/detector", "exports/pose"])`. A model with
+token-space prompts (`pretrained.prompt_token_space`, the default of the
+pixel-shuffle ViT decoders) takes its `prompt_maps` on the token grid, `(batch, C,
+H/16, W/16)`; the runtime pools the prompts it draws at crop size to it. For
+example, a 288×192 pose model at the batch its pipeline runs:
+
+```bash
+sleap-nn export models/pose -o exports/pose --format both --precision fp16 \
+    --peak-refinement window_soft_argmax --opt-batch-size 64 --max-batch-size 128
+```
 
 ### Multi-Class
 

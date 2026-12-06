@@ -334,6 +334,9 @@ jobs:
         run: |
           uv run --frozen --no-group gpu --extra torch-cpu --extra backbones \
             pytest tests/architectures/test_pretrained.py \
+              tests/architectures/test_pixshuf_token_prompts.py \
+              tests/config/test_other_build_saved_keys.py \
+              tests/training/test_pixshuf_token_prompt_training.py \
               tests/architectures/detr/test_dinov2_windowed.py \
               tests/architectures/detr/test_pretrained_detr.py \
               tests/convert/test_rfdetr.py \

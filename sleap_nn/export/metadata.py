@@ -83,6 +83,12 @@ class ExportMetadata:
     prompt_vis_power: Optional[float] = None
     prompt_symmetrize_pairs: Optional[List[Tuple[int, int]]] = None
     oriented_crop_zero_target_prompt_on_fallback: Optional[bool] = None
+    # Where the graph's prompt input lives: "image" (crop resolution) or "token"
+    # (average-pooled to the ViT token grid); its height and width, and the stride
+    # of its grid (1 for "image"). ``None`` in older exports: "image".
+    prompt_space: Optional[str] = None
+    prompt_hw: Optional[Tuple[int, int]] = None
+    prompt_stride: Optional[int] = None
 
     # View-factored chirality bilateral channel permutation (post-graph swap)
     chirality_flip_idx: Optional[List[int]] = None
@@ -108,6 +114,8 @@ class ExportMetadata:
             ]
         if self.chirality_flip_idx is not None:
             data["chirality_flip_idx"] = [int(i) for i in self.chirality_flip_idx]
+        if self.prompt_hw is not None:
+            data["prompt_hw"] = [int(v) for v in self.prompt_hw]
         return data
 
     @classmethod
@@ -126,6 +134,10 @@ class ExportMetadata:
         flip_idx = data.get("chirality_flip_idx")
         if flip_idx is not None:
             flip_idx = [int(i) for i in flip_idx]
+        prompt_hw = data.get("prompt_hw")
+        if prompt_hw is not None:
+            prompt_hw = (int(prompt_hw[0]), int(prompt_hw[1]))
+        prompt_stride = data.get("prompt_stride")
         return cls(
             sleap_nn_version=data.get("sleap_nn_version", ""),
             export_timestamp=data.get("export_timestamp", ""),
@@ -165,6 +177,9 @@ class ExportMetadata:
             prompt_vis_power=data.get("prompt_vis_power"),
             prompt_symmetrize_pairs=sym_pairs,
             oriented_crop_zero_target_prompt_on_fallback=zero_target,
+            prompt_space=data.get("prompt_space"),
+            prompt_hw=prompt_hw,
+            prompt_stride=int(prompt_stride) if prompt_stride is not None else None,
             chirality_flip_idx=flip_idx,
             peak_graph=data.get("peak_graph"),
             centroid_method=data.get("centroid_method"),
@@ -241,6 +256,9 @@ def build_base_metadata(
     prompt_vis_power: Optional[float] = None,
     prompt_symmetrize_pairs: Optional[List[Tuple[int, int]]] = None,
     oriented_crop_zero_target_prompt_on_fallback: Optional[bool] = None,
+    prompt_space: Optional[str] = None,
+    prompt_hw: Optional[Tuple[int, int]] = None,
+    prompt_stride: Optional[int] = None,
     chirality_flip_idx: Optional[List[int]] = None,
     peak_graph: Optional[Dict[str, Any]] = None,
 ) -> ExportMetadata:
@@ -286,6 +304,9 @@ def build_base_metadata(
         oriented_crop_zero_target_prompt_on_fallback=(
             oriented_crop_zero_target_prompt_on_fallback
         ),
+        prompt_space=prompt_space,
+        prompt_hw=prompt_hw,
+        prompt_stride=prompt_stride,
         chirality_flip_idx=chirality_flip_idx,
         peak_graph=peak_graph,
         centroid_method=centroid_method,
