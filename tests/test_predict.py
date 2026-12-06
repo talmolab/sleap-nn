@@ -1571,6 +1571,16 @@ def test_run_inference_with_a_probpose_centered_instance_model(
     cfg.model_config.head_configs.centered_instance.confmaps.probpose_head = True
     OmegaConf.save(cfg, run_dir / "training_config.yaml")
     lm = LightningModel.get_lightning_model_from_config(cfg).eval()
+    # Keep the trained backbone + confmap head so the decoded peaks do not depend
+    # on the global RNG: a random confmap head can peak below 0 in every channel,
+    # which `peak_threshold=0.0` turns into all-NaN instances. Only the ProbPose
+    # head (unused by this pipeline's decoding) stays randomly initialized.
+    trained = torch.load(run_dir / "best.ckpt", map_location="cpu", weights_only=False)[
+        "state_dict"
+    ]
+    missing, unexpected = lm.load_state_dict(trained, strict=False)
+    assert not unexpected
+    assert missing and all(k.startswith("model.probpose_head.") for k in missing)
     torch.save(
         {"state_dict": lm.state_dict(), "pytorch-lightning_version": L.__version__},
         run_dir / "best.ckpt",
