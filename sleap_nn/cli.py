@@ -1594,6 +1594,23 @@ def track(**kwargs):
 # deprecation warning and delegates to the same implementation.
 
 
+def _resolve_remote_model_paths(
+    model_paths, *, allow_pickle: bool = False, refresh: bool = False
+) -> list:
+    """Replace remote model sources in ``model_paths`` by local model directories.
+
+    Local paths pass through unchanged. See :mod:`sleap_nn.model_sources`.
+    """
+    from sleap_nn.model_sources import RemoteModelError, resolve_model_paths
+
+    try:
+        return resolve_model_paths(
+            model_paths, allow_pickle=allow_pickle, refresh=refresh
+        )
+    except RemoteModelError as e:
+        raise click.ClickException(str(e)) from e
+
+
 def _run_inference_impl(**kwargs):
     """Implementation for ``sleap-nn predict`` (new pipeline only).
 
@@ -1638,6 +1655,17 @@ def _run_inference_impl(**kwargs):
         kwargs["model_paths"] = list(kwargs["model_paths"])
     else:
         kwargs["model_paths"] = None
+
+    # Remote model sources (URLs) become local model directories before any
+    # route inspects them; one URL may expand into several models.
+    allow_remote_pickle = kwargs.pop("allow_remote_pickle", False)
+    refresh_models = kwargs.pop("refresh_models", False)
+    if kwargs["model_paths"]:
+        kwargs["model_paths"] = _resolve_remote_model_paths(
+            kwargs["model_paths"],
+            allow_pickle=allow_remote_pickle,
+            refresh=refresh_models,
+        )
 
     if "frames" in kwargs and kwargs["frames"]:
         kwargs["frames"] = frame_list(kwargs["frames"])
@@ -4296,7 +4324,19 @@ def _common_inference_options(f):
             "--model_paths",
             "-m",
             multiple=True,
-            help="Path to a trained model directory, or to its best.ckpt or training_config.yaml/.json file (all resolve to the model directory). Multiple models may be passed (each preceded by --model_paths).",
+            help="Path to a trained model directory, or to its best.ckpt or training_config.yaml/.json file (all resolve to the model directory). Multiple models may be passed (each preceded by --model_paths). Also a URL: an archive (.zip/.tar) of one or more model directories, a model directory served as plain files (URL ending in '/'), or hf://<org>/<repo>[/<subdir>][@<revision>]. Remote models are downloaded once into a local cache (~/.sleap/models; $SLEAP_NN_MODEL_CACHE or $SLEAP_HOME moves it), and one URL may hold a whole model set.",
+        ),
+        click.option(
+            "--allow_remote_pickle",
+            is_flag=True,
+            default=False,
+            help="Also load .ckpt checkpoints from a remote --model_paths URL. A .ckpt is a pickle and loading it runs whatever code it contains, so remote models load only from model.safetensors (or ONNX) by default. Only for sources you trust.",
+        ),
+        click.option(
+            "--refresh_models",
+            is_flag=True,
+            default=False,
+            help="Download remote --model_paths URLs again instead of using the cached copy.",
         ),
         click.option(
             "--output_path",
@@ -5517,7 +5557,8 @@ def system():
 def info(path, allow_pickle):
     """Display model configuration and evaluation metrics.
 
-    PATH can be a trained model directory or a training config YAML file.
+    PATH can be a trained model directory, a training config YAML file, or a
+    remote model source (see ``sleap-nn predict --model_paths``).
 
     If a model directory is given, shows config summary, training results,
     evaluation metrics (if available), and files in the directory.
@@ -5531,7 +5572,9 @@ def info(path, allow_pickle):
     """
     from sleap_nn.model_info import print_model_info
 
-    print_model_info(path, allow_pickle=allow_pickle)
+    # A remote source may hold several models: show each.
+    for model_path in _resolve_remote_model_paths([path]):
+        print_model_info(model_path, allow_pickle=allow_pickle)
 
 
 @cli.command("import-rfdetr", context_settings=CONTEXT_SETTINGS)
