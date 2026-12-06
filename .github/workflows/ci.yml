@@ -346,7 +346,8 @@ jobs:
               tests/test_bbox_detr_data.py \
               tests/training/test_gram_anchoring.py \
               tests/training/test_pose_spd_gram.py \
-              tests/training/test_pose_options.py -v --durations=10 \
+              tests/training/test_pose_options.py \
+              tests/training/test_qat.py -v --durations=10 \
               --cov=sleap_nn --cov-report=xml
 
       - name: Upload coverage

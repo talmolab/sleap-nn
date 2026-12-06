@@ -3320,6 +3320,22 @@ class ModelTrainer:
                 f"{ema_cfg.warmup_steps}); validation and checkpoints use EMA weights."
             )
 
+        if (
+            OmegaConf.select(self.config, "trainer_config.qat", default=None)
+            is not None
+        ):
+            from sleap_nn.training.qat import QATAmaxCheckpoint
+
+            # Activation amax into each checkpoint and nvfp4_act_amax.json beside it.
+            callbacks.append(
+                QATAmaxCheckpoint(
+                    Path(self.config.trainer_config.ckpt_dir)
+                    / self.config.trainer_config.run_name
+                    if self.config.trainer_config.save_ckpt
+                    else None
+                )
+            )
+
         if self.config.trainer_config.early_stopping.stop_training_on_plateau is None:
             self._setup_schedule_defaults()
         if self.config.trainer_config.early_stopping.stop_training_on_plateau:
@@ -3776,6 +3792,38 @@ class ModelTrainer:
             ),
         )
 
+    def _setup_qat(self):
+        """Train the ``trainer_config.qat`` layers with NVFP4 fake quantization, if set.
+
+        Swaps the target ``nn.Linear`` layers of the network for
+        :class:`~sleap_nn.training.qat.NVFP4LinearQAT` (sharing their parameters,
+        so the state dict and optimizer groups are unchanged). Every rank runs it.
+        """
+        cfg = OmegaConf.select(self.config, "trainer_config.qat", default=None)
+        if cfg is None:
+            return
+        from sleap_nn.training.qat import wrap_linears_nvfp4
+
+        targets = cfg.get("targets")
+        try:
+            names = wrap_linears_nvfp4(
+                self.lightning_model.model,
+                list(targets) if targets else None,
+                block_size=int(cfg.get("block_size", 16)),
+                amax_ema_decay=float(cfg.get("amax_ema_decay", 0.98)),
+            )
+        except ValueError as e:
+            raise ValueError(f"trainer_config.qat: {e}") from e
+        logger.info(
+            f"QAT: {len(names)} linear layers train with NVFP4 fake quantization "
+            f"(block {cfg.get('block_size', 16)}; e.g. {names[0] if names else '-'})."
+        )
+        if OmegaConf.select(self.config, "trainer_config.compile", default=False):
+            logger.warning(
+                "trainer_config.qat with trainer_config.compile is untested: the QAT "
+                "layers update their activation statistics in forward."
+            )
+
     def _maybe_compile_model(self):
         """`torch.compile` the network in place if `trainer_config.compile` is set.
 
@@ -4208,6 +4256,11 @@ class ModelTrainer:
         total_params = sum(p.numel() for p in self.lightning_model.parameters())
         logger.info(f"Total model parameters: {total_params:,}")
         self.config.model_config.total_params = total_params
+        # After `init_from` (applied when the lightning model was built), before
+        # distillation (its teacher stays a plain model: stage 1 loads its own,
+        # stage 2 unwraps its copy of the student), compile, the weight EMA and the
+        # optimizer (they see the same parameters, which QAT does not replace).
+        self._setup_qat()
         # After the param count (the projector is training-only), before compile
         # (the teacher stays eager) and before the optimizer is built.
         self._setup_distillation()

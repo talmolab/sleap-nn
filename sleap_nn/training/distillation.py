@@ -1163,6 +1163,11 @@ def attach_distillation(
         if not select_params(student, trainable):
             raise ValueError(f"distillation.trainable {trainable} match no parameter.")
         teacher = copy.deepcopy(student.model).eval().requires_grad_(False)
+        # A QAT student (`trainer_config.qat`, wrapped before distillation) teaches
+        # as the plain model it is a copy of, not with untrained quantizers.
+        from sleap_nn.training.qat import unwrap_linears
+
+        unwrap_linears(teacher)
         reinit(student, trainable)
         set_requires_grad(student, ["all"], False)
         set_requires_grad(student, trainable, True)
