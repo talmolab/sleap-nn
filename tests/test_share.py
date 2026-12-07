@@ -11,13 +11,17 @@ import zipfile
 from pathlib import Path
 
 from click.testing import CliRunner
+import numpy as np
 from omegaconf import OmegaConf
 import pytest
+import sleap_io as sio
 
 import sleap_nn
 from sleap_nn import model_sources
 from sleap_nn.checkpoints import export_safetensors
 from sleap_nn.cli import cli
+from sleap_nn.evaluation import Evaluator
+from sleap_nn.evaluation_coco import coco_keypoint_metrics
 from sleap_nn.share import (
     MAX_MANIFEST_BYTES,
     ShareError,
@@ -327,6 +331,53 @@ def test_flatten_metrics():
         "mask_voc.AR": 0.6,
         "visibility.tp": 4,
         "bbox_mAP": 0.5,
+    }
+
+
+def test_flatten_metrics_leaves_out_undefined_coco_metrics():
+    """-1 means undefined in the COCO keypoint evaluation, and only there."""
+    skeleton = sio.Skeleton(["a", "b"])
+    nothing = sio.Labels(skeletons=[skeleton])
+    coco = coco_keypoint_metrics(nothing, nothing, sigmas=[0.1, 0.1], images=[])
+    assert coco["coco.AP_M"] == coco["coco.AR50"] == -1
+    assert flatten_metrics({"coco_metrics": coco}) == {
+        "coco.n_images": 0,
+        "coco.n_gt": 0,
+        "coco.n_gt_ignore": 0,
+        "coco.n_dt": 0,
+    }
+
+    metrics = {"coco_metrics": {"coco.AP": 0.0, "coco.AP_M": -1.0}, "other": -1}
+    assert flatten_metrics(metrics) == {"coco.AP": 0.0, "other": -1}
+
+
+def test_flatten_metrics_of_a_centroid_model():
+    """The localization errors, which the evaluation reports twice, are kept once."""
+    evaluator = object.__new__(Evaluator)
+    evaluator.positive_pairs = [None] * 3
+    evaluator.false_positives = [None]
+    evaluator.false_negatives = []
+    evaluator.match_method = "centroid"
+    evaluator.dists_dict = {
+        "dists": np.array([1.0, 2.5, 4.0]),
+        "frame_idxs": [0, 1, 2],
+        "video_paths": ["a.mp4"] * 3,
+    }
+    metrics = evaluator.evaluate()
+    errors = ("avg", "p50", "p75", "p90", "p95", "p99")
+    for key in errors:
+        # If these ever differ, both should be shown.
+        assert metrics["detection_metrics"][key] == pytest.approx(
+            metrics["distance_metrics"][key]
+        )
+
+    counts = ("precision", "recall", "f1", "n_tp", "n_fp", "n_fn")
+    assert set(flatten_metrics(metrics)) == {f"distance.{key}" for key in errors} | {
+        f"detection.{key}" for key in counts
+    }
+    # Segmentation models have no distances to repeat.
+    assert flatten_metrics({"detection_metrics": {"f1": 0.5, "avg": float("nan")}}) == {
+        "detection.f1": 0.5
     }
 
 

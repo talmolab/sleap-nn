@@ -185,9 +185,12 @@ def flatten_metrics(metrics: Mapping[str, Any]) -> Dict[str, float]:
     def add(key: str, value: Any) -> None:
         if isinstance(value, numbers.Real) and not isinstance(value, bool):
             number = int(value) if isinstance(value, numbers.Integral) else float(value)
-            if math.isfinite(number):
+            # The COCO keypoint evaluation writes -1 for what is undefined.
+            undefined = key.startswith("coco.") and number < 0
+            if math.isfinite(number) and not undefined:
                 flat[key] = number
 
+    distances = metrics.get("distance_metrics") or {}
     for group, values in metrics.items():
         if not isinstance(values, Mapping):
             add(group, values)
@@ -197,6 +200,8 @@ def flatten_metrics(metrics: Mapping[str, Any]) -> Dict[str, float]:
                 (".mAP", ".mAR")
             ):
                 continue  # Curves, which are 0 instead of arrays if nothing matched.
+            if group == "detection_metrics" and key in distances:
+                continue  # Centroid models: the same numbers twice.
             named = key == group or "." in key
             add(key if named else f"{group.removesuffix('_metrics')}.{key}", value)
     return flat
