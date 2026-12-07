@@ -31,17 +31,17 @@ def test_groups_without_spd_match_adamw_exactly():
         assert torch.equal(x, y)
 
 
-def test_projection_only_when_the_loss_does_not_support_the_deviation():
+def test_selective_radial_contraction_outward_only_and_cold_start():
     anchor = torch.zeros(4, 3)
     g = torch.ones(4, 3)
 
-    def run(grad):
-        p = torch.nn.Parameter(torch.full((4, 3), 2.0))
-        q = torch.nn.Parameter(torch.full((4, 3), 2.0))
+    def run(grad, init_val=2.0, lam=0.5):
+        p = torch.nn.Parameter(torch.full((4, 3), init_val))
+        q = torch.nn.Parameter(torch.full((4, 3), init_val))
         spd = SPDAdamW(
             [{"params": [p], "spd": True}],
             lr=0.1,
-            spd_lambda=0.5,
+            spd_lambda=lam,
             spd_anchors={id(p): anchor},
         )
         ref = torch.optim.AdamW([q], lr=0.1, weight_decay=0.0)
@@ -49,13 +49,37 @@ def test_projection_only_when_the_loss_does_not_support_the_deviation():
         _step(ref, [q], [grad])
         return p.detach(), q.detach()
 
-    # -g^T (theta - theta_0) < 0: the loss pulls toward the anchor, the
-    # deviation is unsupported, so SPD projects it back even further.
-    p, q = run(g)
-    assert (p - anchor).norm() < (q - anchor).norm()
-    # The loss asks to move further away: plain AdamW (no decay, no projection).
-    p, q = run(-g)
-    assert torch.allclose(p, q)
+    # Moving AWAY from anchor (p=+2, grad=-1 => -g=+1 => d_new > d_old):
+    # exact geometric identity ||p - anchor|| == d_old + (1 - lam) * (d_new - d_old).
+    p_out, q_out = run(-g, init_val=2.0, lam=0.5)
+    d_old = torch.full((4, 3), 2.0).norm()
+    d_new = (q_out - anchor).norm()
+    expected_d = d_old + 0.5 * (d_new - d_old)
+    assert torch.allclose((p_out - anchor).norm(), expected_d, atol=1e-5)
+
+    # Moving TOWARD anchor (p=+2, grad=+1 => -g=-1 => d_new < d_old):
+    # inward step passes through unchanged (exact match to pure AdamW with wd=0).
+    p_in, q_in = run(g, init_val=2.0, lam=0.5)
+    assert torch.allclose(p_in, q_in, atol=1e-6)
+
+    # Starting right at the anchor, steady gradients still move the weights.
+    p_cold = torch.nn.Parameter(anchor.clone())
+    q_cold = torch.nn.Parameter(anchor.clone())
+    spd = SPDAdamW(
+        [{"params": [p_cold], "spd": True}],
+        lr=0.05,
+        spd_lambda=0.25,
+        spd_anchors={id(p_cold): anchor},
+    )
+    ref = torch.optim.AdamW([q_cold], lr=0.05, weight_decay=0.0)
+    for _ in range(10):
+        _step(spd, [p_cold], [-g])
+        _step(ref, [q_cold], [-g])
+    assert (p_cold - anchor).norm() > 0.65 * (q_cold - anchor).norm()
+
+    # spd_lambda=1 never lets the distance grow: from the anchor, nothing moves.
+    frozen, _ = run(-g, init_val=0.0, lam=1.0)
+    assert torch.allclose(frozen, anchor, atol=1e-6)
 
 
 def test_spd_lambda_zero_and_validation():

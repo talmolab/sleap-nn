@@ -215,6 +215,13 @@ class CenteredInstanceLayer(InferenceLayer):
                 "Use a checkpoint or --network-only export for flip_test."
             )
 
+        net = getattr(getattr(self.backend, "model", None), "model", None)
+        if self.flip_test and getattr(net, "simcc_head", None) is not None:
+            raise ValueError(
+                "flip_test averages confidence maps, which a SimCC model (vit_decoder "
+                "'simcc_*') does not have; turn flip_test off."
+            )
+
         if prompts is None:
             x, info = self.preprocess(crops)
             if not self.flip_test:
@@ -338,6 +345,20 @@ class CenteredInstanceLayer(InferenceLayer):
     # Model path: postprocess (preprocess inherited from InferenceLayer)
     # ──────────────────────────────────────────────────────────────────
 
+    def _simcc_peak_scale(self) -> float:
+        """Factor mapping SimCC softmax peaks to ``[0, 1]`` (`simcc_peak_scale`)."""
+        from sleap_nn.architectures.simcc_head import simcc_peak_scale
+
+        m = getattr(self.backend, "model", None)
+        sigma_bins = getattr(m, "_simcc_sigma_bins", None)
+        if sigma_bins is None:
+            net = getattr(m, "model", m)
+            spec = getattr(net, "simcc_spec", None)
+            split_ratio = float(getattr(spec, "split_ratio", 2.0) or 2.0)
+            sigma = float(self.postprocess_config.dark_blur_sigma or 3.0)
+            sigma_bins = sigma * split_ratio
+        return simcc_peak_scale(sigma_bins)
+
     def postprocess(self, raw_out: dict, info: PreprocInfo) -> Outputs:
         """Decode confmaps (or refined-peaks export outputs) → keypoints.
 
@@ -413,29 +434,53 @@ class CenteredInstanceLayer(InferenceLayer):
                 outputs = attrs.evolve(outputs, pred_confmaps=confmaps.detach())
             return outputs
 
-        confmaps = self._extract_confmaps(raw_out)
-        if isinstance(raw_out, dict) and "ImCorrCoords" in raw_out:
-            # ImCorrCoords are already refined in model-input crop pixel units
-            # (stride already applied); apply peak_threshold via confmap maxima.
-            cm_det = confmaps.detach()
-            raw_max = cm_det.reshape(cm_det.shape[0], cm_det.shape[1], -1).amax(dim=-1)
-            below = raw_max < self.postprocess_config.peak_threshold
-            peaks = raw_out["ImCorrCoords"].detach().float()
-            peaks = torch.where(
-                below.unsqueeze(-1).expand_as(peaks),
-                torch.full_like(peaks, float("nan")),
-                peaks,
-            )
-            vals = torch.where(below, torch.zeros_like(raw_max), raw_max)
+        if isinstance(raw_out, dict) and "SimCCCoords" in raw_out:
+            # SimCCCoords are already refined in model-input crop pixel units.
+            # Scale 1D softmax peak probability by sqrt(2*pi)*sigma_bins so a
+            # peak matching the training 1D Gaussian maps to ~1.0, consistent
+            # with 2D Gaussian confmap peak_threshold semantics.
+            confmaps = None
+            raw_vals = (
+                raw_out["SimCCPeakVals"].detach().float() * self._simcc_peak_scale()
+            ).clamp(0.0, 1.0)
+            peaks = raw_out["SimCCCoords"].detach().float()
+            thr = self.postprocess_config.peak_threshold
+            if thr is not None:
+                below = raw_vals < thr
+                peaks = torch.where(
+                    below.unsqueeze(-1).expand_as(peaks),
+                    torch.full_like(peaks, float("nan")),
+                    peaks,
+                )
+                vals = torch.where(below, torch.zeros_like(raw_vals), raw_vals)
+            else:
+                vals = raw_vals
         else:
-            peaks, vals = find_global_peaks(
-                confmaps.detach(),
-                threshold=self.postprocess_config.peak_threshold,
-                refinement=self.postprocess_config.resolve_refinement(auto="dark"),
-                dark_blur_sigma=self.postprocess_config.dark_blur_sigma,
-                integral_patch_size=self.postprocess_config.integral_patch_size,
-            )
-            peaks = undo_stride(peaks, info.output_stride)
+            confmaps = self._extract_confmaps(raw_out)
+            if isinstance(raw_out, dict) and "ImCorrCoords" in raw_out:
+                # ImCorrCoords are already refined in model-input crop pixel units
+                # (stride already applied); apply peak_threshold via confmap maxima.
+                cm_det = confmaps.detach()
+                raw_max = cm_det.reshape(cm_det.shape[0], cm_det.shape[1], -1).amax(
+                    dim=-1
+                )
+                below = raw_max < self.postprocess_config.peak_threshold
+                peaks = raw_out["ImCorrCoords"].detach().float()
+                peaks = torch.where(
+                    below.unsqueeze(-1).expand_as(peaks),
+                    torch.full_like(peaks, float("nan")),
+                    peaks,
+                )
+                vals = torch.where(below, torch.zeros_like(raw_max), raw_max)
+            else:
+                peaks, vals = find_global_peaks(
+                    confmaps.detach(),
+                    threshold=self.postprocess_config.peak_threshold,
+                    refinement=self.postprocess_config.resolve_refinement(auto="dark"),
+                    dark_blur_sigma=self.postprocess_config.dark_blur_sigma,
+                    integral_patch_size=self.postprocess_config.integral_patch_size,
+                )
+                peaks = undo_stride(peaks, info.output_stride)
 
         peaks = undo_input_scale(peaks, info.input_scale)
         peaks = undo_eff_scale(

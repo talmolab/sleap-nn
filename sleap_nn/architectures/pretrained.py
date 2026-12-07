@@ -78,6 +78,13 @@ from sleap_nn.architectures.prompt_adapter import (
     SpatialPromptAdapter,
     TokenSpacePromptAdapter,
 )
+from sleap_nn.architectures.simcc_head import (
+    SimCCSpec,
+    SimCCStride8Neck,
+    SimCCStride16Neck,
+    is_simcc_vit_decoder,
+    parse_simcc_decoder_spec,
+)
 from sleap_nn.architectures.vit_neck import (
     PYRAMID_SCALES,
     VIT_DIRECT_DECODERS,
@@ -825,10 +832,18 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         self.detail_stem = detail_stem
         self.detail_channels = list(detail_channels or [32, 64, 128])
         self.drop_path_rate = drop_path_rate
-        if vit_decoder not in ("unet",) + VIT_DIRECT_DECODERS:
+        self.simcc_spec: Optional[SimCCSpec] = (
+            parse_simcc_decoder_spec(vit_decoder)
+            if is_simcc_vit_decoder(vit_decoder)
+            else None
+        )
+        if (
+            self.simcc_spec is None
+            and vit_decoder not in ("unet",) + VIT_DIRECT_DECODERS
+        ):
             message = (
-                f"Unknown vit_decoder {vit_decoder!r}; use 'unet' or one of "
-                f"{list(VIT_DIRECT_DECODERS)}."
+                f"Unknown vit_decoder {vit_decoder!r}; use 'unet', one of "
+                f"{list(VIT_DIRECT_DECODERS)}, or 'simcc_a'/'simcc_b' (e.g. 'simcc_b:288x192')."
             )
             logger.error(message)
             raise ValueError(message)
@@ -943,7 +958,10 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             if value != default
         ]
         pixshuf = self.direct_decoder and vit_decoder in VIT_PIXSHUF_DECODERS
-        if ignored and not (self.direct_decoder and not pixshuf):
+        if not self.direct_decoder:
+            self.simcc_spec = None
+        simcc = self.simcc_spec is not None
+        if ignored and not (self.direct_decoder and not pixshuf and not simcc):
             logger.warning(
                 f"{ignored} apply to the direct ViT decoders (vit_decoder "
                 "'classic' / 'simple') only; ignored here."
@@ -955,9 +973,11 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             if vit_final_norm is None
             else bool(vit_final_norm)
         )
-        # Unset: token-space prompts for the pixel-shuffle decoders only.
+        # Unset: token-space prompts for pixel-shuffle and SimCC decoders.
         self.prompt_token_space = (
-            pixshuf if prompt_token_space is None else bool(prompt_token_space)
+            (pixshuf or simcc)
+            if prompt_token_space is None
+            else bool(prompt_token_space)
         )
         if prompt_token_space is not None and not self.prompt_channels:
             logger.warning(
@@ -993,7 +1013,9 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                 path = f"direct '{vit_decoder}' decoder"
             else:
                 path = "pyramid-neck"
-            if not (self.direct_decoder and (vit_decoder == "classic" or pixshuf)):
+            if not (
+                self.direct_decoder and (vit_decoder == "classic" or pixshuf or simcc)
+            ):
                 knobs["vit_decoder_channels"] = (
                     None if vit_decoder_channels == 256 else vit_decoder_channels
                 )
@@ -1265,8 +1287,12 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             sc for sc in PYRAMID_SCALES if self.token_stride / sc >= self.output_stride
         ]
         direct = getattr(self, "direct_decoder", False)
-        # SAGE fuses taps before the ViTPose decoders only (pixshuf ignores it).
-        sage = direct and self.vit_decoder not in VIT_PIXSHUF_DECODERS
+        # SAGE fuses taps before the ViTPose decoders only (pixshuf and SimCC do not).
+        sage = (
+            direct
+            and self.vit_decoder not in VIT_PIXSHUF_DECODERS
+            and self.simcc_spec is None
+        )
         sage_layers = getattr(self, "vit_sage_layers", None) if sage else None
         if sage_layers is not None:
             if len(sage_layers) < 2:
@@ -1357,6 +1383,7 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         elif (
             self.vit_final_norm
             and self.mode != "tokens"
+            and self.simcc_spec is None
             and self.num_layers not in self.layers
         ):
             logger.warning(
@@ -1364,9 +1391,16 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                 f"({self.num_layers}); taps {self.layers} use fresh LayerNorms."
             )
         # `mode="tokens"` sends every tap through the final norm (RF-DETR).
+        # SimCC direct decoders always apply the pretrained final norm on their
+        # deepest retained block so `timm_model.norm` stays active.
+        last_tap = max(self.layers)
         self._final_norm_taps = [
             self._final_norm_name is not None
-            and (layer == self.num_layers or self.mode == "tokens")
+            and (
+                layer == self.num_layers
+                or self.mode == "tokens"
+                or (self.simcc_spec is not None and layer == last_tap)
+            )
             for layer in self.layers
         ]
         self.tap_norms = nn.ModuleList(
@@ -1839,6 +1873,44 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             logger.error(message)
             raise ValueError(message)
         self._probe_tokens()
+        if self.simcc_spec is not None:
+            expected_stride = self.simcc_spec.expected_output_stride
+            if self.output_stride != expected_stride or self.token_stride != 16:
+                message = (
+                    f"vit_decoder='{self.vit_decoder}' requires output_stride="
+                    f"{expected_stride} and token_stride=16 (got output_stride="
+                    f"{self.output_stride}, token_stride={self.token_stride})."
+                )
+                logger.error(message)
+                raise ValueError(message)
+            if any(side % max_stride for side in self.simcc_spec.img_hw):
+                message = (
+                    f"vit_decoder='{self.vit_decoder}': the crop size "
+                    f"{self.simcc_spec.img_hw} must be a multiple of max_stride "
+                    f"{max_stride}."
+                )
+                logger.error(message)
+                raise ValueError(message)
+            if self.simcc_spec.variant == "simcc_b":
+                self.vit_dec = SimCCStride8Neck(
+                    in_channels=self.hidden_size,
+                    out_channels=self.vit_decoder_channels,
+                    in_img_channels=self.in_channels,
+                    detail_channels=self.vit_detail_skip_channels,
+                    upsample_mode=self.simcc_spec.upsample_mode,
+                )
+            else:
+                self.vit_dec = SimCCStride16Neck(
+                    in_channels=self.hidden_size,
+                    out_channels=self.vit_decoder_channels,
+                )
+            self.max_stride = self.token_stride
+            self.decoder_stride_to_filters = {
+                self.output_stride: self.vit_dec.out_channels
+            }
+            self.head_kernel_size = 1
+            self.middle_blocks = nn.ModuleList([_FiltersHolder(self.hidden_size)])
+            return
         if pixshuf:
             self._build_pixshuf_decoder()
             return
@@ -2425,8 +2497,11 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
                 if self.sage_fusion is not None and len(feats) >= 2
                 else tokens
             )
-            if isinstance(self.vit_dec, PixelShufflePoseDecoder):
-                # Its stride-8 stem (if any) reads the normalized image.
+            if (
+                isinstance(self.vit_dec, PixelShufflePoseDecoder)
+                or self.simcc_spec is not None
+            ):
+                # PixelShuffle _s8 and SimCC _b stems read the normalized image.
                 dec_out = self.vit_dec(dec_in, x)
             else:
                 dec_out = self.vit_dec(dec_in)

@@ -45,6 +45,12 @@ from sleap_nn.architectures.probpose import (
     apply_view_factored_chirality_swap,
     window_soft_argmax_static,
 )
+from sleap_nn.architectures.simcc_head import (
+    ProbPoseSimCCHead,
+    SimCC1DHead,
+    SimCCDecodeStatic,
+    SimCCSpec,
+)
 from sleap_nn.architectures.vit_neck import ImCorrRefinementHead
 from sleap_nn.architectures.convnext import ConvNextWrapper
 from sleap_nn.architectures.swint import SwinTWrapper
@@ -500,8 +506,18 @@ class Model(nn.Module):
         # Kernel size of the spatial heads' output conv: 1 unless the backbone's
         # decoder asks for more (a pretrained ViT's `vit_decoder: simple`).
         head_kernel_size = int(getattr(self.backbone, "head_kernel_size", 1))
+        simcc_spec: Optional[SimCCSpec] = getattr(self.backbone, "simcc_spec", None)
         self.head_layers = nn.ModuleList([])
         for head in self.heads:
+            if (
+                simcc_spec is not None
+                and self.model_type == "centered_instance"
+                and isinstance(head, CenteredInstanceConfmapsHead)
+            ):
+                # SimCC-1D replaces the 2D confmap output conv while keeping
+                # `self.heads` metadata intact for channel/node-name lookup.
+                self.head_layers.append(nn.Identity())
+                continue
             if isinstance(head, MultiScaleHead):
                 # One input per pyramid level. `decoder_stride_to_filters` covers
                 # the decoder outputs and the bottleneck (the decoder's input).
@@ -548,9 +564,12 @@ class Model(nn.Module):
             self.head_layers.append(head.make_head(x_in=in_channels, **head_kwargs))
 
         # Auxiliary centered-instance heads (`probpose_head`, `imcorr_head`,
-        # `chirality_head`): built after `head_layers`, so a model with all of
-        # them off draws the exact same weights as before.
-        self.probpose_head: Optional[ProbPoseHead] = None
+        # `chirality_head`, optional `simcc_head`): built after `head_layers`,
+        # so a model with all of them off draws the exact same weights as before.
+        self.simcc_head: Optional[SimCC1DHead] = None
+        self.simcc_decode: Optional[SimCCDecodeStatic] = None
+        self.simcc_spec: Optional[SimCCSpec] = simcc_spec
+        self.probpose_head: Optional[Union[ProbPoseHead, ProbPoseSimCCHead]] = None
         self._probpose_stride: Optional[int] = None
         self._confmap_stride: Optional[int] = None
         self.imcorr_head: Optional[ImCorrRefinementHead] = None
@@ -563,34 +582,87 @@ class Model(nn.Module):
                     continue
                 in_ch = int(self.backbone.decoder_stride_to_filters[head.output_stride])
                 self._confmap_stride = int(head.output_stride)
-                if getattr(head, "probpose_head", False):
-                    self.probpose_head = ProbPoseHead(
+                if simcc_spec is not None:
+                    if getattr(head, "imcorr_head", False):
+                        logger.warning(
+                            "imcorr_head refines confidence-map peaks; ignored with "
+                            "a SimCC vit_decoder."
+                        )
+                    tok_stride = int(getattr(self.backbone, "token_stride", 16))
+                    feat_hw = simcc_spec.feat_hw(tok_stride)
+                    self.simcc_head = SimCC1DHead(
                         in_channels=in_ch,
                         num_nodes=head.channels,
-                        predict_eoks=bool(getattr(head, "probpose_eoks_head", False)),
+                        feat_hw=feat_hw,
+                        img_hw=simcc_spec.img_hw,
+                        kp_channels=simcc_spec.kp_channels,
+                        split_ratio=simcc_spec.split_ratio,
                     )
-                    self._probpose_stride = int(head.output_stride)
-                if getattr(head, "imcorr_head", False):
-                    detail_net = getattr(self.backbone, "vit_detail_skip_net", None)
-                    if detail_net is not None:
-                        s2_ch = int(detail_net.stride2_channels)
-                        f_stride = 2
-                    else:
-                        s2_ch = in_ch
-                        f_stride = int(head.output_stride)
-                    self.imcorr_head = ImCorrRefinementHead(
-                        in_channels=s2_ch,
-                        num_nodes=head.channels,
-                        proj_channels=int(
-                            getattr(head, "imcorr_proj_channels", 16) or 16
-                        ),
-                        window=int(getattr(head, "imcorr_window", 5) or 5),
-                        hidden_dim=int(getattr(head, "imcorr_hidden_dim", 32) or 32),
-                        max_offset=float(getattr(head, "imcorr_max_offset", 4.0)),
-                        feature_stride=f_stride,
+                    self.simcc_decode = SimCCDecodeStatic(
+                        img_hw=simcc_spec.img_hw,
+                        split_ratio=simcc_spec.split_ratio,
                     )
+                    if getattr(head, "probpose_head", False):
+                        self.probpose_head = ProbPoseSimCCHead(
+                            in_channels=in_ch,
+                            num_nodes=head.channels,
+                            feat_hw=feat_hw,
+                            img_hw=simcc_spec.img_hw,
+                            split_ratio=simcc_spec.split_ratio,
+                            predict_eoks=bool(
+                                getattr(head, "probpose_eoks_head", False)
+                            ),
+                        )
+                        self._probpose_stride = int(head.output_stride)
+                else:
+                    if getattr(head, "probpose_head", False):
+                        self.probpose_head = ProbPoseHead(
+                            in_channels=in_ch,
+                            num_nodes=head.channels,
+                            predict_eoks=bool(
+                                getattr(head, "probpose_eoks_head", False)
+                            ),
+                        )
+                        self._probpose_stride = int(head.output_stride)
+                    if getattr(head, "imcorr_head", False):
+                        detail_net = getattr(self.backbone, "vit_detail_skip_net", None)
+                        if detail_net is not None:
+                            s2_ch = int(detail_net.stride2_channels)
+                            f_stride = 2
+                        else:
+                            s2_ch = in_ch
+                            f_stride = int(head.output_stride)
+                        self.imcorr_head = ImCorrRefinementHead(
+                            in_channels=s2_ch,
+                            num_nodes=head.channels,
+                            proj_channels=int(
+                                getattr(head, "imcorr_proj_channels", 16) or 16
+                            ),
+                            window=int(getattr(head, "imcorr_window", 5) or 5),
+                            hidden_dim=int(
+                                getattr(head, "imcorr_hidden_dim", 32) or 32
+                            ),
+                            max_offset=float(getattr(head, "imcorr_max_offset", 4.0)),
+                            feature_stride=f_stride,
+                        )
                 if getattr(head, "chirality_head", False):
-                    self.chirality_head = ChiralityHead(in_channels=in_ch)
+                    ch_src = str(
+                        getattr(head, "chirality_feature_source", "decoder")
+                        or "decoder"
+                    )
+                    self._chirality_feature_source = ch_src
+                    if ch_src == "encoder":
+                        enc_ch = getattr(self.backbone, "hidden_size", None)
+                        if enc_ch is None:
+                            middle_blocks = getattr(
+                                self.backbone, "middle_blocks", None
+                            )
+                            if middle_blocks:
+                                enc_ch = middle_blocks[-1].filters
+                        ch_in_ch = int(enc_ch if enc_ch is not None else in_ch)
+                    else:
+                        ch_in_ch = in_ch
+                    self.chirality_head = ChiralityHead(in_channels=ch_in_ch)
                 self.chirality_view_factored = bool(
                     getattr(head, "chirality_view_factored", False)
                 )
@@ -770,6 +842,7 @@ class Model(nn.Module):
         if (
             self.backbone_type in _STRIDE_PADDED_BACKBONES
             and self.model_type not in ("embedding", "bbox_detr")
+            and getattr(self, "simcc_head", None) is None
             and (
                 _PAD_EAGER_LIKE_EXPORT
                 or torch.jit.is_tracing()
@@ -781,6 +854,21 @@ class Model(nn.Module):
                     prompt, x, int(self.backbone_config.max_stride)
                 )
             x = _pad_to_stride_traced(x, int(self.backbone_config.max_stride))
+
+        if (
+            getattr(self, "simcc_head", None) is not None
+            and not torch.jit.is_tracing()
+            and tuple(x.shape[-2:]) != tuple(self.simcc_spec.img_hw)
+        ):
+            # The bins are pixels of a fixed-size crop: another size would decode to
+            # coordinates of the wrong crop.
+            h, w = (int(n) for n in x.shape[-2:])
+            raise ValueError(
+                f"This SimCC model reads {self.simcc_spec.img_hw[0]}x"
+                f"{self.simcc_spec.img_hw[1]} (height x width) crops, got {h}x{w}. "
+                f"Set the crop size to match, or train with vit_decoder "
+                f"'{self.simcc_spec.variant}:{h}x{w}'."
+            )
 
         if self.model_type == "bbox_detr":
             # The whole DETR backbone is the encoder (`encoder_autocast`).
@@ -823,7 +911,10 @@ class Model(nn.Module):
             or torch.onnx.is_in_onnx_export()
             or torch.jit.is_tracing()
             or self.chirality_flip_idx is None
-            or "CenteredInstanceConfmapsHead" not in outputs
+            or (
+                "CenteredInstanceConfmapsHead" not in outputs
+                and "SimCCX" not in outputs
+            )
         ):
             return outputs
 
@@ -856,6 +947,41 @@ class Model(nn.Module):
             apply_chirality_swap: Whether to apply eval-time bilateral channel
                 permutation when ``chirality_view_factored`` is enabled.
         """
+        if getattr(self, "simcc_head", None) is not None:
+            outputs: Dict[str, torch.Tensor] = {}
+            cm_stride = int(self._confmap_stride)
+            feat = _feature_at_stride(backbone_outputs, cm_stride)
+            simcc_x, simcc_y = self.simcc_head(feat)
+            coords_xy, peak_vals, prob_x, prob_y = self.simcc_decode(simcc_x, simcc_y)
+            outputs["SimCCX"] = simcc_x
+            outputs["SimCCY"] = simcc_y
+            outputs["SimCCCoords"] = coords_xy
+            outputs["SimCCPeakVals"] = peak_vals
+            if getattr(self, "probpose_head", None) is not None:
+                pp_out = self.probpose_head(
+                    feat, simcc_x, simcc_y, prob_x, prob_y, coords_xy
+                )
+                if isinstance(pp_out, tuple):
+                    outputs["ProbPoseHead"], outputs["ProbPoseEOKS"] = pp_out
+                else:
+                    outputs["ProbPoseHead"] = pp_out
+            if getattr(self, "chirality_head", None) is not None:
+                ch_src = getattr(self, "_chirality_feature_source", "decoder")
+                if ch_src == "encoder":
+                    # Detached: the classifier's loss must not shape the encoder.
+                    ch_feat = backbone_outputs.get(
+                        "last_tap", backbone_outputs["middle_output"]
+                    ).detach()
+                else:
+                    ch_feat = feat
+                outputs["ChiralityHead"] = self.chirality_head(ch_feat)
+            outputs = self._apply_view_factored_chirality_swap(
+                outputs,
+                chirality_prior=chirality_prior,
+                apply_chirality_swap=apply_chirality_swap,
+            )
+            return outputs
+
         if head_layers is None:
             head_layers = self.head_layers
         outputs = {}
@@ -896,7 +1022,14 @@ class Model(nn.Module):
             and "CenteredInstanceConfmapsHead" in outputs
             and cm_stride is not None
         ):
-            feat = _feature_at_stride(backbone_outputs, cm_stride)
+            ch_src = getattr(self, "_chirality_feature_source", "decoder")
+            if ch_src == "encoder":
+                # Detached: the classifier's loss must not shape the encoder.
+                feat = backbone_outputs.get(
+                    "last_tap", backbone_outputs["middle_output"]
+                ).detach()
+            else:
+                feat = _feature_at_stride(backbone_outputs, cm_stride)
             outputs["ChiralityHead"] = self.chirality_head(feat)
 
         if (

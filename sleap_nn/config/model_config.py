@@ -918,6 +918,13 @@ class CenteredInstanceConfMapsConfig:
             ``[left_node, right_node]`` pairs (by name or index into
             ``part_names``) used for chirality supervision and view-factored
             bilateral channel permutation. *Default*: ``None``.
+        chirality_feature_source: (str) Feature map fed into ``ChiralityHead``:
+            ``"decoder"`` (stride-4 decoder features, legacy default) or
+            ``"encoder"`` (detached encoder features: a plain ViT's last tap, else
+            the bottleneck). *Default*: ``"decoder"``.
+        chirality_pos_weight: (float) Positive-class BCE weight for
+            ``ChiralityHead``, to balance rare positive-handedness samples.
+            *Default*: ``1.0``.
     """
 
     part_names: Optional[List[str]] = None
@@ -945,6 +952,10 @@ class CenteredInstanceConfMapsConfig:
     chirality_anterior_node: Optional[Any] = None
     chirality_posterior_node: Optional[Any] = None
     chirality_bilateral_pairs: Optional[List[List[Any]]] = None
+    chirality_feature_source: str = field(
+        default="decoder", validator=validators.in_(["decoder", "encoder"])
+    )
+    chirality_pos_weight: float = field(default=1.0, validator=validators.gt(0))
 
 
 @define
@@ -2595,7 +2606,9 @@ class PretrainedConfig:
             transposed convs or norms; ``_s8`` also gates a 3-stage stride-8 conv
             stem on the image into the stride-8 map; need ``output_stride: 4``
             and token stride 16, and default to token-space prompts, see
-            ``prompt_token_space``).
+            ``prompt_token_space``), or (experimental, ``centered_instance``)
+            ``"simcc_a:HxW"`` / ``"simcc_b:HxW"``: 1D coordinate classification at
+            ``output_stride`` 16 / 8 for crops of exactly ``HxW`` pixels.
             The direct decoders take one tapped layer (default: the last) and
             ignore ``vit_neck``, ``neck_channels`` and ``detail_stem``; use
             ``output_stride: 4`` as in ViTPose. The pixel-shuffle decoders also

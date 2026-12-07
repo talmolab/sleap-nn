@@ -230,6 +230,11 @@ def slice_model_nodes(model: nn.Module, model_type: str, idx: Sequence[int]) -> 
     """
     from sleap_nn.architectures.model import Model
 
+    if getattr(model, "simcc_head", None) is not None:
+        raise ValueError(
+            "The node filter slices a confidence-map head, which a SimCC model "
+            "(vit_decoder 'simcc_*') does not have."
+        )
     if (
         isinstance(model, Model)
         and getattr(model, "chirality_view_factored", False)

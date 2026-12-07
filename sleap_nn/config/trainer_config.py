@@ -205,11 +205,11 @@ class OptimizerConfig:
         spd_lambda: (float) Projection strength of ``optimizer_name: SPDAdamW``
             (Selective Projection Decay, arXiv 2411.01713), in ``[0, 1]``. The
             decayed weights of a ``pretrained`` encoder are not decayed toward zero;
-            after each step, a weight tensor whose gradient does not support its
-            deviation from the pretrained weights (``-g^T (w - w_0) < 0``) is
-            pulled back toward them by up to ``spd_lambda`` times the step's
-            length. ``0`` turns the projection off. Ignored by the other
-            optimizers. *Default*: `0.75`.
+            instead, when a step moves a weight tensor further from its pretrained
+            value, the increase in distance is cut by the fraction ``spd_lambda``.
+            Other steps are unchanged. ``0`` turns this off; ``1`` never lets the
+            distance grow, which freezes an encoder that starts at its pretrained
+            weights. Ignored by the other optimizers. *Default*: `0.75`.
     """
 
     lr: float = field(default=1e-4, validator=validators.gt(0))

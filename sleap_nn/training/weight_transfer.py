@@ -46,8 +46,8 @@ CHECKPOINT_HEADS_KEY = "sleap_nn_heads"
 _ALIASES: Dict[str, List[str]] = {
     "all": ["*"],
     "backbone": ["backbone.*"],
-    "head": ["head_layers.*"],
-    "heads": ["head_layers.*"],
+    "head": ["head_layers.*", "simcc_head.*"],
+    "heads": ["head_layers.*", "simcc_head.*"],
     # `dec`: hierarchical/pyramid backbones; `decoders`: UNet; `vit_dec`: ViTPose head.
     "decoder": ["backbone.dec.*", "backbone.decoders.*", "backbone.vit_dec.*"],
     "neck": ["backbone.neck.*", "backbone.tap_norms.*"],
