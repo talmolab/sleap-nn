@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from sleap_nn.architectures.unet3d import (
     UNet3D,
+    group_count,
     n_down_blocks,
     soft_argmax,
     volume_ce,
@@ -26,6 +27,41 @@ def test_study_parameter_count():
     assert net.channels == [32, 64, 128, 256]
     assert abs(n - 5.85e6) < 0.01e6
     assert abs(n * 4 / 1e6 - 23.4) < 0.1
+
+
+def test_group_count_divides_and_keeps_eight():
+    """Counts divisible by 8 keep 8 groups; others get the largest divisor of at most 8."""
+    for c in range(1, 2049):
+        g = group_count(c)
+        assert 1 <= g <= 8 and c % g == 0
+        assert not any(c % k == 0 for k in range(g + 1, min(8, c) + 1))
+        if c % 8 == 0:
+            assert g == 8
+    assert group_count(108) == 6
+    assert group_count(500) == 5
+
+
+@pytest.mark.parametrize(
+    "rate, channels", [(1.5, [32, 48, 72, 108]), (2.5, [32, 80, 200, 500])]
+)
+def test_filters_rate_off_eight_builds_and_runs(rate, channels):
+    """filters_rate 1.5 and 2.5 reach 108 and 500 channels, which ``min(8, c)`` refused."""
+    net = UNet3D(4, 3, filters=32, rate=rate, down=3)
+    assert net.channels == channels
+    norms = [m for m in net.modules() if isinstance(m, nn.GroupNorm)]
+    assert {m.num_channels: m.num_groups for m in norms}[channels[-1]] == group_count(
+        channels[-1]
+    )
+    with torch.no_grad():
+        assert net(torch.randn(1, 4, 8, 8, 8)).shape == (1, 3, 8, 8, 8)
+
+
+def test_rate_two_norms_unchanged():
+    """filters_rate 2 (every model trained so far) keeps 8 groups in every norm."""
+    net = UNet3D(15, 15)
+    assert all(
+        m.num_groups == 8 for m in net.modules() if isinstance(m, nn.GroupNorm)
+    )
 
 
 def test_study_state_dict_loads_and_matches():

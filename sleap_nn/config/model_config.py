@@ -2920,7 +2920,8 @@ class UNet3DConfig:
         filters_rate: (float) Filter growth per block. *Default*: ``2.0``.
         max_stride: (int) A power of 2; the network has ``log2(max_stride)`` down blocks.
             The cube's ``n_voxels`` must be divisible by it. *Default*: ``8``.
-        norm: (str) ``group`` (GroupNorm, ``min(8, c)`` groups), ``instance`` or
+        norm: (str) ``group`` (GroupNorm, the largest count of at most 8 groups
+            that divides the channels), ``instance`` or
             ``none``. *Default*: ``"group"``.
         convs_per_block: (int) Convolutions per block. *Default*: ``2``.
         output_stride: (int) Set from the head (1). *Default*: ``1``.

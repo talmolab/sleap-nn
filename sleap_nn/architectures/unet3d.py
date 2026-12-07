@@ -19,11 +19,24 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def group_count(c: int) -> int:
+    """GroupNorm groups for ``c`` channels: the largest count of at most 8 dividing ``c``.
+
+    Every channel count divisible by 8 (all of ``filters_rate`` 2's) keeps 8 groups, so
+    models trained before this rule are unchanged; ``min(8, c)`` refused counts such as
+    108 (``filters_rate`` 1.5) and 500 (2.5), which now get 6 and 5.
+    """
+    g = min(8, c)
+    while c % g:
+        g -= 1
+    return g
+
+
 def _norm(kind: str, c: int) -> nn.Module:
     if kind == "none":
         return nn.Identity()
     if kind == "group":
-        return nn.GroupNorm(min(8, c), c)
+        return nn.GroupNorm(group_count(c), c)
     if kind == "instance":
         return nn.InstanceNorm3d(c, affine=True)
     raise ValueError(f"Unknown norm {kind!r}: expected group, instance or none.")
@@ -53,7 +66,7 @@ class UNet3D(nn.Module):
         filters: Filters of the first block.
         rate: Filter growth per block.
         down: Down blocks (``log2(max_stride)``).
-        norm: ``group`` (GroupNorm with ``min(8, c)`` groups), ``instance`` or
+        norm: ``group`` (GroupNorm, groups from ``group_count``), ``instance`` or
             ``none``.
         convs: Convolutions per block.
     """
