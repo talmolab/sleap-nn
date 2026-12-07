@@ -495,8 +495,13 @@ def _share(*args):
 
 
 def _message(result):
-    """Return the output of a command with its line breaks and frame taken out."""
-    return " ".join(re.sub("[\u2500-\u257f]", " ", result.output).split())
+    """Return the output of a command with its line breaks and frame taken out.
+
+    The frame is drawn with box characters, or with colored spaces where the
+    terminal is taken to have color (GitHub Actions on Linux).
+    """
+    plain = re.sub(r"\x1b\[[?0-9;]*[a-zA-Z]", "", result.output)
+    return " ".join(re.sub("[\u2500-\u257f]", " ", plain).split())
 
 
 def test_share(server, model):
@@ -512,7 +517,9 @@ def test_share(server, model):
     ]
     assert "preview of mouse (preview.jpg, preview.pred.json)" in result.output
     assert "me/mouse-topdown: https://share.invalid/aB3xYz\n" in result.output
-    assert result.output.rstrip().splitlines()[-1] == (
+    # stdout only: an earlier test may have sent the log lines to stderr, which
+    # the runner appends after the command's own output.
+    assert result.stdout.rstrip().splitlines()[-1] == (
         "sleap-nn predict -i <video> -m "
         f'"https://share.invalid/aB3xYz/models.zip#sha256={sha256}"'
     )
