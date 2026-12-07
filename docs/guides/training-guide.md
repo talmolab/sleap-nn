@@ -228,6 +228,7 @@ Each training run creates a checkpoint directory with:
 | `metrics.train.0.npz` | Training metrics |
 | `metrics.val.0.npz` | Validation metrics |
 | `training_log.csv` | Loss/metrics per epoch |
+| `preview.jpg`, `preview.gt.json`, `preview.pred.json` | One frame of the data with its labels and predictions ([dataset preview](../configuration/trainer.md#dataset-preview)) |
 
 ---
 

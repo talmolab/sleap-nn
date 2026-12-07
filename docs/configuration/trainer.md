@@ -431,6 +431,31 @@ trainer_config:
   keep_viz: false    # Keep viz folder after training
 ```
 
+### Dataset preview
+
+```yaml
+trainer_config:
+  save_preview: true   # false: write no preview files
+```
+
+Training caches a small preview of the data in the model folder, for showing the model
+on a web page. Nothing is uploaded. The preview shows one frame: the validation frame
+with the most labeled instances, the first one on ties (a training frame if validation
+has none).
+
+| File | Content | Written |
+|------|---------|---------|
+| `preview.jpg` | The frame, at most 1024 px on its longest side | At the start of training |
+| `preview.gt.json` | Its ground truth | At the start of training |
+| `preview.pred.json` | The model's predictions on it | After post-training evaluation |
+
+Coordinates are in pixels of `preview.jpg`. Pose models store keypoints, centroid models
+one point per instance, and box detectors and instance segmentation models one box per
+instance (detector boxes scoring at least 0.2). There is no `preview.pred.json` for
+semantic segmentation and embedding models, without `save_ckpt`, or when
+`eval.post_train_splits` leaves out the frame's split. A preview that can't be made is
+logged as a warning and never stops training.
+
 ---
 
 ## WandB Logging
@@ -680,6 +705,7 @@ trainer_config:
 | `visualize_preds_during_training` | bool | `false` | Save prediction visualizations |
 | `keep_viz` | bool | `false` | Keep viz folder after training |
 | `viz_img_format` | str | `png` | Format of the saved viz images: `png` or `jpg` (much smaller files) |
+| `save_preview` | bool | `true` | Cache a small [dataset preview](#dataset-preview) (`preview.jpg`, `preview.gt.json`, `preview.pred.json`) in the model folder |
 | `use_wandb` | bool | `false` | Enable WandB logging |
 | `resume_ckpt_path` | str | `null` | Path to checkpoint to resume from |
 | `reseed_on_resume` | bool | `false` | On resume, seed with `seed + epoch` so the resumed epochs do not repeat the first epochs' order and augmentation draws ([Resume & Fine-Tune](../guides/resume-finetune.md)) |

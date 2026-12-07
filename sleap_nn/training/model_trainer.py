@@ -81,6 +81,7 @@ from sleap_nn.config.model_config import (
     ssd_level_strides,
 )
 from sleap_nn.evaluation import BBOX_EVAL_LOG_KEYS
+from sleap_nn.preview import Preview, write_preview, write_preview_predictions
 from loguru import logger
 from sleap_nn.config.utils import (
     get_backbone_type_from_cfg,
@@ -264,6 +265,9 @@ class ModelTrainer:
     _dry_run_dirs: list = attrs.field(factory=list, init=False)
     _dry_run_frame_counts: tuple = attrs.field(default=(0, 0), init=False)
     _dry_run_cache_fits: Optional[bool] = attrs.field(default=None, init=False)
+
+    # The frame of the dataset preview (see `_write_preview`).
+    _preview: Optional[Preview] = attrs.field(default=None, init=False)
 
     @classmethod
     def get_model_trainer_from_config(
@@ -2675,6 +2679,43 @@ class ModelTrainer:
                                 f"Could not save test ground truth for {test_path}: {e}"
                             )
 
+    def _write_preview(self):
+        """Cache the dataset preview's image and ground truth in the model folder.
+
+        See `sleap_nn.preview`. On rank 0, unless `trainer_config.save_preview` is
+        off. The preview is optional, so an error is only logged.
+        """
+        self._preview = None
+        if RANK not in [0, -1] or not OmegaConf.select(
+            self.config, "trainer_config.save_preview", default=True
+        ):
+            return
+        try:
+            self._preview = write_preview(
+                self.train_labels,
+                self.val_labels,
+                Path(self.config.trainer_config.ckpt_dir)
+                / self.config.trainer_config.run_name,
+                self.config,
+                self.model_type,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Could not save the dataset preview: {e}")
+
+    def _write_preview_predictions(self):
+        """Add the post-training predictions to the preview of `_write_preview`."""
+        if self._preview is None:
+            return
+        try:
+            write_preview_predictions(
+                self._preview,
+                Path(self.config.trainer_config.ckpt_dir)
+                / self.config.trainer_config.run_name,
+                self.model_type,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Could not save the dataset preview's predictions: {e}")
+
     def _viz_file_nodes(self):
         """Per-file channel indices for the training viz of a multi-skeleton head.
 
@@ -4042,6 +4083,7 @@ class ModelTrainer:
         else:
             # create the ckpt dir.
             self._setup_model_ckpt_dir()
+            self._write_preview()
 
         # create the train and val datasets for visualization.
         viz_train_dataset = None
