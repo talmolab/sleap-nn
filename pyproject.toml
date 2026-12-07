@@ -152,6 +152,9 @@ backbones = [
     "timm>=1.0.20",
     "transformers>=5.0",
 ]
+# Uploading models to SLEAP Share (`sleap-nn share`). Lazy: imported only by that
+# command, which checks that the installed version can upload models.
+share = ["sleap-share"]
 
 [dependency-groups]
 # PEP 735: Dev-only dependencies (`dev` is installed automatically by `uv sync`)

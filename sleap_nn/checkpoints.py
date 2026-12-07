@@ -216,6 +216,23 @@ def _decode_safetensors_metadata(raw: Optional[Mapping[str, str]]) -> Dict[str, 
     return decoded
 
 
+def _sort_safetensors_metadata(path: Path) -> None:
+    """Sort the ``__metadata__`` keys in the header of a ``.safetensors`` file, in place.
+
+    ``save_file`` writes them in an order that changes from call to call, the only
+    thing that makes two files of the same tensors differ.
+    """
+    with open(path, "r+b") as f:
+        size = int.from_bytes(f.read(8), "little")
+        header = json.loads(f.read(size))
+        header["__metadata__"] = dict(sorted(header["__metadata__"].items()))
+        data = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode()
+        # The same JSON in another order: never longer than the space it came from.
+        if len(data) <= size:
+            f.seek(8)
+            f.write(data.ljust(size))
+
+
 def save_safetensors(
     path: Union[str, Path],
     state_dict: Mapping[str, torch.Tensor],
@@ -230,6 +247,7 @@ def save_safetensors(
     tensors = prepare_state_dict_for_safetensors(state_dict)
     encoded_meta = _encode_safetensors_metadata(metadata)
     save_file(tensors, dest.as_posix(), metadata=encoded_meta)
+    _sort_safetensors_metadata(dest)
     return dest
 
 

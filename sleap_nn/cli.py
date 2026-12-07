@@ -397,6 +397,7 @@ def cli():
     track    - Run inference/tracking workflow (legacy pipeline)
     eval     - Run evaluation workflow
     system   - Display system information and GPU status
+    share    - Upload trained models to SLEAP Share
     import-rfdetr - Import an RF-DETR checkpoint as a bbox_detr model
     detect-boxes - Write detector boxes into training labels
     """
@@ -5607,6 +5608,48 @@ def info(path, allow_pickle):
     # A remote source may hold several models: show each.
     for model_path in _resolve_remote_model_paths([path]):
         print_model_info(model_path, allow_pickle=allow_pickle)
+
+
+@cli.command(context_settings=CONTEXT_SETTINGS)
+@click.argument("model_dirs", nargs=-1, required=True, type=str, metavar="MODEL_DIR...")
+@click.option(
+    "--name",
+    type=str,
+    default=None,
+    help=(
+        "Name for the upload, shown as YOUR_GITHUB_LOGIN/NAME. Lowercase "
+        "letters, digits, '.', '_' and '-'. Default: no name."
+    ),
+)
+@click.option(
+    "--no-preview",
+    is_flag=True,
+    default=False,
+    help=(
+        "Do not upload the preview (preview.jpg, preview.gt.json, "
+        "preview.pred.json) a model directory may have."
+    ),
+)
+def share(model_dirs, name, no_preview):
+    """Upload trained models to SLEAP Share (slp.sh).
+
+    **[Experimental]** This feature is experimental and may change in future releases.
+
+    The models given become one upload with one URL, which goes straight into
+    `sleap-nn predict -m`. Anyone with the link can download them. Needs the
+    sleap-share package (the `share` extra) and `sleap-share login`.
+
+    Examples:
+        sleap-nn share models/centroid models/centered_instance --name mouse-topdown
+
+        sleap-nn share models/detector
+    """
+    from sleap_nn.share import ShareError, share_models
+
+    try:
+        share_models(model_dirs, name=name, preview=not no_preview, echo=click.echo)
+    except ShareError as e:
+        raise click.ClickException(str(e)) from e
 
 
 @cli.command("import-rfdetr", context_settings=CONTEXT_SETTINGS)

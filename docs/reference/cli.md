@@ -22,6 +22,7 @@ Complete command-line interface documentation.
 | [`sleap-nn eval`](#sleap-nn-eval) | Evaluate predictions |
 | [`sleap-nn eval-tracking`](#sleap-nn-eval-tracking) | Evaluate identity persistence of tracked predictions |
 | [`sleap-nn export`](#sleap-nn-export) | Export to ONNX/TensorRT |
+| [`sleap-nn share`](#sleap-nn-share) | Upload trained models to SLEAP Share (experimental) |
 | [`sleap-nn config`](#sleap-nn-config) | Generate training configs (experimental) |
 | [`sleap-nn import-rfdetr`](#sleap-nn-import-rfdetr) | Import an RF-DETR checkpoint as a `bbox_detr` model |
 | [`sleap-nn detect-boxes`](#sleap-nn-detect-boxes) | Write detector boxes into training labels (detector-box crops) |
@@ -621,6 +622,56 @@ sleap-nn export models/my_run -o shared_model/ --format safetensors
 
 !!! note "Running exported models"
     Inference on exported ONNX/TensorRT models is handled by `sleap-nn predict` — pass the export directory via `-m` and pick the runtime with `--runtime`. See [`sleap-nn predict`](#sleap-nn-predict) above.
+
+---
+
+## `sleap-nn share`
+
+!!! warning "Experimental"
+    This feature is experimental and may change in future releases.
+
+Upload trained models to [SLEAP Share](https://slp.sh). The models given become one
+upload with one URL, which goes straight into
+[`sleap-nn predict -m`](#models-from-a-url).
+
+```bash
+sleap-nn share MODEL_DIR [MODEL_DIR ...] [--name NAME] [--no-preview]
+```
+
+It needs the `sleap-share` package and a login:
+
+```bash
+pip install "sleap-nn[share]"
+sleap-share login
+```
+
+### Options
+
+| Option | Description | Values | Default |
+|--------|-------------|--------|---------|
+| `--name` | Name for the upload, shown as `<your GitHub login>/<name>`: up to 64 lowercase letters, digits, `.`, `_` and `-` | `STR` | No name |
+| `--no-preview` | Do not upload the preview (`preview.jpg`, `preview.gt.json`, `preview.pred.json`) a model directory may have | Flag | `false` |
+
+Each `MODEL_DIR` is a trained model directory, or its
+[safetensors export](#sleap-nn-export). The weights, training config, metrics and
+training log are uploaded; checkpoints, training labels and subfolders are not.
+
+!!! warning "Anyone with the link can download the models"
+    Local paths and private W&B identifiers are removed from the training config, and
+    local paths from the metrics. The rest of the config, such as the run name and the
+    skeleton, is shown on the model page.
+
+### Example
+
+```bash
+sleap-nn share models/centroid models/centered_instance --name mouse-topdown
+```
+
+The last line it prints runs the models. They are pinned to this exact upload:
+
+```bash
+sleap-nn predict -i <video> -m "https://slp.sh/<code>/models.zip#sha256=<hex>"
+```
 
 ---
 
