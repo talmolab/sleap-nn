@@ -3,7 +3,7 @@
 See the `UNet` class docstring for more information.
 """
 
-from typing import Tuple, List
+from typing import Optional, Tuple, List
 
 import numpy as np
 from omegaconf import OmegaConf
@@ -16,6 +16,7 @@ from sleap_nn.architectures.common import (
     run_encoder,
 )
 from sleap_nn.architectures.encoder_decoder import Decoder, Encoder, StemBlock
+from sleap_nn.architectures.prompt_adapter import HierarchicalPromptAdapter
 
 
 class UNet(FreezableEncoderMixin, nn.Module):
@@ -70,6 +71,9 @@ class UNet(FreezableEncoderMixin, nn.Module):
         up_interpolate: bool = True,
         block_contraction: bool = False,
         stacks: int = 1,
+        prompt_channels: int = 0,
+        prompt_sigma: float = 16.0,
+        prompt_vis_power: float = 1.0,
     ) -> None:
         """Initialize the class."""
         super().__init__()
@@ -87,6 +91,10 @@ class UNet(FreezableEncoderMixin, nn.Module):
         self.up_interpolate = up_interpolate
         self.block_contraction = block_contraction
         self.stacks = stacks
+        self.prompt_channels = int(prompt_channels or 0)
+        self.prompt_sigma = float(prompt_sigma)
+        self.prompt_vis_power = float(prompt_vis_power or 1.0)
+        self.prompt_adapter: Optional[HierarchicalPromptAdapter] = None
 
         # Create stem block if stem_blocks > 0
         if self.stem_blocks > 0:
@@ -233,7 +241,21 @@ class UNet(FreezableEncoderMixin, nn.Module):
                 last_block_filters if not self.middle_block else block_filters
             )
 
+        self.max_stride = int(current_stride)
         self.decoder_stride_to_filters = self.decoders[-1].stride_to_filters
+        if self.prompt_channels > 0:
+            enc0 = self.encoders[0]
+            skip_ch = [
+                int(enc0.encoder_stack[idx].filters)
+                for idx in sorted(enc0.intermediate_features.keys(), reverse=True)
+            ]
+            if self.stem_blocks > 0:
+                skip_ch.append(int(enc0.in_channels))
+            self.prompt_adapter = HierarchicalPromptAdapter(
+                in_channels=self.prompt_channels,
+                img_channels=self.in_channels,
+                pyramid_channels=[int(x_in_shape)] + skip_ch,
+            )
 
     def encoder_modules(self) -> List[nn.Module]:
         """Return the encoder: the stem (if any) and the encoder blocks.
@@ -267,6 +289,9 @@ class UNet(FreezableEncoderMixin, nn.Module):
             up_interpolate=config.up_interpolate,
             stacks=config.stacks,
             output_stride=config.output_stride,
+            prompt_channels=int(OmegaConf.select(config, "prompt_channels", default=0) or 0),
+            prompt_sigma=float(OmegaConf.select(config, "prompt_sigma", default=16.0) or 16.0),
+            prompt_vis_power=float(OmegaConf.select(config, "prompt_vis_power", default=1.0) or 1.0),
         )
 
     @property
@@ -274,16 +299,20 @@ class UNet(FreezableEncoderMixin, nn.Module):
         """Returns the maximum channels of the UNet (last layer of the encoder)."""
         return self.decoders[0].x_in_shape
 
-    def forward(self, x: torch.Tensor) -> Tuple[List[torch.Tensor], List]:
+    def forward(
+        self, x: torch.Tensor, prompt: Optional[torch.Tensor] = None
+    ) -> Tuple[List[torch.Tensor], List]:
         """Forward pass through the U-Net architecture.
 
         Args:
             x: Input tensor.
+            prompt: Optional ``(B, prompt_channels, H, W)`` spatial prompt map.
 
         Returns:
-            x: Output a tensor after applying the U-Net operations.
-            current_strides: a list of the current strides from the decoder.
+            Output dict with ``outputs``, ``strides``, and ``middle_output``.
         """
+        if self.prompt_adapter is not None:
+            x = self.prompt_adapter.add_to_input(x, prompt)
         # Process through stem block if it exists
         stem_output = x
         if self.stem is not None:
@@ -317,6 +346,12 @@ class UNet(FreezableEncoderMixin, nn.Module):
 
             if self.stem_blocks > 0:
                 features.append(stem_output)
+
+            if self.prompt_adapter is not None and i == 0:
+                fused = self.prompt_adapter.add_to_pyramid(
+                    [middle_output] + list(features), prompt
+                )
+                middle_output, features = fused[0], fused[1:]
 
             output = decoder(middle_output, features)
             output["middle_output"] = middle_output

@@ -1613,15 +1613,19 @@ def check_spatial_crop_options(config: Any) -> None:
                 f"data_config.preprocessing.{option} needs crop_pipeline: warp (and "
                 "crop_mode: bbox)."
             )
-    channels = OmegaConf.select(
-        config,
-        "model_config.backbone_config.pretrained.prompt_channels",
-        default=None,
-    )
-    channels = int(channels or 0)
+    bb_cfg = OmegaConf.select(config, "model_config.backbone_config", default=None)
+    channels = 0
+    active_bb = "pretrained"
+    if bb_cfg is not None:
+        for bb_name in ("pretrained", "unet", "convnext", "swint"):
+            leaf = OmegaConf.select(bb_cfg, bb_name, default=None)
+            if leaf is not None:
+                active_bb = bb_name
+                channels = int(OmegaConf.select(leaf, "prompt_channels", default=0) or 0)
+                break
     if spec is not None and channels != spec.channels:
         raise ValueError(
-            "model_config.backbone_config.pretrained.prompt_channels is "
+            f"model_config.backbone_config.{active_bb}.prompt_channels is "
             f"{channels}, but the prompt settings draw {spec.channels} channels "
             f"({len(spec.nodes)} prompt_nodes + {len(spec.edges)} prompt_edges"
             f"{', x2 for neighbours' if spec.neighbors else ''}). Set "
@@ -1629,7 +1633,7 @@ def check_spatial_crop_options(config: Any) -> None:
         )
     if spec is None and channels > 0:
         raise ValueError(
-            f"model_config.backbone_config.pretrained.prompt_channels is {channels}, "
+            f"model_config.backbone_config.{active_bb}.prompt_channels is {channels}, "
             "but data_config.preprocessing.prompt_mode is not set: set prompt_mode "
             "and prompt_nodes (and prompt_edges), or prompt_channels: 0."
         )

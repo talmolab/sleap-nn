@@ -261,8 +261,8 @@ def test_eval_export_trace():
 
 @pytest.fixture
 def tiny_unet_backbone():
-    """Register the tiny backbone as the DETR adapter of the `unet` config type."""
-    assert "unet" not in DETR_BACKBONES
+    """Temporarily replace the `unet` DETR adapter with `TinyDetrBackbone`."""
+    previous = DETR_BACKBONES.pop("unet", None)
 
     @register_detr_backbone("unet")
     def _build(cfg):
@@ -271,7 +271,9 @@ def tiny_unet_backbone():
         )
 
     yield
-    del DETR_BACKBONES["unet"]
+    DETR_BACKBONES.pop("unet", None)
+    if previous is not None:
+        DETR_BACKBONES["unet"] = previous
 
 
 def test_unregistered_backbone_raises():

@@ -41,6 +41,9 @@ class UNetConfig:
     stacks: int = 1
     convs_per_block: int = 2
     output_stride: int = 1
+    prompt_channels: int = 0
+    prompt_sigma: float = 16.0
+    prompt_vis_power: float = 1.0
 
 
 @define
@@ -72,6 +75,9 @@ class UNetLargeRFConfig(UNetConfig):
     stacks: int = 1
     convs_per_block: int = 2
     output_stride: int = 1
+    prompt_channels: int = 0
+    prompt_sigma: float = 16.0
+    prompt_vis_power: float = 1.0
 
 
 @define
@@ -103,6 +109,9 @@ class UNetMediumRFConfig(UNetConfig):
     stacks: int = 1
     convs_per_block: int = 2
     output_stride: int = 1
+    prompt_channels: int = 0
+    prompt_sigma: float = 16.0
+    prompt_vis_power: float = 1.0
 
 
 @define

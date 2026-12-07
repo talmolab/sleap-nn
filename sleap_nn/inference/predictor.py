@@ -653,6 +653,12 @@ def _attach_bbox_stage(
             "model_config.backbone_config.pretrained.prompt_vis_power",
             default=None,
         )
+        if bb_vp is None:
+            bb_vp = OmegaConf.select(
+                cfg,
+                "model_config.backbone_config.unet.prompt_vis_power",
+                default=None,
+            )
         pre_vp = OmegaConf.select(
             cfg, "data_config.preprocessing.prompt_vis_power", default=None
         )

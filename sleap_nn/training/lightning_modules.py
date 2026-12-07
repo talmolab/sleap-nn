@@ -747,6 +747,12 @@ class LightningModel(L.LightningModule):
                 "model_config.backbone_config.pretrained.prompt_vis_power",
                 default=None,
             )
+            if bb_vp is None:
+                bb_vp = OmegaConf.select(
+                    config,
+                    "model_config.backbone_config.unet.prompt_vis_power",
+                    default=None,
+                )
             if bb_vp is not None and float(bb_vp) != 1.0:
                 lightning_model._prompt_vis_power = float(bb_vp)
             elif pre_vp is not None:

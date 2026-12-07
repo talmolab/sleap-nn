@@ -75,6 +75,7 @@ from torch import nn
 from sleap_nn.architectures.common import FreezableEncoderMixin, run_encoder
 from sleap_nn.architectures.encoder_decoder import Decoder
 from sleap_nn.architectures.prompt_adapter import (
+    HierarchicalPromptAdapter,
     SpatialPromptAdapter,
     TokenSpacePromptAdapter,
 )
@@ -875,7 +876,11 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         self.prompt_sigma = float(prompt_sigma)
         self.prompt_vis_power = float(prompt_vis_power or 1.0)
         self.prompt_adapter: Optional[
-            Union[SpatialPromptAdapter, TokenSpacePromptAdapter]
+            Union[
+                SpatialPromptAdapter,
+                TokenSpacePromptAdapter,
+                HierarchicalPromptAdapter,
+            ]
         ] = None
         self._skip_image_processor = bool(skip_image_processor)
 
@@ -923,13 +928,6 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         self.mode = _resolve_mode(
             hf_config, mode, spatial_heads=spatial_heads, isotropic=isotropic
         )
-        if self.mode == "tokens" and not isotropic:
-            message = (
-                f"mode='tokens' taps a plain ViT's layers; '{model_name}' is a "
-                "hierarchical encoder."
-            )
-            logger.error(message)
-            raise ValueError(message)
 
         # Case C: a plain ViT is read through its hidden states (generic for any
         # HF vision transformer). So is an encoder-only ViT that ships no
@@ -1190,10 +1188,22 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         # Probe strides/channels with a dummy forward (HF exposes no stride meta).
         strides, channels = self._probe(in_channels)
 
-        if self.mode == "encoder":
+        if self.mode == "tokens":
+            self._pyramid_strides = strides
+            self._pyramid_channels = channels
+            self.max_stride = strides[-1]
+        elif self.mode == "encoder":
             self._build_encoder_only(strides, channels)
         else:
             self._build_decoder(strides, channels, max_stride)
+        if self.prompt_channels > 0 and self.mode != "tokens":
+            self.prompt_adapter = HierarchicalPromptAdapter(
+                in_channels=self.prompt_channels,
+                img_channels=self.in_channels,
+                pyramid_channels=(
+                    self._pyramid_channels if self.mode != "encoder" else []
+                ),
+            )
 
         # `from_pretrained` returns the model in eval mode; leave the encoder
         # trainable by default so fine-tuning (freeze=False) updates BatchNorm
@@ -2479,6 +2489,8 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             else:
                 feats = run_encoder(self._tap_tokens, x)
         else:
+            if isinstance(self.prompt_adapter, HierarchicalPromptAdapter):
+                x = self.prompt_adapter.add_to_input(x, prompt)
             feats = run_encoder(self._stage_maps, x)
 
         if self.mode == "encoder":
@@ -2529,6 +2541,8 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         else:
             # Case A: rebuild the stride-ordered pyramid from the stage outputs.
             maps = self._select_pyramid(feats)  # finest -> coarsest (stride asc)
+            if isinstance(self.prompt_adapter, HierarchicalPromptAdapter):
+                maps = self.prompt_adapter.add_to_pyramid(maps, prompt)
         # Feed skips into the decoder.
         bottleneck = maps[-1]
         skips = maps[:-1][::-1]  # deepest-first, matching encoder_channels
