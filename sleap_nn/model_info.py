@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
 
 def _format_param_count(count) -> str:
@@ -264,6 +264,215 @@ def _load_available_metrics(
     return None, "", skipped_note
 
 
+def model_rows(cfg) -> List[Tuple[str, str]]:
+    """Return the ``(label, value)`` rows of the model table for ``cfg``."""
+    from omegaconf import OmegaConf
+
+    from sleap_nn.config.utils import (
+        get_backbone_type_from_cfg,
+        get_model_type_from_cfg,
+    )
+
+    model_type = get_model_type_from_cfg(cfg)
+    backbone_type = get_backbone_type_from_cfg(cfg)
+    rows: List[Tuple[str, str]] = []
+
+    def add(label: str, value: str) -> None:
+        rows.append((label, value))
+
+    run_name = OmegaConf.select(cfg, "trainer_config.run_name", default=None)
+    if run_name:
+        add("Run name", str(run_name))
+
+    description = OmegaConf.select(cfg, "description", default=None)
+    if description:
+        add("Description", str(description))
+
+    version = OmegaConf.select(cfg, "sleap_nn_version", default=None)
+    if version:
+        add("sleap-nn version", str(version))
+
+    add("Model type", _format_model_type(model_type))
+    add("Backbone", _format_backbone_summary(cfg, backbone_type))
+    add("Head", _format_head_summary(cfg, model_type))
+
+    total_params = OmegaConf.select(cfg, "model_config.total_params", default=None)
+    add("Total parameters", _format_param_count(total_params))
+
+    # Skeleton info
+    skeletons = OmegaConf.select(cfg, "data_config.skeletons", default=None)
+    if skeletons and len(skeletons) > 0:
+        skel = skeletons[0]
+        nodes = OmegaConf.select(skel, "nodes", default=[])
+        edges = OmegaConf.select(skel, "edges", default=[])
+        node_names = [n.get("name", n) if hasattr(n, "get") else str(n) for n in nodes]
+        n_nodes, n_edges = len(nodes), len(edges)
+        add(
+            "Skeleton",
+            f"{n_nodes} {'node' if n_nodes == 1 else 'nodes'}, "
+            f"{n_edges} {'edge' if n_edges == 1 else 'edges'}",
+        )
+        if node_names:
+            add("Nodes", ", ".join(node_names))
+
+    return rows
+
+
+def data_rows(cfg) -> List[Tuple[str, str]]:
+    """Return the ``(label, value)`` rows of the data table for ``cfg``."""
+    from omegaconf import OmegaConf
+
+    from sleap_nn.config.utils import get_model_type_from_cfg
+
+    model_type = get_model_type_from_cfg(cfg)
+    rows: List[Tuple[str, str]] = []
+
+    def add(label: str, value: str) -> None:
+        rows.append((label, value))
+
+    train_paths = OmegaConf.select(cfg, "data_config.train_labels_path", default=None)
+    if train_paths:
+        for tp in train_paths:
+            add("Training data", _shorten_path(str(tp)))
+    else:
+        add("Training data", "N/A")
+
+    val_paths = OmegaConf.select(cfg, "data_config.val_labels_path", default=None)
+    if val_paths:
+        for vp in val_paths:
+            add("Validation data", _shorten_path(str(vp)))
+
+    # Preprocessing summary
+    pre = OmegaConf.select(cfg, "data_config.preprocessing", default=None)
+    bbox_crop = (
+        model_type in _BBOX_CROP_MODEL_TYPES
+        and pre is not None
+        and OmegaConf.select(pre, "crop_mode", default="fixed") == "bbox"
+    )
+    if pre is not None:
+        scale = OmegaConf.select(pre, "scale", default=1.0)
+        max_h = OmegaConf.select(pre, "max_height", default=None)
+        max_w = OmegaConf.select(pre, "max_width", default=None)
+        crop_size = OmegaConf.select(pre, "crop_size", default=None)
+
+        parts = [f"scale={scale}"]
+        if max_h is not None and max_w is not None:
+            parts.append(f"{max_h}x{max_w}")
+        if crop_size is not None:
+            parts.append(f"crop={crop_size}")
+        elif bbox_crop:
+            # Sized from the training boxes when training starts.
+            parts.append("crop=auto")
+        else:
+            parts.append("no crop")
+        add("Preprocessing", ", ".join(parts))
+    if bbox_crop:
+        add("Crop mode", _format_bbox_crop(pre))
+    if bbox_crop or model_type in ("bbox_centernet", "bbox_ssd", "bbox_detr"):
+        # A detector and its box-scaled instance model must derive training boxes
+        # the same way.
+        source = OmegaConf.select(cfg, "data_config.bbox_source", default="auto")
+        padding = OmegaConf.select(cfg, "data_config.bbox_padding", default=0.0)
+        add("Training boxes", f"bbox_source={source}, bbox_padding={padding}")
+
+    aug = OmegaConf.select(cfg, "data_config.use_augmentations_train", default=False)
+    add("Augmentations", "Enabled" if aug else "Disabled")
+
+    return rows
+
+
+def training_rows(cfg) -> List[Tuple[str, str]]:
+    """Return the ``(label, value)`` rows of the training table for ``cfg``."""
+    from omegaconf import OmegaConf
+
+    rows: List[Tuple[str, str]] = []
+
+    def add(label: str, value: str) -> None:
+        rows.append((label, value))
+
+    opt_name = OmegaConf.select(cfg, "trainer_config.optimizer_name", default="Adam")
+    lr = OmegaConf.select(cfg, "trainer_config.optimizer.lr", default=None)
+    if lr is not None:
+        add("Optimizer", f"{opt_name} (lr={lr})")
+    else:
+        add("Optimizer", str(opt_name))
+
+    max_epochs = OmegaConf.select(cfg, "trainer_config.max_epochs", default=None)
+    if max_epochs is not None:
+        add("Max epochs", str(max_epochs))
+
+    batch_size = OmegaConf.select(
+        cfg, "trainer_config.train_data_loader.batch_size", default=None
+    )
+    if batch_size is not None:
+        add("Batch size", str(batch_size))
+
+    # LR scheduler
+    step_lr = OmegaConf.select(cfg, "trainer_config.lr_scheduler.step_lr", default=None)
+    reduce_lr = OmegaConf.select(
+        cfg, "trainer_config.lr_scheduler.reduce_lr_on_plateau", default=None
+    )
+    from sleap_nn.config.trainer_config import fixed_length_lr_schedule
+
+    fixed = fixed_length_lr_schedule(
+        OmegaConf.select(cfg, "trainer_config.lr_scheduler", default=None)
+    )
+    if fixed is not None:
+        # Chosen before step_lr / reduce_lr_on_plateau (the trainer's priority).
+        add("LR scheduler", fixed)
+    elif step_lr is not None:
+        step_size = OmegaConf.select(step_lr, "step_size", default="?")
+        gamma = OmegaConf.select(step_lr, "gamma", default="?")
+        add("LR scheduler", f"StepLR (step={step_size}, gamma={gamma})")
+    elif reduce_lr is not None:
+        factor = OmegaConf.select(reduce_lr, "factor", default="?")
+        patience = OmegaConf.select(reduce_lr, "patience", default="?")
+        add("LR scheduler", f"ReduceLROnPlateau (factor={factor}, patience={patience})")
+    else:
+        add("LR scheduler", "None")
+
+    # Early stopping
+    es_enabled = OmegaConf.select(
+        cfg, "trainer_config.early_stopping.stop_training_on_plateau", default=False
+    )
+    if es_enabled:
+        patience = OmegaConf.select(
+            cfg, "trainer_config.early_stopping.patience", default="?"
+        )
+        min_delta = OmegaConf.select(
+            cfg, "trainer_config.early_stopping.min_delta", default="?"
+        )
+        add("Early stopping", f"patience={patience}, min_delta={min_delta}")
+    else:
+        add("Early stopping", "Disabled")
+
+    return rows
+
+
+def results_rows(log_stats: dict) -> List[Tuple[str, str]]:
+    """Return the ``(label, value)`` rows of :func:`_load_training_log` stats."""
+    rows: List[Tuple[str, str]] = []
+
+    def add(label: str, value: str) -> None:
+        rows.append((label, value))
+
+    if log_stats["epochs_trained"] is not None:
+        add("Epochs trained", str(log_stats["epochs_trained"]))
+    if log_stats["final_train_loss"] is not None:
+        add("Final train loss", f"{log_stats['final_train_loss']:.6f}")
+    if log_stats["final_val_loss"] is not None:
+        add("Final val loss", f"{log_stats['final_val_loss']:.6f}")
+    if log_stats["best_val_loss"] is not None:
+        add(
+            "Best val loss",
+            f"{log_stats['best_val_loss']:.6f} (epoch {log_stats['best_val_epoch']})",
+        )
+    if log_stats["final_lr"] is not None:
+        add("Final LR", f"{log_stats['final_lr']}")
+
+    return rows
+
+
 def print_model_info(path: str, *, allow_pickle: bool = False) -> None:
     """Display model configuration and evaluation metrics.
 
@@ -272,15 +481,10 @@ def print_model_info(path: str, *, allow_pickle: bool = False) -> None:
         allow_pickle: Allow unpickling legacy ``metrics.*.npz`` files that have
             no ``.json`` sibling. Default: ``False``.
     """
-    from omegaconf import OmegaConf
     from rich.console import Console
     from rich.table import Table
 
-    from sleap_nn.config.utils import (
-        get_backbone_type_from_cfg,
-        get_model_type_from_cfg,
-        load_saved_config,
-    )
+    from sleap_nn.config.utils import load_saved_config
     from sleap_nn.export.utils import load_training_config
 
     console = Console()
@@ -309,49 +513,13 @@ def print_model_info(path: str, *, allow_pickle: bool = False) -> None:
         console.print(f"[red]Error:[/red] {path} is not a model directory or YAML file")
         raise SystemExit(1)
 
-    # Extract model/backbone type
-    model_type = get_model_type_from_cfg(cfg)
-    backbone_type = get_backbone_type_from_cfg(cfg)
-
     # --- Table 1: Model Info ---
     table = Table(title="Model Info", show_header=False)
     table.add_column("Property", style="cyan")
     table.add_column("Value", style="white")
 
-    run_name = OmegaConf.select(cfg, "trainer_config.run_name", default=None)
-    if run_name:
-        table.add_row("Run name", str(run_name))
-
-    description = OmegaConf.select(cfg, "description", default=None)
-    if description:
-        table.add_row("Description", str(description))
-
-    version = OmegaConf.select(cfg, "sleap_nn_version", default=None)
-    if version:
-        table.add_row("sleap-nn version", str(version))
-
-    table.add_row("Model type", _format_model_type(model_type))
-    table.add_row("Backbone", _format_backbone_summary(cfg, backbone_type))
-    table.add_row("Head", _format_head_summary(cfg, model_type))
-
-    total_params = OmegaConf.select(cfg, "model_config.total_params", default=None)
-    table.add_row("Total parameters", _format_param_count(total_params))
-
-    # Skeleton info
-    skeletons = OmegaConf.select(cfg, "data_config.skeletons", default=None)
-    if skeletons and len(skeletons) > 0:
-        skel = skeletons[0]
-        nodes = OmegaConf.select(skel, "nodes", default=[])
-        edges = OmegaConf.select(skel, "edges", default=[])
-        node_names = [n.get("name", n) if hasattr(n, "get") else str(n) for n in nodes]
-        n_nodes, n_edges = len(nodes), len(edges)
-        table.add_row(
-            "Skeleton",
-            f"{n_nodes} {'node' if n_nodes == 1 else 'nodes'}, "
-            f"{n_edges} {'edge' if n_edges == 1 else 'edges'}",
-        )
-        if node_names:
-            table.add_row("Nodes", ", ".join(node_names))
+    for label, value in model_rows(cfg):
+        table.add_row(label, value)
 
     console.print(table)
 
@@ -361,55 +529,8 @@ def print_model_info(path: str, *, allow_pickle: bool = False) -> None:
     data_table.add_column("Property", style="cyan")
     data_table.add_column("Value", style="white")
 
-    train_paths = OmegaConf.select(cfg, "data_config.train_labels_path", default=None)
-    if train_paths:
-        for tp in train_paths:
-            data_table.add_row("Training data", _shorten_path(str(tp)))
-    else:
-        data_table.add_row("Training data", "N/A")
-
-    val_paths = OmegaConf.select(cfg, "data_config.val_labels_path", default=None)
-    if val_paths:
-        for vp in val_paths:
-            data_table.add_row("Validation data", _shorten_path(str(vp)))
-
-    # Preprocessing summary
-    pre = OmegaConf.select(cfg, "data_config.preprocessing", default=None)
-    bbox_crop = (
-        model_type in _BBOX_CROP_MODEL_TYPES
-        and pre is not None
-        and OmegaConf.select(pre, "crop_mode", default="fixed") == "bbox"
-    )
-    if pre is not None:
-        scale = OmegaConf.select(pre, "scale", default=1.0)
-        max_h = OmegaConf.select(pre, "max_height", default=None)
-        max_w = OmegaConf.select(pre, "max_width", default=None)
-        crop_size = OmegaConf.select(pre, "crop_size", default=None)
-
-        parts = [f"scale={scale}"]
-        if max_h is not None and max_w is not None:
-            parts.append(f"{max_h}x{max_w}")
-        if crop_size is not None:
-            parts.append(f"crop={crop_size}")
-        elif bbox_crop:
-            # Sized from the training boxes when training starts.
-            parts.append("crop=auto")
-        else:
-            parts.append("no crop")
-        data_table.add_row("Preprocessing", ", ".join(parts))
-    if bbox_crop:
-        data_table.add_row("Crop mode", _format_bbox_crop(pre))
-    if bbox_crop or model_type in ("bbox_centernet", "bbox_ssd", "bbox_detr"):
-        # A detector and its box-scaled instance model must derive training boxes
-        # the same way.
-        source = OmegaConf.select(cfg, "data_config.bbox_source", default="auto")
-        padding = OmegaConf.select(cfg, "data_config.bbox_padding", default=0.0)
-        data_table.add_row(
-            "Training boxes", f"bbox_source={source}, bbox_padding={padding}"
-        )
-
-    aug = OmegaConf.select(cfg, "data_config.use_augmentations_train", default=False)
-    data_table.add_row("Augmentations", "Enabled" if aug else "Disabled")
+    for label, value in data_rows(cfg):
+        data_table.add_row(label, value)
 
     console.print(data_table)
 
@@ -419,65 +540,8 @@ def print_model_info(path: str, *, allow_pickle: bool = False) -> None:
     train_table.add_column("Property", style="cyan")
     train_table.add_column("Value", style="white")
 
-    opt_name = OmegaConf.select(cfg, "trainer_config.optimizer_name", default="Adam")
-    lr = OmegaConf.select(cfg, "trainer_config.optimizer.lr", default=None)
-    if lr is not None:
-        train_table.add_row("Optimizer", f"{opt_name} (lr={lr})")
-    else:
-        train_table.add_row("Optimizer", str(opt_name))
-
-    max_epochs = OmegaConf.select(cfg, "trainer_config.max_epochs", default=None)
-    if max_epochs is not None:
-        train_table.add_row("Max epochs", str(max_epochs))
-
-    batch_size = OmegaConf.select(
-        cfg, "trainer_config.train_data_loader.batch_size", default=None
-    )
-    if batch_size is not None:
-        train_table.add_row("Batch size", str(batch_size))
-
-    # LR scheduler
-    step_lr = OmegaConf.select(cfg, "trainer_config.lr_scheduler.step_lr", default=None)
-    reduce_lr = OmegaConf.select(
-        cfg, "trainer_config.lr_scheduler.reduce_lr_on_plateau", default=None
-    )
-    from sleap_nn.config.trainer_config import fixed_length_lr_schedule
-
-    fixed = fixed_length_lr_schedule(
-        OmegaConf.select(cfg, "trainer_config.lr_scheduler", default=None)
-    )
-    if fixed is not None:
-        # Chosen before step_lr / reduce_lr_on_plateau (the trainer's priority).
-        train_table.add_row("LR scheduler", fixed)
-    elif step_lr is not None:
-        step_size = OmegaConf.select(step_lr, "step_size", default="?")
-        gamma = OmegaConf.select(step_lr, "gamma", default="?")
-        train_table.add_row("LR scheduler", f"StepLR (step={step_size}, gamma={gamma})")
-    elif reduce_lr is not None:
-        factor = OmegaConf.select(reduce_lr, "factor", default="?")
-        patience = OmegaConf.select(reduce_lr, "patience", default="?")
-        train_table.add_row(
-            "LR scheduler", f"ReduceLROnPlateau (factor={factor}, patience={patience})"
-        )
-    else:
-        train_table.add_row("LR scheduler", "None")
-
-    # Early stopping
-    es_enabled = OmegaConf.select(
-        cfg, "trainer_config.early_stopping.stop_training_on_plateau", default=False
-    )
-    if es_enabled:
-        patience = OmegaConf.select(
-            cfg, "trainer_config.early_stopping.patience", default="?"
-        )
-        min_delta = OmegaConf.select(
-            cfg, "trainer_config.early_stopping.min_delta", default="?"
-        )
-        train_table.add_row(
-            "Early stopping", f"patience={patience}, min_delta={min_delta}"
-        )
-    else:
-        train_table.add_row("Early stopping", "Disabled")
+    for label, value in training_rows(cfg):
+        train_table.add_row(label, value)
 
     console.print(train_table)
 
@@ -493,23 +557,8 @@ def print_model_info(path: str, *, allow_pickle: bool = False) -> None:
         results_table.add_column("Property", style="cyan")
         results_table.add_column("Value", style="white")
 
-        if log_stats["epochs_trained"] is not None:
-            results_table.add_row("Epochs trained", str(log_stats["epochs_trained"]))
-        if log_stats["final_train_loss"] is not None:
-            results_table.add_row(
-                "Final train loss", f"{log_stats['final_train_loss']:.6f}"
-            )
-        if log_stats["final_val_loss"] is not None:
-            results_table.add_row(
-                "Final val loss", f"{log_stats['final_val_loss']:.6f}"
-            )
-        if log_stats["best_val_loss"] is not None:
-            results_table.add_row(
-                "Best val loss",
-                f"{log_stats['best_val_loss']:.6f} (epoch {log_stats['best_val_epoch']})",
-            )
-        if log_stats["final_lr"] is not None:
-            results_table.add_row("Final LR", f"{log_stats['final_lr']}")
+        for label, value in results_rows(log_stats):
+            results_table.add_row(label, value)
 
         console.print(results_table)
 

@@ -1,6 +1,6 @@
 """Keep ``docs/reference/cli.md`` in step with the inference/eval/export CLIs.
 
-Every visible option of ``sleap-nn predict``, ``eval`` and ``export`` must be
+Every visible option of ``sleap-nn predict``, ``eval``, ``export`` and ``share`` must be
 mentioned in the CLI reference, so a new flag cannot ship undocumented.
 """
 
@@ -28,7 +28,7 @@ def _undocumented(command_name: str) -> list:
     return missing
 
 
-@pytest.mark.parametrize("command_name", ["predict", "eval", "export"])
+@pytest.mark.parametrize("command_name", ["predict", "eval", "export", "share"])
 def test_cli_reference_documents_every_option(command_name):
     """Every visible option of the command appears in the CLI reference."""
     assert (
