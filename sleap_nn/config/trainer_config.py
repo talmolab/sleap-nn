@@ -1357,6 +1357,7 @@ class TrainerConfig:
         visualize_preds_during_training: (bool) If set to `True`, sample predictions (keypoints + confidence maps) are saved to `viz` folder in the ckpt dir and in wandb table. *Default*: `False`.
         keep_viz: (bool) If set to `True`, the `viz` folder will be kept after training. If `False`, the `viz` folder will be deleted after training. Only applies when `visualize_preds_during_training` is `True`. *Default*: `False`.
         viz_img_format: (str) Image format for the visualization figures saved to the local `viz` folder, one of `"png"` or `"jpg"`. `"jpg"` produces much smaller files, which helps when training a battery of models on the same dataset (#644). Only applies when `visualize_preds_during_training` is `True`. *Default*: `"png"`.
+        save_preview: (bool) If `True`, cache a small dataset preview in the ckpt dir: one frame (`preview.jpg`) with its ground truth (`preview.gt.json`) and, after post-training evaluation, the model's predictions on it (`preview.pred.json`). *Default*: `True`.
         max_epochs: (int) Maximum number of epochs to run. *Default*: `100`.
         seed: (int) Seed value for the current experiment. This ensures deterministic train/val splits across runs, which is critical for safe checkpoint resume. *Default*: `42`.
         use_wandb: (bool) True to enable wandb logging. *Default*: `False`.
@@ -1426,6 +1427,7 @@ class TrainerConfig:
     visualize_preds_during_training: bool = False
     keep_viz: bool = False
     viz_img_format: str = "png"
+    save_preview: bool = True
     max_epochs: int = 100
     seed: Optional[int] = 42
     use_wandb: bool = False

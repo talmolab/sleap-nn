@@ -1063,6 +1063,8 @@ def run_training(
                         for key, value in summary_metrics.items():
                             wandb.run.summary[key] = value
 
+            trainer._write_preview_predictions()
+
             if prev_matmul_precision is not None:
                 import torch
 
