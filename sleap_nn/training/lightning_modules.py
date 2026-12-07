@@ -168,6 +168,9 @@ def _build_dataset_residual_head(config, model):
     )
 
 
+#: Stride of the confidence maps drawn from a SimCC model's outputs for pictures.
+SIMCC_VIS_STRIDE = 2
+
 #: Prefix of the chain-loss suite's (training-only) weights in a ``state_dict``.
 CHAIN_LOSSES_PREFIX = "chain_losses."
 #: Checkpoint key the chain-loss suite's weights are saved under.
@@ -710,6 +713,26 @@ class LightningModel(L.LightningModule):
             lightning_model.dataset_residual_head = _build_dataset_residual_head(
                 config, lightning_model.model
             )
+            if lightning_model._is_simcc:
+                unsupported = [
+                    f"trainer_config.{name}"
+                    for name, value in (
+                        ("coordinate_losses", lightning_model.coord_losses),
+                        ("chain_losses", lightning_model.chain_losses),
+                        (
+                            "dataset_residual_rank",
+                            lightning_model.dataset_residual_head,
+                        ),
+                    )
+                    if value is not None
+                ]
+                if unsupported:
+                    message = (
+                        f"{unsupported} need confidence maps, which a SimCC model "
+                        "(vit_decoder 'simcc_*') does not have."
+                    )
+                    logger.error(message)
+                    raise ValueError(message)
             lightning_model._dataset_residual_l2 = float(
                 OmegaConf.select(
                     config, "trainer_config.dataset_residual_l2", default=0.0
@@ -1687,14 +1710,7 @@ class LightningModel(L.LightningModule):
         distiller = self.distiller
         if distiller is None:
             return loss
-        if distiller.student_head in outputs:
-            n_nodes = outputs[distiller.student_head].shape[1]
-        elif "SimCCX" in outputs:
-            n_nodes = outputs["SimCCX"].shape[1]
-        else:
-            raise KeyError(
-                f"Neither {distiller.student_head!r} nor 'SimCCX' found in student outputs {list(outputs)}."
-            )
+        n_nodes = outputs[distiller.student_head].shape[1]
         node_weights = self._get_node_weights(batch, n_nodes, X.device)
         terms = distiller.loss_terms(
             X,
@@ -2487,27 +2503,28 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             init_from=init_from,
         )
 
+        cm_cfg = self.head_configs.centered_instance.confmaps
+        self._is_simcc = getattr(self.model, "simcc_head", None) is not None
         # Epoch-end eval decodes like `sleap-nn predict` does by default: DARK,
-        # blurred with the head's training sigma (it used grid peaks before).
+        # blurred with the head's training sigma (it used grid peaks before). A SimCC
+        # model uses this for pictures only, on maps drawn by `_forward_confmaps`
+        # (its sigma is in input pixels).
         self.instance_peaks_inf_layer = FindInstancePeaks(
             torch_model=self._forward_confmaps,
             peak_threshold=0.2,
             return_confmaps=True,
-            output_stride=self.head_configs.centered_instance.confmaps.output_stride,
+            output_stride=SIMCC_VIS_STRIDE if self._is_simcc else cm_cfg.output_stride,
             refinement="dark",
-            dark_blur_sigma=float(self.head_configs.centered_instance.confmaps.sigma),
+            dark_blur_sigma=float(cm_cfg.sigma)
+            / (SIMCC_VIS_STRIDE if self._is_simcc else 1),
         )
 
         self.node_names = self.head_configs.centered_instance.confmaps.part_names
         self._prompt_vis_power = float(
             getattr(self.model.backbone, "prompt_vis_power", 1.0) or 1.0
         )
-        cm_cfg = self.head_configs.centered_instance.confmaps
-        self._is_simcc = getattr(self.model, "simcc_head", None) is not None
         self._simcc_split_ratio = (
-            float(self.model.simcc_spec.split_ratio)
-            if self._is_simcc and getattr(self.model, "simcc_spec", None) is not None
-            else 2.0
+            float(self.model.simcc_spec.split_ratio) if self._is_simcc else 2.0
         )
         self._simcc_sigma_bins = float(cm_cfg.sigma) * self._simcc_split_ratio
         self._probpose_loss_weight = float(
@@ -2729,6 +2746,16 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         """:meth:`forward`'s confidence maps only (for the epoch-end decoder)."""
         out = self.forward(img, prompt=prompt)
         if isinstance(out, dict):
+            if "SimCCX" in out:
+                from sleap_nn.architectures.simcc_head import simcc_confmaps
+
+                return simcc_confmaps(
+                    out["SimCCX"],
+                    out["SimCCY"],
+                    self._simcc_split_ratio,
+                    self._simcc_sigma_bins,
+                    stride=SIMCC_VIS_STRIDE,
+                )
             return out["CenteredInstanceConfmapsHead"]
         return out
 
@@ -2821,6 +2848,24 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         self.log(
             key, value, prog_bar=False, on_step=False, on_epoch=True, sync_dist=True
         )
+
+    def _log_chirality_metrics(self, stage: str, metrics: Dict) -> None:
+        """Log the chirality accuracy, overall and per class.
+
+        A class missing from a batch is logged with weight 0 instead of skipped:
+        with ``sync_dist`` every rank must log the same keys in the same order.
+        """
+        self._log_epoch(f"{stage}/chirality_acc", metrics["chirality_acc"])
+        for cls in ("pos", "neg"):
+            self.log(
+                f"{stage}/chirality_{cls}_acc",
+                torch.nan_to_num(metrics[f"chirality_{cls}_acc"], nan=0.0),
+                prog_bar=False,
+                on_step=False,
+                on_epoch=True,
+                sync_dist=True,
+                batch_size=int(metrics[f"chirality_{cls}_count"]),
+            )
 
     def _probpose_terms(self, outputs, batch, X, y_preds, stage: str, total=None):
         """ProbPose BCE and expected-OKS losses (experimental; logged per epoch).
@@ -2939,11 +2984,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                     pos_weight=getattr(self, "_chirality_pos_weight", 1.0),
                 )
                 self._log_epoch("train/chirality_loss", ch_loss.detach())
-                self._log_epoch("train/chirality_acc", ch_m["chirality_acc"])
-                if torch.isfinite(ch_m["chirality_pos_acc"]):
-                    self._log_epoch("train/chirality_pos_acc", ch_m["chirality_pos_acc"])
-                if torch.isfinite(ch_m["chirality_neg_acc"]):
-                    self._log_epoch("train/chirality_neg_acc", ch_m["chirality_neg_acc"])
+                self._log_chirality_metrics("train", ch_m)
                 if self._chirality_loss_weight > 0.0:
                     total = total + self._chirality_loss_weight * ch_loss
                 else:
@@ -3198,7 +3239,9 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         )
         self._log_epoch(
             "train/simcc_px_err",
-            self._simcc_px_err(outputs["SimCCCoords"], train_batch["instance"], valid_w),
+            self._simcc_px_err(
+                outputs["SimCCCoords"], train_batch["instance"], valid_w
+            ),
         )
         self._accumulate_loss(loss)
 
@@ -3272,11 +3315,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                     pos_weight=getattr(self, "_chirality_pos_weight", 1.0),
                 )
                 self._log_epoch("train/chirality_loss", ch_loss.detach())
-                self._log_epoch("train/chirality_acc", ch_m["chirality_acc"])
-                if torch.isfinite(ch_m["chirality_pos_acc"]):
-                    self._log_epoch("train/chirality_pos_acc", ch_m["chirality_pos_acc"])
-                if torch.isfinite(ch_m["chirality_neg_acc"]):
-                    self._log_epoch("train/chirality_neg_acc", ch_m["chirality_neg_acc"])
+                self._log_chirality_metrics("train", ch_m)
                 if self._chirality_loss_weight > 0.0:
                     total = total + self._chirality_loss_weight * ch_loss
                 else:
@@ -3384,11 +3423,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 ch_vm,
                 pos_weight=getattr(self, "_chirality_pos_weight", 1.0),
             )
-            self._log_epoch("val/chirality_acc", ch_m["chirality_acc"])
-            if torch.isfinite(ch_m["chirality_pos_acc"]):
-                self._log_epoch("val/chirality_pos_acc", ch_m["chirality_pos_acc"])
-            if torch.isfinite(ch_m["chirality_neg_acc"]):
-                self._log_epoch("val/chirality_neg_acc", ch_m["chirality_neg_acc"])
+            self._log_chirality_metrics("val", ch_m)
 
         self.log(
             "val/loss",
@@ -3405,9 +3440,16 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         self._accumulate_per_file_simcc_val_loss(kl_node, valid_w, batch)
 
         if self._collect_val_predictions:
-            bbox_prep_saved = batch["instance_bbox"].clone()
-            coords_np = val_outputs["SimCCCoords"].detach().float().cpu().numpy()
-            scores_np = val_outputs["SimCCPeakVals"].detach().float().cpu().numpy()
+            from sleap_nn.architectures.simcc_head import simcc_peak_scale
+
+            # Scored and thresholded as `CenteredInstanceLayer` does.
+            scores = val_outputs["SimCCPeakVals"].detach().float()
+            scores = (scores * simcc_peak_scale(self._simcc_sigma_bins)).clamp(0.0, 1.0)
+            below = scores < self.instance_peaks_inf_layer.peak_threshold
+            coords = val_outputs["SimCCCoords"].detach().float()
+            coords = coords.masked_fill(below.unsqueeze(-1), float("nan"))
+            coords_np = coords.cpu().numpy()
+            scores_np = scores.masked_fill(below, 0.0).cpu().numpy()
             batch_size = len(batch["frame_idx"])
             for i in range(batch_size):
                 eff = batch["eff_scale"][i].cpu().numpy()
@@ -3415,7 +3457,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 pred_peaks_crop = pred_peaks_crop_prep / eff
                 pred_scores = scores_np[i]
 
-                bbox_prep = bbox_prep_saved[i].squeeze(0).cpu().numpy()
+                bbox_prep = batch["instance_bbox"][i].squeeze(0).cpu().numpy()
                 bbox_top_left_orig = bbox_prep[0] / eff
                 pred_peaks_full = pred_peaks_crop + bbox_top_left_orig
 
@@ -3423,13 +3465,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 gt_crop_orig = gt_crop_prep / eff
                 gt_full_orig = gt_crop_orig + bbox_top_left_orig
 
-                if "crop_affine_inv" in batch:
-                    M_inv = batch["crop_affine_inv"][i].squeeze(0).cpu().numpy()
-                    pred_peaks_full = (
-                        pred_peaks_crop_prep @ M_inv[:, :2].T + M_inv[:, 2]
-                    )
-                    gt_full_orig = gt_crop_prep @ M_inv[:, :2].T + M_inv[:, 2]
-                elif "crop_window" in batch:
+                if "crop_window" in batch:
                     pred_peaks_full = _bbox_crop_points_to_frame(
                         pred_peaks_crop_prep, batch, i
                     )
@@ -3649,11 +3685,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 ch_vm,
                 pos_weight=getattr(self, "_chirality_pos_weight", 1.0),
             )
-            self._log_epoch("val/chirality_acc", ch_m["chirality_acc"])
-            if torch.isfinite(ch_m["chirality_pos_acc"]):
-                self._log_epoch("val/chirality_pos_acc", ch_m["chirality_pos_acc"])
-            if torch.isfinite(ch_m["chirality_neg_acc"]):
-                self._log_epoch("val/chirality_neg_acc", ch_m["chirality_neg_acc"])
+            self._log_chirality_metrics("val", ch_m)
         if coord is not None:
             # Logged only: val/loss stays the confmap loss.
             self._coordinate_term(y_preds, batch, "val")

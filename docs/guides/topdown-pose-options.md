@@ -231,6 +231,10 @@ model_config:
 - `chirality_bilateral_pairs`: explicit `[left, right]` node pairs (by name or
   index into `part_names`) defining the signed cross-product handedness target
   and bilateral channel swap.
+- `chirality_feature_source`: `decoder` (default) or `encoder`. `encoder` reads the
+  last encoder feature map, detached, so the chirality loss trains only the head.
+- `chirality_pos_weight`: BCE weight of the positive class (default `1.0`); raise it
+  when positive-handedness samples are rare.
 - With `chirality_view_factored: true`, training algebraically swaps targets
   (heatmaps, keypoints, `node_weights`, and ProbPose targets/masks) into
   canonical negative-handedness order while supervising `ChiralityHead` on the
@@ -374,14 +378,15 @@ model does worse on are drawn more often.
 [DETR guide](bbox-detr.md#more-training-options-experimental)) also work for
 `centered_instance` models with a pretrained ViT backbone (SPDAdamW works with any
 model whose backbone has a `pretrained` encoder; Gram anchoring needs a timm ViT
-and is limited to `bbox_detr` and `centered_instance`). SPDAdamW projects the
+and is limited to `bbox_detr` and `centered_instance`). SPDAdamW holds back the
 decayed weight matrices of the encoder (the decay halves of its per-depth groups;
-not biases, norms, positional embeddings or tokens) toward their pretrained values.
+not biases, norms, positional embeddings or tokens): when a step moves one further
+from its pretrained value, the increase in distance is cut by `optimizer.spd_lambda`.
 Those anchors are the backbone's snapshot of its loaded pretrained weights, or,
 when the backbone was built without pretrained weights (for example warm-started
 with `init_from`), the pretrained Gram teacher's encoder, matched by parameter name
 and shape (the same model when the teacher is the backbone's own model name). A
-parameter without a matching anchor is not projected; with no anchor at all, or
+parameter without a matching anchor is left alone; with no anchor at all, or
 without `optimizer.weight_decay`, SPDAdamW warns and trains as AdamW.
 
 ## Export

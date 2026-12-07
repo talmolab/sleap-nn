@@ -583,6 +583,11 @@ class Model(nn.Module):
                 in_ch = int(self.backbone.decoder_stride_to_filters[head.output_stride])
                 self._confmap_stride = int(head.output_stride)
                 if simcc_spec is not None:
+                    if getattr(head, "imcorr_head", False):
+                        logger.warning(
+                            "imcorr_head refines confidence-map peaks; ignored with "
+                            "a SimCC vit_decoder."
+                        )
                     tok_stride = int(getattr(self.backbone, "token_stride", 16))
                     feat_hw = simcc_spec.feat_hw(tok_stride)
                     self.simcc_head = SimCC1DHead(
@@ -634,19 +639,24 @@ class Model(nn.Module):
                                 getattr(head, "imcorr_proj_channels", 16) or 16
                             ),
                             window=int(getattr(head, "imcorr_window", 5) or 5),
-                            hidden_dim=int(getattr(head, "imcorr_hidden_dim", 32) or 32),
+                            hidden_dim=int(
+                                getattr(head, "imcorr_hidden_dim", 32) or 32
+                            ),
                             max_offset=float(getattr(head, "imcorr_max_offset", 4.0)),
                             feature_stride=f_stride,
                         )
                 if getattr(head, "chirality_head", False):
                     ch_src = str(
-                        getattr(head, "chirality_feature_source", "decoder") or "decoder"
+                        getattr(head, "chirality_feature_source", "decoder")
+                        or "decoder"
                     )
                     self._chirality_feature_source = ch_src
                     if ch_src == "encoder":
                         enc_ch = getattr(self.backbone, "hidden_size", None)
                         if enc_ch is None:
-                            middle_blocks = getattr(self.backbone, "middle_blocks", None)
+                            middle_blocks = getattr(
+                                self.backbone, "middle_blocks", None
+                            )
                             if middle_blocks:
                                 enc_ch = middle_blocks[-1].filters
                         ch_in_ch = int(enc_ch if enc_ch is not None else in_ch)
@@ -845,6 +855,21 @@ class Model(nn.Module):
                 )
             x = _pad_to_stride_traced(x, int(self.backbone_config.max_stride))
 
+        if (
+            getattr(self, "simcc_head", None) is not None
+            and not torch.jit.is_tracing()
+            and tuple(x.shape[-2:]) != tuple(self.simcc_spec.img_hw)
+        ):
+            # The bins are pixels of a fixed-size crop: another size would decode to
+            # coordinates of the wrong crop.
+            h, w = (int(n) for n in x.shape[-2:])
+            raise ValueError(
+                f"This SimCC model reads {self.simcc_spec.img_hw[0]}x"
+                f"{self.simcc_spec.img_hw[1]} (height x width) crops, got {h}x{w}. "
+                f"Set the crop size to match, or train with vit_decoder "
+                f"'{self.simcc_spec.variant}:{h}x{w}'."
+            )
+
         if self.model_type == "bbox_detr":
             # The whole DETR backbone is the encoder (`encoder_autocast`).
             backbone_outputs = run_encoder(self.backbone, x)
@@ -943,9 +968,7 @@ class Model(nn.Module):
             if getattr(self, "chirality_head", None) is not None:
                 ch_src = getattr(self, "_chirality_feature_source", "decoder")
                 if ch_src == "encoder":
-                    # Detach encoder tokens so the binary view classifier reads
-                    # generalizable Gram-anchored ViT features without distorting
-                    # spatial pose gradients or memorizing training lab backgrounds.
+                    # Detached: the classifier's loss must not shape the encoder.
                     ch_feat = backbone_outputs.get(
                         "last_tap", backbone_outputs["middle_output"]
                     ).detach()
@@ -1001,9 +1024,7 @@ class Model(nn.Module):
         ):
             ch_src = getattr(self, "_chirality_feature_source", "decoder")
             if ch_src == "encoder":
-                # Detach encoder tokens so the binary view classifier reads
-                # generalizable Gram-anchored ViT features without distorting
-                # spatial pose gradients or memorizing training lab backgrounds.
+                # Detached: the classifier's loss must not shape the encoder.
                 feat = backbone_outputs.get(
                     "last_tap", backbone_outputs["middle_output"]
                 ).detach()

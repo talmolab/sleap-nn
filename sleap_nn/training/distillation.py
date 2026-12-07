@@ -205,6 +205,11 @@ def load_teacher_model(path: str) -> Tuple[nn.Module, DictConfig]:
 
 def _confmap_head_index(model: nn.Module) -> int:
     """Index of the model's (first) per-node confidence-map head."""
+    if getattr(getattr(model, "model", model), "simcc_head", None) is not None:
+        raise ValueError(
+            "Distillation compares confidence maps, which a SimCC model (vit_decoder "
+            "'simcc_*') does not have, so it can be neither student nor teacher."
+        )
     for i, head in enumerate(model_head_channels(model)):
         if head["name"].endswith("ConfmapsHead") and head["channel_names"]:
             return i

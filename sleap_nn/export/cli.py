@@ -2328,7 +2328,7 @@ def _load_lightning_model(
     from sleap_nn.checkpoints import load_lightning_module_from_weights
     from sleap_nn.config.utils import backbone_config_for_checkpoint_load
 
-    return load_lightning_module_from_weights(
+    module = load_lightning_module_from_weights(
         lightning_cls,
         ckpt_path,
         model_type=model_type,
@@ -2355,3 +2355,9 @@ def _load_lightning_model(
         amsgrad=cfg.trainer_config.optimizer.amsgrad,
         map_location=device,
     )
+    if getattr(getattr(module, "model", None), "simcc_head", None) is not None:
+        raise click.ClickException(
+            "Exporting SimCC models (vit_decoder 'simcc_*') is not supported yet; "
+            "predict with the checkpoint instead."
+        )
+    return module

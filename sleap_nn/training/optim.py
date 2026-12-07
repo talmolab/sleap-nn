@@ -233,7 +233,9 @@ class SPDAdamW(torch.optim.AdamW):
     ``theta_next = theta' - r * (theta' - theta_0)``,
 
     so ``||theta_next - theta_0|| = d_old + (1 - spd_lambda) * (d_new - d_old)``
-    on outward steps while inward and tangential updates pass through unchanged.
+    on outward steps, while steps that do not move further away pass through
+    unchanged. ``spd_lambda = 1`` therefore never lets the distance grow: an encoder
+    that starts at its anchor stays there.
     Groups without ``spd`` (heads, decoders, biases and norms) get the plain
     AdamW update with their own ``weight_decay``.
 
@@ -302,17 +304,16 @@ class SPDAdamW(torch.optim.AdamW):
 
     @torch.no_grad()
     def step(self, closure=None):
-        """One AdamW step, then the selective projection on ``spd=True`` groups.
+        """One AdamW step, then the selective contraction of ``spd=True`` groups.
 
-        A closure (as Lightning passes) runs first, with gradients enabled, so the
-        projection sees this step's final gradients.
+        A closure (as Lightning passes) runs first, with gradients enabled.
         """
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
 
-        saved: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = []
+        saved: List[Tuple[torch.Tensor, torch.Tensor, float]] = []
         orig_wds: List[Tuple[dict, float]] = []
         for group in self.param_groups:
             if not group.get("spd", False):
@@ -333,7 +334,7 @@ class SPDAdamW(torch.optim.AdamW):
                 elif anchor.device != p.device or anchor.dtype != p.dtype:
                     anchor = anchor.to(device=p.device, dtype=p.dtype)
                     self._anchors[id(p)] = anchor
-                saved.append((p, p.detach().clone(), p.grad.detach(), lam))
+                saved.append((p, p.detach().clone(), lam))
 
         try:
             super().step(closure=None)
@@ -341,11 +342,10 @@ class SPDAdamW(torch.optim.AdamW):
             for group, wd in orig_wds:
                 group["weight_decay"] = wd
 
-        for p, prev, _grad, lam in saved:
+        for p, prev, lam in saved:
             anchor = self._anchors[id(p)]
-            # Selective radial contraction: attenuate only outward radial growth
-            # (d_new > d_old) so ||theta_next - theta_0|| = d_old + (1 - lam) * (d_new - d_old).
-            # Inward and tangential steps pass through unchanged. Branchless on GPU.
+            # Attenuate only growth of the distance to the anchor (see the class
+            # docstring). Branchless, so no host sync per tensor.
             d_old = torch.linalg.vector_norm((prev - anchor).float())
             deviation = p - anchor
             d_new = torch.linalg.vector_norm(deviation.float()).clamp_min(1e-12)

@@ -62,8 +62,7 @@ def test_selective_radial_contraction_outward_only_and_cold_start():
     p_in, q_in = run(g, init_val=2.0, lam=0.5)
     assert torch.allclose(p_in, q_in, atol=1e-6)
 
-    # Cold-start non-freezing regression check: starting right at anchor (p == anchor),
-    # alternating stochastic gradients must NOT collapse encoder movement.
+    # Starting right at the anchor, steady gradients still move the weights.
     p_cold = torch.nn.Parameter(anchor.clone())
     q_cold = torch.nn.Parameter(anchor.clone())
     spd = SPDAdamW(
@@ -77,6 +76,10 @@ def test_selective_radial_contraction_outward_only_and_cold_start():
         _step(spd, [p_cold], [-g])
         _step(ref, [q_cold], [-g])
     assert (p_cold - anchor).norm() > 0.65 * (q_cold - anchor).norm()
+
+    # spd_lambda=1 never lets the distance grow: from the anchor, nothing moves.
+    frozen, _ = run(-g, init_val=0.0, lam=1.0)
+    assert torch.allclose(frozen, anchor, atol=1e-6)
 
 
 def test_spd_lambda_zero_and_validation():

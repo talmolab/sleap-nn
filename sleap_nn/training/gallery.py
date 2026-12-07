@@ -287,7 +287,8 @@ def predict_keypoints(module, images):
 
     layer = module.instance_peaks_inf_layer
     with torch.no_grad():
-        cms = module.forward(images).float()
+        # Only the confidence maps: `forward` may return a dict of head outputs.
+        cms = getattr(module, "_forward_confmaps", module.forward)(images).float()
         decoded = decoded_keypoints(module, cms)
         if decoded is not None:
             # Experimental decoded coordinate loss: the head predicts latent

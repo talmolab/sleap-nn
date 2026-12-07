@@ -22,7 +22,6 @@ Each lives on the layer that owns the role the GT data plays.
 
 from __future__ import annotations
 
-import math
 from typing import Optional
 
 import attrs
@@ -216,6 +215,13 @@ class CenteredInstanceLayer(InferenceLayer):
                 "Use a checkpoint or --network-only export for flip_test."
             )
 
+        net = getattr(getattr(self.backend, "model", None), "model", None)
+        if self.flip_test and getattr(net, "simcc_head", None) is not None:
+            raise ValueError(
+                "flip_test averages confidence maps, which a SimCC model (vit_decoder "
+                "'simcc_*') does not have; turn flip_test off."
+            )
+
         if prompts is None:
             x, info = self.preprocess(crops)
             if not self.flip_test:
@@ -340,7 +346,9 @@ class CenteredInstanceLayer(InferenceLayer):
     # ──────────────────────────────────────────────────────────────────
 
     def _simcc_peak_scale(self) -> float:
-        """Gaussian normalization ``sqrt(2*pi)*sigma_bins`` mapping SimCC 1D softmax peaks to ``[0, 1]``."""
+        """Factor mapping SimCC softmax peaks to ``[0, 1]`` (`simcc_peak_scale`)."""
+        from sleap_nn.architectures.simcc_head import simcc_peak_scale
+
         m = getattr(self.backend, "model", None)
         sigma_bins = getattr(m, "_simcc_sigma_bins", None)
         if sigma_bins is None:
@@ -349,7 +357,7 @@ class CenteredInstanceLayer(InferenceLayer):
             split_ratio = float(getattr(spec, "split_ratio", 2.0) or 2.0)
             sigma = float(self.postprocess_config.dark_blur_sigma or 3.0)
             sigma_bins = sigma * split_ratio
-        return math.sqrt(2.0 * math.pi) * max(float(sigma_bins), 1e-4)
+        return simcc_peak_scale(sigma_bins)
 
     def postprocess(self, raw_out: dict, info: PreprocInfo) -> Outputs:
         """Decode confmaps (or refined-peaks export outputs) → keypoints.

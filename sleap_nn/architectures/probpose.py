@@ -478,8 +478,10 @@ def compute_chirality_loss(
             (e.g. ventral/bottom-view) examples. Default ``1.0``.
 
     Returns:
-        ``(loss, metrics)`` with detached ``chirality_acc``,
-        ``chirality_pos_acc``, and ``chirality_neg_acc``.
+        ``(loss, metrics)`` with detached ``chirality_acc``, and the accuracy and
+        sample count of each class (``chirality_pos_acc`` / ``chirality_pos_count``,
+        ``chirality_neg_acc`` / ``chirality_neg_count``). The accuracy of a class
+        with no samples is NaN.
     """
     device = logits.device
     with torch.autocast(device_type=device.type, enabled=False):
@@ -488,10 +490,14 @@ def compute_chirality_loss(
         vm = valid_mask.to(device=device, dtype=torch.bool).reshape(-1)
         if not bool(vm.any()):
             z = lg.sum() * 0.0
+            nan = torch.tensor(float("nan"), device=device)
+            none = torch.tensor(0.0, device=device)
             return z, {
                 "chirality_acc": z.detach(),
-                "chirality_pos_acc": z.detach(),
-                "chirality_neg_acc": z.detach(),
+                "chirality_pos_acc": nan,
+                "chirality_neg_acc": nan,
+                "chirality_pos_count": none,
+                "chirality_neg_count": none,
             }
         pw = torch.tensor(float(pos_weight), device=device, dtype=torch.float32)
         bce = F.binary_cross_entropy_with_logits(
@@ -504,24 +510,18 @@ def compute_chirality_loss(
         with torch.no_grad():
             pred = (lg >= 0.0).float()
             acc = ((pred == tg).float() * wf).sum() / wf.sum().clamp_min(1.0)
-            pos_m = vm & (tg > 0.5)
-            neg_m = vm & (tg <= 0.5)
-            pos_acc = (
-                ((pred == tg).float() * pos_m.float()).sum()
-                / pos_m.float().sum().clamp_min(1.0)
-                if bool(pos_m.any())
-                else torch.tensor(float("nan"), device=device)
-            )
-            neg_acc = (
-                ((pred == tg).float() * neg_m.float()).sum()
-                / neg_m.float().sum().clamp_min(1.0)
-                if bool(neg_m.any())
-                else torch.tensor(float("nan"), device=device)
-            )
+            correct = (pred == tg).float()
+            pos_w = (vm & (tg > 0.5)).float()
+            neg_w = (vm & (tg <= 0.5)).float()
+            # 0 / 0 = NaN for a class with no samples.
+            pos_acc = (correct * pos_w).sum() / pos_w.sum()
+            neg_acc = (correct * neg_w).sum() / neg_w.sum()
         return loss, {
             "chirality_acc": acc,
             "chirality_pos_acc": pos_acc,
             "chirality_neg_acc": neg_acc,
+            "chirality_pos_count": pos_w.sum(),
+            "chirality_neg_count": neg_w.sum(),
         }
 
 

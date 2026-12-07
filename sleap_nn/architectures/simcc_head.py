@@ -17,23 +17,21 @@ InstanceNorm ops after export folding:
 - :class:`ProbPoseSimCCHead`: per-keypoint ``(in_crop, visible, oob)`` logits and
   optional crop-level ``ProbPoseEOKS`` logit directly from SimCC 1D marginals and
   shared neck features (using native ``nn.LayerNorm``).
-- :class:`AlgebraicChiralitySwap`: exact 0-error bilateral channel permutation
-  across SimCC X/Y logits, decoded coordinates, peak scores, and ProbPose logits.
-- Supervision & distillation helpers: masked 1D Gaussian KL-divergence loss, OHKM,
-  SimCC EOKS loss, and cross-paradigm 2D-heatmap teacher -> SimCC-1D student KD.
+- Supervision helpers: masked 1D Gaussian KL-divergence loss, OHKM and SimCC EOKS
+  loss; :func:`simcc_confmaps` draws the marginals as 2D confidence maps.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
-from typing import Dict, Optional, Sequence, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sleap_nn.architectures.probpose import window_soft_argmax_static
 from sleap_nn.architectures.vit_neck import fold_all_conv_bn_for_export
 
 SIMCC_VARIANTS: Tuple[str, ...] = ("simcc_a", "simcc_b")
@@ -63,17 +61,21 @@ class SimCCSpec:
 
     @property
     def expected_output_stride(self) -> int:
+        """Output stride of the variant's neck (the head's ``output_stride``)."""
         return 8 if self.variant == "simcc_b" else 16
 
     @property
     def num_bins_x(self) -> int:
+        """Number of x bins."""
         return int(round(self.img_hw[1] * float(self.split_ratio)))
 
     @property
     def num_bins_y(self) -> int:
+        """Number of y bins."""
         return int(round(self.img_hw[0] * float(self.split_ratio)))
 
     def feat_hw(self, token_stride: int = 16) -> Tuple[int, int]:
+        """``(H, W)`` of the neck's feature map for an ``img_hw`` crop."""
         h, w = int(self.img_hw[0]), int(self.img_hw[1])
         gh, gw = h // int(token_stride), w // int(token_stride)
         if self.variant == "simcc_b":
@@ -173,6 +175,7 @@ class SimCCStride16Neck(nn.Module):
     """Pure token-space 1x1 projection + GELU neck at stride 16 (zero 2D deconvs)."""
 
     def __init__(self, in_channels: int = 768, out_channels: int = 256) -> None:
+        """Initialize the layers."""
         super().__init__()
         self.in_channels = int(in_channels)
         self.out_channels = int(out_channels)
@@ -183,11 +186,13 @@ class SimCCStride16Neck(nn.Module):
         )
 
     def fuse_bn_for_export(self) -> int:
+        """Fold foldable BatchNorms into their convs; returns how many were folded."""
         return 0
 
     def forward(
         self, token_map: torch.Tensor, norm_image: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
+        """Map tokens ``(B, D, h, w)`` to ``(B, C, h, w)``."""
         del norm_image
         return self.shared_proj(token_map)
 
@@ -207,6 +212,7 @@ class Stride8DetailStem(nn.Module):
         out_channels: int = 256,
         anchor_gamma_init: float = -3.0,
     ) -> None:
+        """Initialize the layers."""
         super().__init__()
         self.in_channels = int(in_channels)
         self.mid_channels = int(mid_channels)
@@ -215,7 +221,9 @@ class Stride8DetailStem(nn.Module):
         c1 = max(16, self.mid_channels // 2)
         c2 = self.mid_channels
         self.stem = nn.Sequential(
-            nn.Conv2d(self.in_channels, c1, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.Conv2d(
+                self.in_channels, c1, kernel_size=3, stride=2, padding=1, bias=False
+            ),
             nn.BatchNorm2d(c1),
             nn.ReLU(inplace=True),
             nn.Conv2d(c1, c2, kernel_size=3, stride=2, padding=1, bias=False),
@@ -236,9 +244,13 @@ class Stride8DetailStem(nn.Module):
             self.anchor_gamma.fill_(self.anchor_gamma_init)
 
     def fuse_bn_for_export(self) -> int:
+        """Fold foldable BatchNorms into their convs; returns how many were folded."""
         return int(fold_all_conv_bn_for_export(self))
 
-    def forward(self, norm_image: torch.Tensor, feat_s8_vit: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, norm_image: torch.Tensor, feat_s8_vit: torch.Tensor
+    ) -> torch.Tensor:
+        """Blend the image stem into the stride-8 ViT features."""
         d_s8 = self.proj(self.stem(norm_image))
         if d_s8.shape[-2:] != feat_s8_vit.shape[-2:]:
             d_s8 = F.interpolate(
@@ -259,6 +271,7 @@ class SimCCStride8Neck(nn.Module):
         detail_channels: int = 64,
         upsample_mode: str = "bilinear",
     ) -> None:
+        """Initialize the layers."""
         super().__init__()
         self.in_channels = int(in_channels)
         self.out_channels = int(out_channels)
@@ -267,13 +280,17 @@ class SimCCStride8Neck(nn.Module):
 
         if self.upsample_mode == "pixelshuffle":
             self.token_up = nn.Sequential(
-                nn.Conv2d(self.in_channels, self.out_channels * 4, kernel_size=1, bias=True),
+                nn.Conv2d(
+                    self.in_channels, self.out_channels * 4, kernel_size=1, bias=True
+                ),
                 nn.PixelShuffle(2),
                 nn.GELU(),
             )
         elif self.upsample_mode == "bilinear":
             self.token_up = nn.Sequential(
-                nn.Conv2d(self.in_channels, self.out_channels, kernel_size=1, bias=True),
+                nn.Conv2d(
+                    self.in_channels, self.out_channels, kernel_size=1, bias=True
+                ),
                 nn.GELU(),
             )
         else:
@@ -288,14 +305,17 @@ class SimCCStride8Neck(nn.Module):
         )
 
     def reset_identity_init(self) -> None:
+        """Restore the stem gate init after a global weight init."""
         self.detail_stem.reset_zero_init()
 
     def fuse_bn_for_export(self) -> int:
+        """Fold foldable BatchNorms into their convs; returns how many were folded."""
         return self.detail_stem.fuse_bn_for_export()
 
     def forward(
         self, token_map: torch.Tensor, norm_image: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
+        """Map tokens ``(B, D, h, w)`` to ``(B, C, 2h, 2w)``."""
         feat = self.token_up(token_map)
         if self.upsample_mode != "pixelshuffle":
             feat = F.interpolate(
@@ -307,7 +327,7 @@ class SimCCStride8Neck(nn.Module):
 
 
 # ==============================================================================
-# 2. SIMCC-1D HEAD, STATIC SOFT-ARGMAX DECODE, PROBPOSE-SIMCC & ALGEBRAIC SWAP
+# 2. SIMCC-1D HEAD, STATIC SOFT-ARGMAX DECODE, PROBPOSE-SIMCC
 # ==============================================================================
 
 
@@ -328,6 +348,7 @@ class SimCC1DHead(nn.Module):
         kp_channels: int = 16,
         split_ratio: float = 2.0,
     ) -> None:
+        """Initialize the layers."""
         super().__init__()
         self.in_channels = int(in_channels)
         self.num_nodes = int(num_nodes)
@@ -348,6 +369,7 @@ class SimCC1DHead(nn.Module):
         self.fc_y = nn.Linear(2 * self.kp_channels * self.feat_h, self.ly, bias=True)
 
     def forward(self, feat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return x logits ``(B, K, Lx)`` and y logits ``(B, K, Ly)``."""
         if (
             not torch.onnx.is_in_onnx_export()
             and not torch.jit.is_tracing()
@@ -381,6 +403,7 @@ class SimCCDecodeStatic(nn.Module):
         split_ratio: float = 2.0,
         temp: float = 1.0,
     ) -> None:
+        """Initialize the layers."""
         super().__init__()
         self.img_h = int(img_hw[0])
         self.img_w = int(img_hw[1])
@@ -406,6 +429,7 @@ class SimCCDecodeStatic(nn.Module):
     def forward(
         self, simcc_x: torch.Tensor, simcc_y: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return crop-pixel coordinates, peak values and both marginals."""
         if self.temp != 1.0:
             prob_x = F.softmax(simcc_x / self.temp, dim=-1)
             prob_y = F.softmax(simcc_y / self.temp, dim=-1)
@@ -419,6 +443,35 @@ class SimCCDecodeStatic(nn.Module):
         coords_xy = torch.stack([pred_x, pred_y], dim=-1)  # (B, K, 2)
         peak_vals = 0.5 * (prob_x.amax(dim=-1) + prob_y.amax(dim=-1))  # (B, K)
         return coords_xy, peak_vals, prob_x, prob_y
+
+
+def simcc_peak_scale(sigma_bins: float) -> float:
+    """Factor mapping the softmax peak of the training Gaussian to 1."""
+    return math.sqrt(2.0 * math.pi) * max(float(sigma_bins), 1e-4)
+
+
+def simcc_confmaps(
+    simcc_x: torch.Tensor,
+    simcc_y: torch.Tensor,
+    split_ratio: float,
+    sigma_bins: float,
+    stride: int = 2,
+) -> torch.Tensor:
+    """Draw SimCC logits as ``(B, K, H / stride, W / stride)`` confidence maps.
+
+    The product of the two marginals, scaled so that marginals matching the
+    training Gaussian give a 2D Gaussian with peak 1. For visualization: decode
+    coordinates with :class:`SimCCDecodeStatic`.
+    """
+
+    def marginal(logits: torch.Tensor) -> torch.Tensor:
+        prob = F.softmax(logits.float(), dim=-1) * simcc_peak_scale(sigma_bins)
+        n_bins = logits.shape[-1]
+        step = float(split_ratio) * stride
+        idx = torch.arange(math.ceil(n_bins / step), device=logits.device) * step
+        return prob[..., idx.round().long().clamp_max(n_bins - 1)]
+
+    return marginal(simcc_y).unsqueeze(-1) * marginal(simcc_x).unsqueeze(-2)
 
 
 class ProbPoseSimCCHead(nn.Module):
@@ -441,6 +494,7 @@ class ProbPoseSimCCHead(nn.Module):
         hidden_dim: int = 64,
         predict_eoks: bool = True,
     ) -> None:
+        """Initialize the layers."""
         super().__init__()
         self.in_channels = int(in_channels)
         self.num_nodes = int(num_nodes)
@@ -498,6 +552,7 @@ class ProbPoseSimCCHead(nn.Module):
         prob_y: torch.Tensor,
         coords_xy: torch.Tensor,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """Return ``(B, K, 3)`` logits, with ``(B, 1)`` EOKS logits if enabled."""
         if (
             not torch.onnx.is_in_onnx_export()
             and not torch.jit.is_tracing()
@@ -549,11 +604,15 @@ class ProbPoseSimCCHead(nn.Module):
         peak_radial = torch.sqrt(nx * nx + ny * ny + 1e-4)
         stats = torch.stack(
             [peak_prob, peak_logit, border_max, peak_radial], dim=-1
-        ).to(dtype=f_attn.dtype)  # (B, K, 4)
+        ).to(
+            dtype=f_attn.dtype
+        )  # (B, K, 4)
 
         # 4. Per-node ProbPose logits: (B, K, 3) -> [in_crop, visible, oob]
-        e_node = self.node_embed.to(dtype=f_attn.dtype).unsqueeze(0).expand(
-            feat.shape[0], -1, -1
+        e_node = (
+            self.node_embed.to(dtype=f_attn.dtype)
+            .unsqueeze(0)
+            .expand(feat.shape[0], -1, -1)
         )
         probpose_logits = self.mlp(
             torch.cat([f_attn, z_glob, stats, e_node], dim=-1)
@@ -581,103 +640,8 @@ class ProbPoseSimCCHead(nn.Module):
         return probpose_logits, eoks_logit
 
 
-class AlgebraicChiralitySwap(nn.Module):
-    """Exact 0-error bilateral channel swap for SimCC logits, coords, peaks & ProbPose.
-
-    Pure static-shape ONNX opset-17 (``Gather`` + ``Where``) with zero error
-    under ``"positive"``, ``"negative"``, ``"auto"``, or per-sample tensor priors.
-    """
-
-    def __init__(self, flip_idx: Sequence[int]) -> None:
-        super().__init__()
-        self.register_buffer(
-            "flip_idx",
-            torch.as_tensor(list(flip_idx), dtype=torch.long),
-            persistent=False,
-        )
-
-    def resolve_swap_mask(
-        self,
-        chirality_logit: Optional[torch.Tensor],
-        batch_size: int,
-        device: torch.device,
-        chirality_prior: Optional[Union[str, torch.Tensor]] = "auto",
-    ) -> Tuple[Optional[str], Optional[torch.Tensor]]:
-        """Resolve ``(fast_mode, per_sample_bool_mask)``.
-
-        ``fast_mode`` is ``"keep"`` (exact no-op), ``"swap"`` (unconditional
-        permutation), or ``None`` (use per-sample ``swap_mask``).
-        """
-        if isinstance(chirality_prior, str):
-            mode = chirality_prior.strip().lower()
-            if mode == "negative":
-                return "keep", None
-            if mode == "positive":
-                return "swap", None
-            if mode == "auto":
-                if chirality_logit is None:
-                    return "keep", None
-                return None, chirality_logit.reshape(batch_size) > 0.0
-            raise ValueError(
-                f"chirality_prior must be 'auto', 'positive', 'negative', or a Tensor; got {chirality_prior!r}."
-            )
-        if chirality_prior is None:
-            if chirality_logit is None:
-                return "keep", None
-            return None, chirality_logit.reshape(batch_size) > 0.0
-
-        cp = chirality_prior.to(device=device).reshape(batch_size)
-        auto = (
-            chirality_logit.reshape(batch_size) > 0.0
-            if chirality_logit is not None
-            else torch.zeros((batch_size,), dtype=torch.bool, device=device)
-        )
-        mask = torch.where(
-            cp > 0.0,
-            torch.ones_like(auto),
-            torch.where(cp < 0.0, torch.zeros_like(auto), auto),
-        )
-        return None, mask
-
-    def swap_tensor(
-        self,
-        tensor: torch.Tensor,
-        *,
-        fast_mode: Optional[str],
-        swap_mask: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        if fast_mode == "keep":
-            return tensor
-        idx = self.flip_idx.to(device=tensor.device)
-        if tensor.ndim < 2 or tensor.shape[1] != idx.numel():
-            return tensor
-        swapped = torch.index_select(tensor, dim=1, index=idx)
-        if fast_mode == "swap":
-            return swapped
-        assert swap_mask is not None
-        m = swap_mask.view(-1, *([1] * (tensor.ndim - 1)))
-        return torch.where(m, swapped, tensor)
-
-    def forward(
-        self,
-        tensors: Sequence[torch.Tensor],
-        chirality_logit: Optional[torch.Tensor],
-        chirality_prior: Optional[Union[str, torch.Tensor]] = "auto",
-    ) -> Tuple[torch.Tensor, ...]:
-        if not tensors:
-            return ()
-        ref = tensors[0]
-        fast_mode, swap_mask = self.resolve_swap_mask(
-            chirality_logit, ref.shape[0], ref.device, chirality_prior=chirality_prior
-        )
-        return tuple(
-            self.swap_tensor(t, fast_mode=fast_mode, swap_mask=swap_mask)
-            for t in tensors
-        )
-
-
 # ==============================================================================
-# 3. SIMCC-1D TARGETS, MASKED KL-DIV LOSS, OHKM, EOKS & 2D-TEACHER KD
+# 3. SIMCC-1D TARGETS, MASKED KL-DIV LOSS, OHKM & EOKS
 # ==============================================================================
 
 
@@ -816,7 +780,7 @@ def compute_simcc_ohkm_loss(
     n_active = int(sorted_vals.numel())
     n_hard = int((sorted_vals >= float(hard_to_easy_ratio) * easiest).sum().item())
     n_hard = max(n_hard, min(int(min_hard_keypoints), n_active))
-    if max_hard_keypoints is not None:
+    if max_hard_keypoints is not None and int(max_hard_keypoints) >= 0:
         n_hard = min(n_hard, int(max_hard_keypoints))
     if n_hard <= 0:
         return kl.sum() * 0.0
@@ -873,115 +837,9 @@ def compute_simcc_eoks_loss(
             gt_eoks = (oks_k * vis.float()).sum(dim=1) / n_vis.float().clamp_min(1.0)
 
         pred_eoks = torch.sigmoid(eoks_logits.float().reshape(B))
-        loss = F.smooth_l1_loss(
-            pred_eoks[sample_ok], gt_eoks[sample_ok], beta=0.05
-        )
+        loss = F.smooth_l1_loss(pred_eoks[sample_ok], gt_eoks[sample_ok], beta=0.05)
         mae = (pred_eoks[sample_ok] - gt_eoks[sample_ok]).abs().mean().detach()
-        return loss, {"eoks_mae": mae, "eoks_gt_mean": gt_eoks[sample_ok].mean().detach()}
-
-
-@torch.no_grad()
-def extract_teacher_subpixel_coords(
-    teacher_outputs: Dict[str, torch.Tensor],
-    teacher_head: str,
-    teacher_idx: Sequence[int],
-    teacher_img_hw: Tuple[int, int],
-    student_img_hw: Tuple[int, int],
-    teacher_output_stride: int = 4,
-    *,
-    min_peak_conf: float = 0.15,
-    min_in_crop_prob: float = 0.20,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Extract teacher sub-pixel ``(x, y)`` in student crop pixels + confidence mask.
-
-    Supports both 2D confidence-map teachers (preferring ``ImCorrCoords`` when
-    available, else static 5x5 windowed soft-argmax on ``teacher_head``) and
-    SimCC teachers (``SimCCCoords``).
-
-    Maps pixel-center coordinates across arbitrary resolutions/aspect ratios
-    with zero half-pixel bias via:
-      ``x_s = (x_t + 0.5) * (W_s / W_t) - 0.5``
-      ``y_s = (y_t + 0.5) * (H_s / H_t) - 0.5``
-
-    Weights each node by teacher ``ProbPoseHead`` presence (``p_in_crop`` &
-    ``p_vis``) and peak confidence so buried/OOB/absent keypoints do not distill
-    spurious noise into the SimCC-1D student.
-    """
-    t_idx = list(teacher_idx)
-    ht, wt = float(teacher_img_hw[0]), float(teacher_img_hw[1])
-    hs, ws = float(student_img_hw[0]), float(student_img_hw[1])
-
-    if "SimCCCoords" in teacher_outputs:
-        coords_t = teacher_outputs["SimCCCoords"][:, t_idx].float()
-        t_peak = (
-            teacher_outputs["SimCCPeakVals"][:, t_idx].float()
-            if "SimCCPeakVals" in teacher_outputs
-            else torch.ones_like(coords_t[..., 0])
-        )
-    else:
-        t_cm = teacher_outputs[teacher_head][:, t_idx].float()
-        t_peak = t_cm.flatten(2).amax(dim=-1)  # (B, K_shared)
-        if "ImCorrCoords" in teacher_outputs:
-            coords_t = teacher_outputs["ImCorrCoords"][:, t_idx].float()
-        else:
-            coords_t = window_soft_argmax_static(
-                t_cm, output_stride=int(teacher_output_stride), window=5, beta=8.0
-            ).float()
-
-    # Zero-bias pixel-center coordinate mapping from teacher crop -> student crop
-    sx = (coords_t[..., 0] + 0.5) * (ws / max(wt, 1.0)) - 0.5
-    sy = (coords_t[..., 1] + 0.5) * (hs / max(ht, 1.0)) - 0.5
-    coords_s = torch.stack([sx, sy], dim=-1)  # (B, K_shared, 2)
-
-    in_bounds = (
-        torch.isfinite(coords_s).all(dim=-1)
-        & (sx >= 0.0)
-        & (sx < ws)
-        & (sy >= 0.0)
-        & (sy < hs)
-    )
-    peak_ok = t_peak >= float(min_peak_conf)
-
-    if "ProbPoseHead" in teacher_outputs:
-        t_pp = torch.sigmoid(teacher_outputs["ProbPoseHead"][:, t_idx].float())
-        p_in = t_pp[..., 0]
-        p_vis = t_pp[..., 1]
-        in_ok = p_in >= float(min_in_crop_prob)
-        # Visible in-crop keypoints get full weight (~1.0); occluded-but-in-crop
-        # keypoints keep gentle guidance; OOB/buried/absent keypoints are masked out.
-        conf = p_in * (0.25 + 0.75 * p_vis)
-        conf = torch.where(in_bounds & in_ok & peak_ok, conf, torch.zeros_like(conf))
-    else:
-        conf = t_peak.clamp(0.0, 1.0)
-        conf = torch.where(in_bounds & peak_ok, conf, torch.zeros_like(conf))
-
-    return coords_s, conf
-
-
-def compute_simcc_teacher_kd_loss(
-    simcc_x: torch.Tensor,
-    simcc_y: torch.Tensor,
-    teacher_xy_student: torch.Tensor,
-    teacher_conf: torch.Tensor,
-    img_hw: Tuple[int, int],
-    node_weights: Optional[torch.Tensor] = None,
-    *,
-    split_ratio: float = 2.0,
-    sigma_bins: float = 6.0,
-) -> torch.Tensor:
-    """Confidence-weighted SimCC-1D KL-divergence distillation loss from teacher coords."""
-    tx, ty = make_simcc_gaussian_targets(
-        teacher_xy_student,
-        img_hw=img_hw,
-        split_ratio=split_ratio,
-        sigma_bins=sigma_bins,
-    )
-    kl_node = _kl_1d_per_node(simcc_x, simcc_y, tx, ty)  # (B, K_shared)
-    w = teacher_conf.detach().to(device=simcc_x.device, dtype=torch.float32).clamp_min(0.0)
-    if node_weights is not None:
-        nw = node_weights.to(device=simcc_x.device, dtype=torch.float32)
-        w = w * nw.clamp_min(0.0)
-    denom = w.sum()
-    if bool((denom > 0.0).item()) if not torch.jit.is_tracing() else True:
-        return (kl_node * w).sum() / denom.clamp_min(1.0)
-    return (simcc_x.float().sum() + simcc_y.float().sum()) * 0.0
+        return loss, {
+            "eoks_mae": mae,
+            "eoks_gt_mean": gt_eoks[sample_ok].mean().detach(),
+        }

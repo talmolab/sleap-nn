@@ -413,6 +413,16 @@ memory, because it upsamples 768-channel maps. Both decode to a single
 
 with the head's `output_stride: 4`.
 
+**SimCC head (experimental).** For `centered_instance` models, `vit_decoder:
+simcc_a:HxW` or `simcc_b:HxW` (for example `simcc_b:320x192`) replaces the confidence
+maps with two 1D classifications per keypoint, over x and y bins half a pixel wide
+([SimCC](https://arxiv.org/abs/2107.03332)). `simcc_a` reads the token grid
+(`output_stride: 16`); `simcc_b` adds a stride-8 image stem (`output_stride: 8`).
+`HxW` (default `320x192`) must be the model's crop size, and the encoder's token
+stride must be 16. `sigma` is the target Gaussian's width in input pixels. Export,
+distillation, node filters, flip test, `coordinate_losses`, `chain_losses` and
+`dataset_residual_rank` are not supported.
+
 **Pixel-shuffle decoder.** `vit_decoder: pixshuf_s4` takes the last tap from
 stride 16 to stride 4 with no transposed convolutions and no normalization, which
 keeps TensorRT engines small and fast:
