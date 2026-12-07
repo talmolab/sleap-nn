@@ -361,3 +361,48 @@ def test_preview_not_written(config, tmp_path, monkeypatch, case):
     (run_dir / "labels_gt.val.0.slp").rename(run_dir / "labels_pr.val.0.slp")
     trainer._write_preview_predictions()
     assert not list(run_dir.glob("preview*"))
+
+
+@pytest.mark.parametrize(
+    "dtype, top, shape",
+    [
+        ("uint8", 255, (60, 80)),
+        ("uint16", 4095, (60, 80, 1)),
+        ("float32", 1.0, (60, 80, 3)),
+    ],
+)
+def test_encode_jpeg_image_types(dtype, top, shape):
+    """Grayscale, 16-bit and float frames: bright stays bright, dark stays dark."""
+    image = np.zeros(shape, dtype)
+    image[:, 40:] = top
+    data, size = preview_mod._encode_jpeg(image)
+    assert size == (80, 60)
+    decoded = cv2.imdecode(np.frombuffer(data, "uint8"), cv2.IMREAD_GRAYSCALE)
+    assert decoded.shape == (60, 80)
+    assert decoded[:, :30].mean() < 10 and decoded[:, 50:].mean() > 245
+
+
+def test_predictions_of_another_frame_or_video_layout(video, out, skeleton, tmp_path):
+    labels = _labels(video, instances=[[], [_pose(skeleton)], []])
+    preview = write_preview([], [labels], out, _cfg(), "single_instance")
+    assert preview.frame.frame_idx == 1
+    pred = sio.PredictedInstance.from_numpy(
+        np.full((3, 2), 10.0), skeleton=skeleton, score=0.5
+    )
+    path = (out / "labels_pr.val.0.slp").as_posix()
+
+    # The predictions don't have the preview's frame.
+    only_frame_0 = sio.LabeledFrame(video, 0, instances=[pred])
+    sio.Labels(videos=[video], labeled_frames=[only_frame_0]).save(path)
+    assert not write_preview_predictions(preview, out, "single_instance")
+    assert not (out / "preview.pred.json").exists()
+
+    # The predictions list one more video, so videos are matched, not counted.
+    extra = tmp_path / "extra.png"
+    cv2.imwrite(extra.as_posix(), np.zeros((8, 8, 3), "uint8"))
+    predicted = _labels(video, instances=[[], [pred], []])
+    predicted.videos.insert(0, sio.Video.from_filename([extra.as_posix()]))
+    predicted.save(path)
+    assert write_preview_predictions(preview, out, "single_instance")
+    (doc,) = _check_files(out, NAMES)[1:]
+    assert len(doc["instances"]) == 1 and doc["instances"][0]["score"] == 0.5
