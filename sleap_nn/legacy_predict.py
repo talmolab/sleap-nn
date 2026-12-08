@@ -18,6 +18,7 @@ from sleap_nn.tracking.tracker import (
 )
 from sleap_nn.config.model_config import BBOX_MODEL_TYPES
 from sleap_nn.system_info import get_startup_info_string
+from sleap_nn.inference.utils import frame_list
 from sleap_nn.inference.provenance import (
     build_inference_provenance,
     build_tracking_only_provenance,
@@ -28,25 +29,6 @@ from pathlib import Path
 from datetime import datetime
 from time import time
 import torch
-
-
-def frame_list(frame_str: str) -> Optional[List[int]]:
-    """Converts 'n-m' string to list of ints.
-
-    Args:
-        frame_str: string representing range
-
-    Returns:
-        List of ints, or None if string does not represent valid range.
-    """
-    # Handle ranges of frames. Must be of the form "1-200" (or "1,-200")
-    if "-" in frame_str:
-        min_max = frame_str.split("-")
-        min_frame = int(min_max[0].rstrip(","))
-        max_frame = int(min_max[1])
-        return list(range(min_frame, max_frame + 1))
-
-    return [int(x) for x in frame_str.split(",")] if len(frame_str) else None
 
 
 def run_inference(

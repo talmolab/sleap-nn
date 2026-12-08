@@ -351,6 +351,12 @@ otherwise.
 
 ## Between 0.4 pre-releases
 
+- **Top-down `Outputs` after a box detector are only as wide as each batch needs.** Up
+  to 0.4.0a3, without `max_instances`, their instance dimension was always 100. Who:
+  Python code that joins `predict(make_labels=False)` batches along the frames. The
+  old width: `trim_instances=False` (`--no-trim_instances`), or set `max_instances`.
+  Predictions do not change. See
+  [The instance dimension](inference-api.md#the-instance-dimension).
 - **`SPDAdamW` (experimental) follows the paper from 0.4.0a3.** Selective Projection
   Decay pulls an encoder weight matrix back toward its pretrained value only when its
   gradient points back there. 0.4.0a2 had that condition but sized the pull by the

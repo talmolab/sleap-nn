@@ -57,18 +57,6 @@ from sleap_nn.inference.segmentation import (
     SemanticSegmentationInferenceModel,
 )
 from sleap_nn.inference.embedding import EmbeddingInferenceModel
-from sleap_nn.training.lightning_modules import (
-    BottomUpLightningModule,
-    BottomUpMultiClassLightningModule,
-    BottomUpSegmentationLightningModule,
-    CentroidLightningModule,
-    SemanticSegmentationLightningModule,
-    EmbeddingLightningModule,
-    SingleInstanceLightningModule,
-    TopDownCenteredInstanceLightningModule,
-    TopDownCenteredInstanceMultiClassLightningModule,
-    TopDownCenteredInstanceSegmentationLightningModule,
-)
 
 # ─────────────────────────────────────────────────────────────────────────
 # LoadedAssets — the bag of attributes the factory's _build_*_layer helpers
@@ -290,7 +278,7 @@ def _refuse_unloadable_export(model_dir: str, n_paths: Optional[int] = None) -> 
 
 
 def _load_lightning_module(
-    cls: type,
+    cls: Union[type, str],
     ckpt_dir: str,
     *,
     model_type: str,
@@ -299,6 +287,10 @@ def _load_lightning_module(
     head_ckpt_path: Optional[str] = None,
 ) -> tuple[torch.nn.Module, "DictConfig", str]:
     """Generic per-checkpoint loader.
+
+    ``cls`` is the model's ``LightningModule`` class, or its name in
+    :mod:`sleap_nn.training.lightning_modules`: that module (and the plotting
+    libraries it loads) is then only imported when there is a checkpoint to load.
 
     Returns:
         ``(module, config, backbone_type)``
@@ -322,6 +314,10 @@ def _load_lightning_module(
             )
         module = ExportedNetwork(ckpt_dir, runtime=EXPORT_RUNTIME.get(), device=device)
         return module, config, backbone_type
+    if isinstance(cls, str):
+        from sleap_nn.training import lightning_modules
+
+        cls = getattr(lightning_modules, cls)
     kwargs = _common_lightning_kwargs(
         config, backbone_type, model_type, ckpt_dir=ckpt_dir
     )
@@ -510,7 +506,7 @@ def _build_single_instance(
     preprocess_config: Any,
 ) -> LoadedAssets:
     module, config, backbone_type = _load_lightning_module(
-        SingleInstanceLightningModule,
+        "SingleInstanceLightningModule",
         ckpt_path,
         model_type="single_instance",
         device=device,
@@ -565,7 +561,7 @@ def _build_bottomup(
     # Bottom-up finds local peaks: "dark"/"local" raise here, before loading.
     refinement = resolve_refinement(integral_refinement, peaks="local")
     module, config, backbone_type = _load_lightning_module(
-        BottomUpLightningModule,
+        "BottomUpLightningModule",
         ckpt_path,
         model_type="bottomup",
         device=device,
@@ -630,7 +626,7 @@ def _build_bottomup_multiclass(
     # Bottom-up finds local peaks: "dark"/"local" raise here, before loading.
     refinement = resolve_refinement(integral_refinement, peaks="local")
     module, config, backbone_type = _load_lightning_module(
-        BottomUpMultiClassLightningModule,
+        "BottomUpMultiClassLightningModule",
         ckpt_path,
         model_type="multi_class_bottomup",
         device=device,
@@ -700,7 +696,7 @@ def _build_bottomup_segmentation(
     inference model and applied in ``SegmentationLayer.postprocess``.
     """
     module, config, backbone_type = _load_lightning_module(
-        BottomUpSegmentationLightningModule,
+        "BottomUpSegmentationLightningModule",
         ckpt_path,
         model_type="bottomup_segmentation",
         device=device,
@@ -786,7 +782,7 @@ def _build_semantic_segmentation(
     tiled semantic layer at select time.
     """
     module, config, backbone_type = _load_lightning_module(
-        SemanticSegmentationLightningModule,
+        "SemanticSegmentationLightningModule",
         ckpt_path,
         model_type="semantic_segmentation",
         device=device,
@@ -852,16 +848,11 @@ def _build_bbox(
     config, so inference uses exactly the trained anchors.
     """
     from sleap_nn.inference.bbox import BBoxDecoder, BBoxInferenceModel
-    from sleap_nn.training.lightning_modules import (
-        BBoxCenterNetLightningModule,
-        BBoxDetrLightningModule,
-        BBoxSSDLightningModule,
-    )
 
     cls = {
-        "bbox_centernet": BBoxCenterNetLightningModule,
-        "bbox_ssd": BBoxSSDLightningModule,
-        "bbox_detr": BBoxDetrLightningModule,
+        "bbox_centernet": "BBoxCenterNetLightningModule",
+        "bbox_ssd": "BBoxSSDLightningModule",
+        "bbox_detr": "BBoxDetrLightningModule",
     }[model_type]
     module, config, backbone_type = _load_lightning_module(
         cls,
@@ -926,7 +917,7 @@ def _build_embedding(
     but unused (embeddings have no peak finding / confmaps).
     """
     module, config, backbone_type = _load_lightning_module(
-        EmbeddingLightningModule,
+        "EmbeddingLightningModule",
         ckpt_path,
         model_type="embedding",
         device=device,
@@ -1006,7 +997,7 @@ def _build_topdown_embedding(
     if centroid_ckpt_path is not None:
         centroid_model, centroid_config, centroid_backbone_type = (
             _load_lightning_module(
-                CentroidLightningModule,
+                "CentroidLightningModule",
                 centroid_ckpt_path,
                 model_type="centroid",
                 device=device,
@@ -1016,7 +1007,7 @@ def _build_topdown_embedding(
         )
 
     emb_module, emb_config, emb_backbone_type = _load_lightning_module(
-        EmbeddingLightningModule,
+        "EmbeddingLightningModule",
         embedding_ckpt_path,
         model_type="embedding",
         device=device,
@@ -1191,7 +1182,7 @@ def _build_topdown(
     if centroid_ckpt_path is not None:
         centroid_model, centroid_config, centroid_backbone_type = (
             _load_lightning_module(
-                CentroidLightningModule,
+                "CentroidLightningModule",
                 centroid_ckpt_path,
                 model_type="centroid",
                 device=device,
@@ -1204,7 +1195,7 @@ def _build_topdown(
     if confmap_ckpt_path is not None:
         confmap_model, confmap_config, centered_instance_backbone_type = (
             _load_lightning_module(
-                TopDownCenteredInstanceLightningModule,
+                "TopDownCenteredInstanceLightningModule",
                 confmap_ckpt_path,
                 model_type="centered_instance",
                 device=device,
@@ -1400,7 +1391,7 @@ def _build_topdown_segmentation(
     if centroid_ckpt_path is not None:
         centroid_model, centroid_config, centroid_backbone_type = (
             _load_lightning_module(
-                CentroidLightningModule,
+                "CentroidLightningModule",
                 centroid_ckpt_path,
                 model_type="centroid",
                 device=device,
@@ -1410,7 +1401,7 @@ def _build_topdown_segmentation(
         )
 
     seg_model, seg_config, seg_backbone_type = _load_lightning_module(
-        TopDownCenteredInstanceSegmentationLightningModule,
+        "TopDownCenteredInstanceSegmentationLightningModule",
         seg_ckpt_path,
         model_type="centered_instance_segmentation",
         device=device,
@@ -1558,7 +1549,7 @@ def _build_topdown_multiclass(
     if centroid_ckpt_path is not None:
         centroid_model, centroid_config, centroid_backbone_type = (
             _load_lightning_module(
-                CentroidLightningModule,
+                "CentroidLightningModule",
                 centroid_ckpt_path,
                 model_type="centroid",
                 device=device,
@@ -1571,7 +1562,7 @@ def _build_topdown_multiclass(
     if confmap_ckpt_path is not None:
         confmap_model, confmap_config, centered_instance_backbone_type = (
             _load_lightning_module(
-                TopDownCenteredInstanceMultiClassLightningModule,
+                "TopDownCenteredInstanceMultiClassLightningModule",
                 confmap_ckpt_path,
                 model_type="multi_class_topdown",
                 device=device,

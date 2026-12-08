@@ -488,3 +488,97 @@ def test_full_skeleton_predictions_stay_labeled():
     o = Outputs(pred_keypoints=kpts, pred_peak_values=torch.tensor([[[0.9, 0.0]]]))
     (inst,) = o.to_instances(skeleton=skel, batch_index=0)
     np.testing.assert_array_equal(inst.points["labeled"], [True, True])
+
+
+# ---------------------------------------------------------------------------
+# Slot discovery: one array operation, same slots as testing each slot
+# ---------------------------------------------------------------------------
+
+
+def _messy_frame(n_slots=40, n_nodes=3, seed=0):
+    """Keypoints, boxes and scores with every kind of partly missing slot."""
+    rng = np.random.default_rng(seed)
+    kpts = rng.uniform(0, 50, (n_slots, n_nodes, 2)).astype(np.float32)
+    kpts[rng.random(n_slots) < 0.5] = np.nan
+    kpts[rng.random(kpts.shape) < 0.3] = np.nan  # an x without its y, too
+    kpts[3] = np.nan
+    kpts[3, 1, 1] = 5.0  # only one y
+    kpts[4] = np.nan
+    kpts[4, 0, 0] = np.inf  # not NaN: a slot, as it always was
+    boxes = rng.uniform(0, 50, (n_slots, 4)).astype(np.float32)
+    boxes[rng.random(n_slots) < 0.4] = np.nan
+    boxes[7, 2] = np.inf
+    boxes[8, 3] = np.nan
+    scores = rng.random(n_slots).astype(np.float32)
+    scores[[5, 9]] = np.nan
+    return kpts, boxes, scores
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_slots_match_the_per_slot_test(seed):
+    kpts, boxes, scores = _messy_frame(seed=seed)
+    inst = [i for i in range(len(kpts)) if not np.all(np.isnan(kpts[i]))]
+    box = [
+        i
+        for i in range(len(boxes))
+        if np.isfinite(boxes[i]).all() and np.isfinite(scores[i])
+    ]
+    assert Outputs._instance_slots(kpts) == inst
+    assert Outputs._bbox_slots(boxes, scores) == box
+    assert 3 in inst and 4 in inst and not {5, 7, 8, 9} & set(box)
+    # Any width, node count zero and no slots at all included.
+    assert Outputs._instance_slots(kpts[:0]) == []
+    assert Outputs._bbox_slots(boxes[:0], scores[:0]) == []
+    assert Outputs._instance_slots(np.zeros((2, 0, 2))) == []
+
+    skeleton = sio.Skeleton(["a", "b", "c"])
+    vals = np.random.default_rng(seed).random(kpts.shape[:2]).astype(np.float32)
+    tracks = [sio.Track(str(i)) for i in range(10)]
+    identities = [sio.Identity(name=str(i)) for i in range(10)]
+    got, slots = Outputs._instances_from_numpy(
+        kpts, vals, None, scores, None, skeleton, tracks=tracks, identities=identities
+    )
+    assert slots == inst
+    for i, instance in zip(inst, got):
+        want = np.concatenate([kpts[i], vals[i][:, None]], axis=1)
+        want[np.isnan(kpts[i]).any(axis=1), :2] = np.nan
+        np.testing.assert_array_equal(instance.numpy(scores=True)[:, 2], want[:, 2])
+        assert instance.score == pytest.approx(float(np.nansum(vals[i])))
+        # Without class indices the slot picks the track and identity.
+        assert instance.track is (tracks[i] if i < 10 else None)
+        assert instance.identity is (identities[i] if i < 10 else None)
+        np.testing.assert_equal(instance.tracking_score, float(scores[i]))
+
+    bboxes, slots = Outputs._bboxes_from_numpy(
+        boxes, scores, np.arange(len(boxes)) % 3, categories=["x", "y"]
+    )
+    assert slots == box
+    for i, b in zip(box, bboxes):
+        assert (b.x1, b.y1, b.x2, b.y2) == tuple(map(float, boxes[i]))
+        assert b.score == float(scores[i])
+        assert (b.category.name if b.category else None) == ("x", "y", None)[i % 3]
+
+
+def test_bbox_defaults_without_scores_and_classes():
+    """No scores: every finite box is kept, score 1."""
+    _, boxes, _ = _messy_frame()
+    bboxes, slots = Outputs._bboxes_from_numpy(boxes, None, None)
+    assert slots == np.flatnonzero(np.isfinite(boxes).all(axis=1)).tolist()
+    assert all(b.score == 1.0 for b in bboxes)
+
+
+def test_links_recomputed_from_the_tensors_match():
+    """Linking without the slots passed in finds the same slots."""
+    kpts, boxes, scores = _messy_frame()
+    out = Outputs(
+        pred_keypoints=torch.from_numpy(kpts)[None],
+        pred_bboxes=torch.from_numpy(boxes)[None],
+        pred_bbox_scores=torch.from_numpy(scores)[None],
+    )
+    instances = out.to_instances(sio.Skeleton(["a", "b", "c"]))
+    bboxes = out.to_bboxes()
+    out._link_bboxes_to_instances(0, instances, bboxes)
+    by_slot = dict(zip(out._instance_slots(kpts), instances))
+    for slot, box in zip(out._bbox_slots(boxes, scores), bboxes):
+        assert box.instance is by_slot.get(slot)
+    assert any(b.instance is not None for b in bboxes)

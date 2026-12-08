@@ -106,6 +106,7 @@ Selected keyword arguments (all keyword-only):
 | `flip_test` | Top-down `centered_instance` only: average confmaps with those of the mirrored crops | `False` |
 | `integral_patch_size` | Refinement patch size | `5` |
 | `max_instances` | Cap on instances per frame | `None` |
+| `trim_instances` | Top-down with a box detector and no `max_instances`: cut each batch's [`Outputs`](#the-instance-dimension) after the last instance slot it uses. `False` pads every batch to the detector's default cap of 100. Same predictions either way | `True` |
 | `return_confmaps` | Keep confidence maps on `Outputs` (single-instance / bottom-up; not top-down) | `False` |
 | `anchor_part` | Override centroid anchor node name | `None` |
 | `filter_config` | A `FilterConfig` | `None` |
@@ -261,6 +262,26 @@ Key tensor fields (shape convention: `B`=batch, `I`=max instances,
 | `pred_query_features` | `(B, I, D)` | Final `bbox_detr` decoder query embeddings aligned with `pred_bboxes` (opt-in with `return_features=True`) |
 | `pred_confmaps` | `(B, N, H, W)` | Confidence maps (opt-in with `return_confmaps=True`; heavy; not returned by top-down models) |
 | `frame_indices` / `video_indices` | `(B,)` | Source frame / video index |
+
+#### The instance dimension
+
+All fields of one `Outputs` have the same `I`. For top-down and bottom-up models,
+`max_instances` sets it. Without `max_instances`, `I` is what the busiest frame of the
+batch needs (at least 1), so it can **differ between batches**. To join batches, pad
+them or fix the width:
+
+```python
+# Every batch is (B, 8, ...), keeping the 8 best detections of a frame
+predictor.predict("video.mp4", make_labels=False, max_instances=8)
+
+# Top-down with a box detector: every batch is (B, 100, ...), the detector's own cap
+predictor = Predictor.from_model_paths(
+    ["models/detector", "models/pose"], trim_instances=False
+)
+```
+
+A slot keeps its index whichever width is used: trimming only cuts empty slots off
+the end. The `sio.Labels` and `.slp` files are the same with and without it.
 
 ### Methods
 
