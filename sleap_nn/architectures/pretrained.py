@@ -63,7 +63,7 @@ import inspect
 import math
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -75,6 +75,7 @@ from torch import nn
 from sleap_nn.architectures.common import FreezableEncoderMixin, run_encoder
 from sleap_nn.architectures.encoder_decoder import Decoder
 from sleap_nn.architectures.prompt_adapter import (
+    HierarchicalPromptAdapter,
     SpatialPromptAdapter,
     TokenSpacePromptAdapter,
 )
@@ -748,6 +749,10 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
     #: Runs its encoder through `run_encoder` (`encoder_autocast` applies).
     supports_encoder_autocast = True
 
+    #: Whether ``mode="tokens"`` also takes a hierarchical encoder (the ``bbox_detr``
+    #: subclass); here it needs a plain ViT.
+    hierarchical_tokens = False
+
     # Declared for type checkers; set via register_buffer in __init__.
     image_mean: torch.Tensor
     image_std: torch.Tensor
@@ -875,7 +880,11 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         self.prompt_sigma = float(prompt_sigma)
         self.prompt_vis_power = float(prompt_vis_power or 1.0)
         self.prompt_adapter: Optional[
-            Union[SpatialPromptAdapter, TokenSpacePromptAdapter]
+            Union[
+                SpatialPromptAdapter,
+                TokenSpacePromptAdapter,
+                HierarchicalPromptAdapter,
+            ]
         ] = None
         self._skip_image_processor = bool(skip_image_processor)
 
@@ -923,7 +932,8 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         self.mode = _resolve_mode(
             hf_config, mode, spatial_heads=spatial_heads, isotropic=isotropic
         )
-        if self.mode == "tokens" and not isotropic:
+
+        if self.mode == "tokens" and not isotropic and not self.hierarchical_tokens:
             message = (
                 f"mode='tokens' taps a plain ViT's layers; '{model_name}' is a "
                 "hierarchical encoder."
@@ -1099,13 +1109,16 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         _warn_ignored(
             {
                 "layers": layers,
-                "token_stride": token_stride,
+                # A hierarchical bbox_detr backbone (mode "tokens") reads these two.
+                "token_stride": None if self.mode == "tokens" else token_stride,
                 "neck_channels": neck_channels,
                 "detail_stem": detail_stem or None,
                 "vit_neck": None if vit_neck == "dpt" else vit_neck,
                 "vit_decoder": None if vit_decoder == "unet" else vit_decoder,
                 "vit_decoder_channels": (
-                    None if vit_decoder_channels == 256 else vit_decoder_channels
+                    None
+                    if self.mode == "tokens" or vit_decoder_channels == 256
+                    else vit_decoder_channels
                 ),
                 "vit_final_norm": vit_final_norm,
             },
@@ -1190,10 +1203,29 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         # Probe strides/channels with a dummy forward (HF exposes no stride meta).
         strides, channels = self._probe(in_channels)
 
-        if self.mode == "encoder":
+        if self.mode == "tokens":
+            self._pyramid_strides = strides
+            self._pyramid_channels = channels
+            self.max_stride = strides[-1]
+        elif self.mode == "encoder":
             self._build_encoder_only(strides, channels)
         else:
             self._build_decoder(strides, channels, max_stride)
+        if self.prompt_channels > 0 and self.mode != "tokens":
+            # Only the maps the decoder reads (the bottleneck and the skips at
+            # output_stride or coarser): a projection for a finer one would never
+            # get a gradient (a DDP error).
+            n_maps = 1
+            if self.mode != "encoder":
+                n_maps += min(len(channels) - 1, len(self.dec.decoder_stack))
+            self.prompt_adapter = HierarchicalPromptAdapter(
+                in_channels=self.prompt_channels,
+                img_channels=self.in_channels,
+                pyramid_channels=channels[-n_maps:] if self.mode != "encoder" else [],
+            )
+            self._exclude_unreached_params(
+                lambda x: self._select_pyramid(self._stage_maps(x))[-n_maps:]
+            )
 
         # `from_pretrained` returns the model in eval mode; leave the encoder
         # trainable by default so fine-tuning (freeze=False) updates BatchNorm
@@ -1751,6 +1783,36 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         strides = sorted(by_stride)
         channels = [by_stride[s] for s in strides]
         return strides, channels
+
+    def _exclude_unreached_params(
+        self, maps_fn: Callable[[torch.Tensor], Sequence[torch.Tensor]]
+    ) -> None:
+        """Stop the hierarchical encoder's unused parameters from requiring grad.
+
+        The counterpart of :meth:`_probe_tokens` for stage maps: the HF output
+        norms of stages nothing reads (ConvNeXt, Swin) would never get a gradient,
+        which DDP reports as an error. They stay in the state dict.
+
+        Args:
+            maps_fn: Maps an input to the stage maps in use.
+        """
+        was_training = self.enc.training
+        self.enc.eval()
+        with torch.enable_grad():
+            maps = maps_fn(torch.zeros(1, self.in_channels, 256, 256))
+            sum(m.float().mean() for m in maps).backward()
+        if was_training:
+            self.enc.train()
+        dead = [p for p in self.enc.parameters() if p.requires_grad and p.grad is None]
+        for p in self.parameters():
+            p.grad = None
+        for p in dead:
+            p.requires_grad_(False)
+        if dead:
+            logger.info(
+                f"{len(dead)} parameter tensors of '{self.model_name}' do not feed "
+                "the feature maps in use; excluded from training."
+            )
 
     def _select_pyramid(self, feats) -> List[torch.Tensor]:
         """Dedupe raw HF ``feature_maps`` into a stride-ordered pyramid at runtime.
@@ -2479,6 +2541,8 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
             else:
                 feats = run_encoder(self._tap_tokens, x)
         else:
+            if isinstance(self.prompt_adapter, HierarchicalPromptAdapter):
+                x = self.prompt_adapter.add_to_input(x, prompt)
             feats = run_encoder(self._stage_maps, x)
 
         if self.mode == "encoder":
@@ -2529,6 +2593,11 @@ class PretrainedBackbone(FreezableEncoderMixin, nn.Module):
         else:
             # Case A: rebuild the stride-ordered pyramid from the stage outputs.
             maps = self._select_pyramid(feats)  # finest -> coarsest (stride asc)
+            if isinstance(self.prompt_adapter, HierarchicalPromptAdapter):
+                n_maps = len(self.prompt_adapter.pyramid_projs)
+                maps = maps[:-n_maps] + self.prompt_adapter.add_to_pyramid(
+                    maps[-n_maps:], prompt
+                )
         # Feed skips into the decoder.
         bottleneck = maps[-1]
         skips = maps[:-1][::-1]  # deepest-first, matching encoder_channels

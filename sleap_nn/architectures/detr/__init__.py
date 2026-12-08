@@ -23,6 +23,7 @@ from sleap_nn.architectures.detr.dinov2_windowed import (
     load_dinov2_weights,
 )
 from sleap_nn.architectures.detr.pretrained_vit import PretrainedDetrBackbone
+from sleap_nn.architectures.detr.unet_backbone import UNetDetrBackbone
 from sleap_nn.architectures.detr.decoder import (
     MLP,
     Decoder,
@@ -64,5 +65,6 @@ __all__ = [
     "sine_position_embedding",
     "TinyDetrBackbone",
     "token_proposals",
+    "UNetDetrBackbone",
     "WindowedDinov2Backbone",
 ]

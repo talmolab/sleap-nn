@@ -716,17 +716,34 @@ def test_keypoint_detr_trains_saves_loads_and_predicts(
         ]
 
 
-def test_box_distillation_refuses_a_keypoint_student():
+def test_box_distillation_refuses_box_only_teacher_for_keypoint_student(monkeypatch):
+    from omegaconf import OmegaConf
+    from sleap_nn.training import distillation
     from sleap_nn.training.distillation import _attach_box_distillation
 
     class Student:
         model_type = "bbox_detr"
+        categories = ["mouse"]
 
     torch.manual_seed(0)
     Student.model = torch.nn.Module()
     Student.model.detr = BBoxDetrHead(**HEAD, num_keypoints=2)
-    with pytest.raises(ValueError, match="keypoints"):
-        _attach_box_distillation(Student(), lambda key, default=None: default)
+
+    teacher = torch.nn.Module()
+    teacher.detr = BBoxDetrHead(**HEAD, num_keypoints=0)
+    t_cfg = OmegaConf.create(
+        {
+            "model_config": {
+                "head_configs": {"bbox_detr": {"detr": {"categories": ["mouse"]}}}
+            }
+        }
+    )
+    monkeypatch.setattr(distillation, "load_teacher_model", lambda _p: (teacher, t_cfg))
+    with pytest.raises(ValueError, match="keypoint bbox_detr teacher"):
+        _attach_box_distillation(
+            Student(),
+            lambda key, default=None: "dummy" if key == "teacher" else default,
+        )
 
 
 # --------------------------------------------------------------------------- #

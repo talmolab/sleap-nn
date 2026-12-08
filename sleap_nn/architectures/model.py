@@ -756,9 +756,12 @@ class Model(nn.Module):
         return perm if any_pair else None
 
     def reset_zero_init_heads(self) -> None:
-        """Restore exact zero-init identity on residual auxiliary heads."""
+        """Restore exact zero-init identity on residual auxiliary heads and prompt adapters."""
         if getattr(self, "imcorr_head", None) is not None:
             self.imcorr_head.reset_identity_init()
+        adapter = getattr(getattr(self, "backbone", None), "prompt_adapter", None)
+        if adapter is not None and hasattr(adapter, "reset_zero_init"):
+            adapter.reset_zero_init()
 
     @classmethod
     def from_config(

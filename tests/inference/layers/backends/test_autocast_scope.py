@@ -26,6 +26,7 @@ def tiny_detr():
     from sleap_nn.architectures.detr import DETR_BACKBONES, TinyDetrBackbone
     from sleap_nn.architectures.model import Model
 
+    previous = DETR_BACKBONES.get("unet")
     DETR_BACKBONES["unet"] = lambda cfg: TinyDetrBackbone(
         in_channels=cfg.in_channels, out_channels=16, stride=16
     )
@@ -53,7 +54,10 @@ def tiny_detr():
                 p.normal_(0, 0.1)
         yield model
     finally:
-        del DETR_BACKBONES["unet"]
+        if previous is None:
+            DETR_BACKBONES.pop("unet", None)
+        else:
+            DETR_BACKBONES["unet"] = previous
 
 
 def _max_err(out, ref):

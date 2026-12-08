@@ -1123,3 +1123,126 @@ class TokenSpacePromptAdapter(nn.Module):
                         prompt, size=(gh, gw), mode="bilinear", align_corners=False
                     )
         return self.proj(prompt)
+
+
+class HierarchicalPromptAdapter(nn.Module):
+    """Zero-initialized multi-scale spatial prompt adapter for CNN and UNet backbones.
+
+    Injects a ``(B, in_channels, H, W)`` spatial prompt at two levels with pure
+    tensor ops (no forward hooks, safe for ``torch.compile``, ONNX, and TensorRT):
+
+    1. **Input residual** (:meth:`add_to_input`): a zero-initialized ``3x3`` conv
+       projects the prompt into ``img_channels`` and adds it to the normalized
+       input before the encoder, so every encoder stage sees target vs. neighbor
+       conditioning.
+    2. **Pyramid residuals** (:meth:`add_to_pyramid`): one zero-initialized
+       ``1x1`` conv per pyramid/skip feature map projects the pooled/resized
+       prompt directly into that scale's full channel width before the decoder.
+
+    All weights and biases start at zero for exact identity parity at init, and
+    ``prompt=None`` adds the learned biases so eager ``prompt=None`` stays equal
+    to ``prompt=zeros`` (matching 2-input ONNX/TRT graphs fed zero prompts).
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        img_channels: int = 3,
+        pyramid_channels: Sequence[int] = (),
+    ) -> None:
+        """Initialize input and per-scale pyramid prompt projections."""
+        super().__init__()
+        self.in_channels = int(in_channels)
+        self.img_channels = int(img_channels)
+        self.pyramid_channels = [int(c) for c in pyramid_channels]
+        self.input_proj = nn.Conv2d(
+            self.in_channels,
+            self.img_channels,
+            kernel_size=3,
+            padding=1,
+            bias=True,
+        )
+        self.pyramid_projs = nn.ModuleList(
+            [
+                nn.Conv2d(self.in_channels, c, kernel_size=1, bias=True)
+                for c in self.pyramid_channels
+            ]
+        )
+        self.reset_zero_init()
+
+    def reset_zero_init(self) -> None:
+        """Zero-initialize every projection weight and bias for identity parity."""
+        nn.init.zeros_(self.input_proj.weight)
+        if self.input_proj.bias is not None:
+            nn.init.zeros_(self.input_proj.bias)
+        for proj in self.pyramid_projs:
+            nn.init.zeros_(proj.weight)
+            if proj.bias is not None:
+                nn.init.zeros_(proj.bias)
+
+    @staticmethod
+    def _resize_prompt(prompt: torch.Tensor, hw: Tuple[int, int]) -> torch.Tensor:
+        th, tw = int(hw[0]), int(hw[1])
+        ph, pw = int(prompt.shape[-2]), int(prompt.shape[-1])
+        if (ph, pw) == (th, tw):
+            return prompt
+        if (
+            th > 0
+            and tw > 0
+            and ph >= th
+            and pw >= tw
+            and ph % th == 0
+            and pw % tw == 0
+        ):
+            k = (ph // th, pw // tw)
+            return F.avg_pool2d(prompt, kernel_size=k, stride=k)
+        return F.interpolate(
+            prompt, size=(th, tw), mode="bilinear", align_corners=False
+        )
+
+    def add_to_input(
+        self, x: torch.Tensor, prompt: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """Add the projected prompt residual to input ``x (B, C, H, W)``."""
+        if prompt is None:
+            if self.input_proj.bias is None:
+                return x
+            return x + self.input_proj.bias.to(device=x.device, dtype=x.dtype).view(
+                1, -1, 1, 1
+            )
+        p = _match_prompt_channels(prompt, self.in_channels)
+        p = self._resize_prompt(p, (x.shape[-2], x.shape[-1]))
+        delta = self.input_proj(
+            p.to(device=x.device, dtype=self.input_proj.weight.dtype)
+        )
+        return x + delta.to(dtype=x.dtype)
+
+    def add_to_pyramid(
+        self, maps: Sequence[torch.Tensor], prompt: Optional[torch.Tensor] = None
+    ) -> list[torch.Tensor]:
+        """Add per-scale projected prompt residuals to ``maps``."""
+        if not self.pyramid_projs:
+            return list(maps)
+        if len(maps) != len(self.pyramid_projs):
+            raise ValueError(
+                f"HierarchicalPromptAdapter expected {len(self.pyramid_projs)} "
+                f"pyramid maps, got {len(maps)}."
+            )
+        p_matched = (
+            _match_prompt_channels(prompt, self.in_channels)
+            if prompt is not None
+            else None
+        )
+        out: list[torch.Tensor] = []
+        for feat, proj in zip(maps, self.pyramid_projs):
+            if p_matched is None:
+                if proj.bias is not None:
+                    feat = feat + proj.bias.to(
+                        device=feat.device, dtype=feat.dtype
+                    ).view(1, -1, 1, 1)
+                out.append(feat)
+            else:
+                p_s = self._resize_prompt(p_matched, (feat.shape[-2], feat.shape[-1]))
+                delta = proj(p_s.to(device=feat.device, dtype=proj.weight.dtype))
+                out.append(feat + delta.to(dtype=feat.dtype))
+        return out
