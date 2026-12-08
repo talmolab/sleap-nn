@@ -444,6 +444,23 @@ def test_simcc_decodes_the_training_target_everywhere(sigma, split):
     assert torch.isnan(coords[0, 1, 0]) and torch.isfinite(coords[0, 1, 1])
 
 
+@pytest.mark.parametrize("sigma_bins", [0.0, 0.1, 0.4, 0.5, 0.6])
+def test_simcc_narrow_targets_are_not_bent(sigma_bins):
+    """A target narrower than a bin has no invertible mean: no made-up shifts."""
+    h, w = 64, 48
+    logits = torch.randn(1, 50, 2 * w) * 8, torch.randn(1, 50, 2 * h) * 8
+    decode = SimCCDecodeStatic(img_hw=(h, w), split_ratio=2.0)
+    plain = decode(*logits)[0]
+    decode.set_target_sigma(sigma_bins)
+    coords = decode(*logits)[0]
+    size = torch.tensor([w, h])
+    middle = (plain > 5) & (plain < size - 5)
+    assert middle.any()
+    assert torch.allclose(coords[middle], plain[middle], atol=0.02)
+    if sigma_bins < 0.5:
+        assert torch.equal(coords, plain)
+
+
 def _chirality_logger():
     """A stand-in for the module with its chirality logging; returns it and the log."""
     logged = {}

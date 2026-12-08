@@ -394,6 +394,10 @@ class SimCC1DHead(nn.Module):
 #: Entries per bin of the border-shift table of :class:`SimCCDecodeStatic`.
 _SHIFT_STEPS_PER_BIN = 8
 
+#: Smallest target sigma, in bins, with a border shift. A narrower Gaussian falls
+#: between the bins, so its mean barely moves with its center and cannot be inverted.
+_MIN_SHIFT_SIGMA_BINS = 0.5
+
 
 def _simcc_border_shift(n_bins: int, sigma_bins: float) -> torch.Tensor:
     """Shift, in bins, from the mean of a truncated target to the target's center.
@@ -408,19 +412,22 @@ def _simcc_border_shift(n_bins: int, sigma_bins: float) -> torch.Tensor:
 
     Returns:
         ``((n_bins - 1) * _SHIFT_STEPS_PER_BIN + 1,)`` float32 shifts for means
-        evenly spaced from bin 0 to the last bin.
+        evenly spaced from bin 0 to the last bin. All 0 (no correction) for a sigma
+        below ``_MIN_SHIFT_SIGMA_BINS``, where the shift is under half a bin anyway.
     """
-    sigma = max(float(sigma_bins), 1e-4)
+    sigma = float(sigma_bins)
+    grid = np.linspace(0.0, n_bins - 1, (n_bins - 1) * _SHIFT_STEPS_PER_BIN + 1)
+    if sigma < _MIN_SHIFT_SIGMA_BINS:
+        return torch.zeros(len(grid), dtype=torch.float32)
     bins = np.arange(n_bins, dtype=np.float64)
     # Centers outside the bins too, so that the shift is smooth up to the borders.
-    step = min(0.25, max(sigma, 0.5) / 8.0)
+    step = min(0.25, sigma / 8.0)
     centers = np.arange(-4.0 * sigma, n_bins - 1 + 4.0 * sigma, step)
     means = []
     for chunk in np.array_split(centers, len(centers) // 1024 + 1):
         logits = -0.5 * ((bins - chunk[:, None]) / sigma) ** 2
         target = np.exp(logits - logits.max(axis=1, keepdims=True))
         means.append((target @ bins) / target.sum(axis=1))
-    grid = np.linspace(0.0, n_bins - 1, (n_bins - 1) * _SHIFT_STEPS_PER_BIN + 1)
     shift = np.interp(grid, np.concatenate(means), centers) - grid
     return torch.from_numpy(shift.astype(np.float32))
 
