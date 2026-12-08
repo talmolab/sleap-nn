@@ -55,6 +55,9 @@ MAX_MANIFEST_BYTES = 1024 * 1024
 #: What an upload may be named (shown as ``<github login>/<name>``).
 UPLOAD_NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 
+#: The training log, which holds numbers only. Other text files may hold anything.
+TRAINING_LOG_FILENAME = "training_log.csv"
+
 #: Preview files of a model folder, by the part of the preview they are. They are
 #: uploaded on their own, never in the archive.
 PREVIEW_FILES = {
@@ -89,11 +92,12 @@ _INSTALL_HINT = (
     '`pip install "sleap-nn[share]"`.'
 )
 _UPGRADE_HINT = (
-    "The installed sleap-share is too old to upload models. Update it with "
-    "`pip install -U sleap-share`."
+    "The installed sleap-share is too old to upload models, which needs version 0.2.0 "
+    'or newer. Update it with `pip install -U "sleap-share>=0.2.0"`.'
 )
 _LOGIN_HINT = (
-    "You are not logged in to SLEAP Share. Run `sleap-share login`, then try again."
+    "You are not logged in to SLEAP Share, or your login has expired. Run "
+    "`sleap-share login`, then try again."
 )
 
 
@@ -110,6 +114,7 @@ class SharedModel:
         source: The model folder it came from.
         entry: Its entry in the manifest.
         files: Its files in the archive: name -> file on disk.
+        preview: Its preview: part (see :data:`PREVIEW_FILES`) -> file on disk.
         modified: Modification time of its weights (seconds since the epoch).
     """
 
@@ -117,6 +122,7 @@ class SharedModel:
     source: Path
     entry: Dict[str, Any] = field(default_factory=dict)
     files: Dict[str, Path] = field(default_factory=dict)
+    preview: Dict[str, Path] = field(default_factory=dict)
     modified: float = 0.0
 
 
@@ -369,6 +375,27 @@ def _write_json_scrubbed(src: Path, dest: Path) -> Optional[Path]:
     return dest
 
 
+def _preview_files(source: Path, cfg: DictConfig) -> Dict[str, Path]:
+    """Return the preview of a model folder: part -> file.
+
+    Nothing if the model was trained with the preview turned off: what is there is
+    then left over from an earlier run.
+    """
+    preview = {
+        part: source / filename
+        for part, filename in PREVIEW_FILES.items()
+        if (source / filename).is_file()
+    }
+    on = OmegaConf.select(cfg, "trainer_config.save_preview", default=True)
+    if preview and not on:
+        logger.info(
+            f"Leaving out the preview in {source}: this model was trained with "
+            "trainer_config.save_preview off."
+        )
+        return {}
+    return preview
+
+
 def _prepare_model(name: str, source: Path, work: Path) -> SharedModel:
     """Collect one model's files, exporting it to safetensors if it is not yet."""
     bundle = source
@@ -401,6 +428,10 @@ def _prepare_model(name: str, source: Path, work: Path) -> SharedModel:
             or suffix not in SAFE_EXTENSIONS
             # Other YAML files are configs of the run, which may hold secrets.
             or suffix in (".yaml", ".yml")
+            # Text that may hold local paths and the like.
+            or (
+                suffix in (".csv", ".md", ".txt") and path.name != TRAINING_LOG_FILENAME
+            )
             or path.name in PREVIEW_FILES.values()
             or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._ -]*", path.name)
         ):
@@ -420,6 +451,7 @@ def _prepare_model(name: str, source: Path, work: Path) -> SharedModel:
         # from someone else.
         entry=manifest_entry(name, source, cfg, allow_pickle=not is_export),
         files=files,
+        preview=_preview_files(source, cfg),
         modified=resolve_weights_file(source).stat().st_mtime,
     )
 
@@ -444,18 +476,17 @@ def _write_zip(dest: Path, manifest: bytes, models: Sequence[SharedModel]) -> No
                     shutil.copyfileobj(src, dst, 1024 * 1024)
 
 
-def build_archive(
-    model_dirs: Sequence[Union[str, Path]], dest: Path, work: Path
+def prepare_models(
+    model_dirs: Sequence[Union[str, Path]], work: Path
 ) -> List[SharedModel]:
-    """Write the archive of one or more models.
+    """Collect what is uploaded of one or more models.
 
     Args:
         model_dirs: Trained model folders, or their safetensors exports.
-        dest: The zip to write.
         work: A folder for intermediate files.
 
     Returns:
-        The models of the archive, in the order given.
+        The models, in the order given.
 
     Raises:
         ShareError: If a folder is not a trained model, or there are too many.
@@ -468,10 +499,23 @@ def build_archive(
         sources = [Path(resolve_model_dir(d)).resolve() for d in model_dirs]
     except (FileNotFoundError, ValueError) as e:
         raise ShareError(str(e)) from e
-    models = [
+    return [
         _prepare_model(name, source, work)
         for name, source in zip(folder_names(sources), sources)
     ]
+
+
+def build_archive(
+    model_dirs: Sequence[Union[str, Path]], dest: Path, work: Path
+) -> List[SharedModel]:
+    """Write the archive of one or more models (see :func:`prepare_models`).
+
+    Args:
+        model_dirs: Trained model folders, or their safetensors exports.
+        dest: The zip to write.
+        work: A folder for intermediate files.
+    """
+    models = prepare_models(model_dirs, work)
     _write_zip(dest, _manifest(models), models)
     return models
 
@@ -488,6 +532,38 @@ def _load_client_package() -> Any:
     if not hasattr(sleap_share.SleapShareClient, "upload_model"):
         raise ShareError(_UPGRADE_HINT)
     return sleap_share
+
+
+def _check_login(sleap_share: Any, client: Any) -> None:
+    """Raise unless the server accepts the login, before any work is done."""
+    if not client.is_authenticated:
+        raise ShareError(_LOGIN_HINT)
+    try:
+        client.whoami()
+    except sleap_share.AuthenticationError as e:
+        raise ShareError(_LOGIN_HINT) from e
+    except sleap_share.SleapShareError as e:
+        raise ShareError(f"Could not check your SLEAP Share login: {e}") from e
+
+
+def _show_upload(
+    models: Sequence[SharedModel], preview: bool, echo: Callable[[str], Any]
+) -> None:
+    """Show the user every file of an upload, before it is one."""
+    echo("Files to upload to SLEAP Share:")
+    echo(f"  {MANIFEST_FILENAME} (what the model page shows)")
+    for model in models:
+        echo(f"  {model.name}: {', '.join(sorted(model.files))}")
+    previews = [model for model in models if model.preview] if preview else []
+    for model in previews:
+        names = ", ".join(path.name for path in model.preview.values())
+        echo(f"  {model.name}, preview: {names}")
+    if previews:
+        echo(
+            "A preview is an image from the training data, with its labels and the "
+            "model's predictions. To leave it out, use --no-preview."
+        )
+    echo("Anyone with the link can download all of this.")
 
 
 def _upload(
@@ -531,20 +607,22 @@ def _upload_previews(
 ) -> None:
     """Upload the previews of the models that have one. Failing is only a warning."""
     for model in models:
-        parts = {
-            part: model.source / filename
-            for part, filename in PREVIEW_FILES.items()
-            if (model.source / filename).is_file()
-        }
-        if not parts:
+        if not model.preview:
             continue
         try:
-            client.upload_model_preview(shortcode, model.name, **parts)
+            client.upload_model_preview(shortcode, model.name, **model.preview)
         except Exception as e:  # noqa: BLE001 - the model itself is up.
             echo(f"Warning: could not upload the preview of {model.name}: {e}")
         else:
-            names = ", ".join(path.name for path in parts.values())
+            names = ", ".join(path.name for path in model.preview.values())
             echo(f"Uploaded the preview of {model.name} ({names})")
+
+
+def _work_folder() -> tempfile.TemporaryDirectory:
+    """Return a temporary folder to make an upload in."""
+    return tempfile.TemporaryDirectory(
+        prefix="sleap-nn-share-", ignore_cleanup_errors=True
+    )
 
 
 def share_models(
@@ -552,38 +630,50 @@ def share_models(
     *,
     name: Optional[str] = None,
     preview: bool = True,
+    dry_run: bool = False,
+    confirm: Optional[Callable[[], bool]] = None,
     echo: Callable[[str], Any] = print,
 ) -> Any:
     """Upload one or more trained models to SLEAP Share as one upload.
 
+    The files are listed with ``echo`` before any of them is uploaded.
+
     Args:
         model_dirs: Trained model folders, or their safetensors exports.
         name: A name for the upload, shown as ``<github login>/<name>``.
-        preview: Also upload the preview each model folder may have.
+        preview: Also upload the preview each model folder may have: an image from
+            the training data. Not that of a model trained with
+            ``trainer_config.save_preview`` off.
+        dry_run: List the files and stop. Needs no login.
+        confirm: Called once the files are listed. Nothing is uploaded if it returns
+            ``False``. Default: upload without asking.
         echo: Called with each line to show the user.
 
     Returns:
-        The ``sleap_share.ModelInfo`` of the upload.
+        The ``sleap_share.ModelInfo`` of the upload, ``None`` without one.
 
     Raises:
         ShareError: If the models could not be uploaded.
     """
     if name is not None:
         check_upload_name(name)
-    sleap_share = _load_client_package()
+    if dry_run:
+        with _work_folder() as tmp:
+            _show_upload(prepare_models(model_dirs, Path(tmp)), preview, echo)
+        echo("Dry run: nothing was uploaded.")
+        return None
 
-    with (
-        tempfile.TemporaryDirectory(
-            prefix="sleap-nn-share-", ignore_cleanup_errors=True
-        ) as tmp,
-        sleap_share.SleapShareClient() as client,
-    ):
-        if not client.is_authenticated:
-            raise ShareError(_LOGIN_HINT)
+    sleap_share = _load_client_package()
+    with _work_folder() as tmp, sleap_share.SleapShareClient() as client:
+        _check_login(sleap_share, client)
+        models = prepare_models(model_dirs, Path(tmp))
+        _show_upload(models, preview, echo)
+        if confirm is not None and not confirm():
+            echo("Nothing was uploaded.")
+            return None
+
         archive = Path(tmp) / "models.zip"
-        models = build_archive(model_dirs, archive, Path(tmp))
-        for model in models:
-            echo(f"{model.name}: {', '.join(sorted(model.files))}")
+        _write_zip(archive, _manifest(models), models)
         with open(archive, "rb") as f:
             sha256 = hashlib.file_digest(f, "sha256").hexdigest()
 

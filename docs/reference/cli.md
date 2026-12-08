@@ -131,7 +131,7 @@ local cache and the URL is replaced by the model directories found there, so one
 URL can stand for a whole model set (e.g. a centroid + centered-instance pair):
 
 ```bash
-uvx sleap-nn predict -i video.mp4 -m https://example.com/mouse_topdown.zip
+uvx sleap-nn predict -i video.mp4 -m https://example.com/animal_topdown.zip
 ```
 
 | Source | Form |
@@ -156,7 +156,7 @@ When a source holds more models than one run needs (say a detector and two pose
 variants), pick them by directory name with `#models=`, in the order to load:
 
 ```bash
-uvx sleap-nn predict -i video.mp4 -m "https://example.com/mouse_models.zip#models=detector,pose_fast"
+uvx sleap-nn predict -i video.mp4 -m "https://example.com/animal_models.zip#models=detector,pose_fast"
 ```
 
 Append `#sha256=<hex>` to an archive URL to pin its checksum (join options with
@@ -635,7 +635,7 @@ upload with one URL, which goes straight into
 [`sleap-nn predict -m`](#models-from-a-url).
 
 ```bash
-sleap-nn share MODEL_DIR [MODEL_DIR ...] [--name NAME] [--no-preview]
+sleap-nn share MODEL_DIR [MODEL_DIR ...] [--name NAME] [--no-preview] [--yes] [--dry-run]
 ```
 
 It needs the `sleap-share` package and a login:
@@ -650,11 +650,22 @@ sleap-share login
 | Option | Description | Values | Default |
 |--------|-------------|--------|---------|
 | `--name` | Name for the upload, shown as `<your GitHub login>/<name>`: up to 64 lowercase letters, digits, `.`, `_` and `-` | `STR` | No name |
-| `--no-preview` | Do not upload the preview (`preview.jpg`, `preview.gt.json`, `preview.pred.json`) a model directory may have | Flag | `false` |
+| `--no-preview` | Do not upload the preview (`preview.jpg`, `preview.gt.json`, `preview.pred.json`) a model directory may have: an image from the training data, with its labels and the model's predictions | Flag | `false` |
+| `--yes`, `-y` | Upload without asking. Needed where there is no terminal to ask in, such as in a script | Flag | `false` |
+| `--dry-run` | List the files that would be uploaded and stop. Needs no login | Flag | `false` |
 
 Each `MODEL_DIR` is a trained model directory, or its
 [safetensors export](#sleap-nn-export). The weights, training config, metrics and
-training log are uploaded; checkpoints, training labels and subfolders are not.
+training log are uploaded; checkpoints, training labels files, other text files and
+subfolders are not. All files are listed, and you are asked, before anything is
+uploaded.
+
+!!! warning "The preview is an image from your data"
+    Training saves a [dataset preview](../configuration/trainer.md#dataset-preview) in
+    the model directory: one frame of the validation or training data, with its labels
+    and the model's predictions. It is uploaded with the model and shown on the model
+    page. Use `--no-preview` to leave it out. It is also left out if the model was
+    trained with `trainer_config.save_preview: false`.
 
 !!! warning "Anyone with the link can download the models"
     Local paths and private W&B identifiers are removed from the training config, and
@@ -664,7 +675,7 @@ training log are uploaded; checkpoints, training labels and subfolders are not.
 ### Example
 
 ```bash
-sleap-nn share models/centroid models/centered_instance --name mouse-topdown
+sleap-nn share models/centroid models/centered_instance --name animal-topdown
 ```
 
 The last line it prints runs the models. They are pinned to this exact upload:
