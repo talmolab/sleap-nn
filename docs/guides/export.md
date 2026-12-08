@@ -193,7 +193,14 @@ The precision, typing (`weak` / `strong`), the precision per part of the graph
 `model.trt.metadata.json` (an `fp16` request on a TensorRT 10 GPU without fast fp16
 builds, and records, `fp32`). An engine runs only on the TensorRT version (and GPU
 model) that built it: after upgrading TensorRT, export the engines again (`sleap-nn
-export ... --format tensorrt`); `model.onnx` does not change. Reduced precision moves
+export ... --format tensorrt`); `model.onnx` does not change.
+
+After upgrading sleap-nn from 0.4.0a2, `model.onnx` can change: `timm/` RoPE backbones
+(DINOv3, EVA, PE) now export their rotary sin/cos tables as fp32 constants instead of
+computing them in the graph, so the same command writes a different `model.onnx`, and
+different `fp16` engines, than 0.4.0a2 did.
+
+Reduced precision moves
 outputs: compare against an `fp32` export on your own data. Example: a DINOv3
 `bbox_detr` detector loses boxes in plain `fp16`; in `bf16` with fp32 outside the backbone
 its box corners move by about 0.1 px (median) against `fp32`, and by about 1 px when
@@ -279,6 +286,13 @@ The export's metadata and copied `training_config.yaml` describe the kept nodes.
     Blackwell, compute capability 12.0) with one model family (DINOv3 ViT-B
     `bbox_detr` detectors). The options and the graphs may change without a
     deprecation period. Check the engines against `fp16` on your own data.
+    The tests that build and run these engines
+    (`tests/export/test_quantization_trt.py`) need TensorRT 11 and such a GPU, so
+    they do not run in CI.
+
+Both precisions also need onnx 1.18 or newer. The `export` extras accept onnx 1.15, so an older
+installation may have to upgrade it (`pip install -U "onnx>=1.18"`). TensorRT, the GPU
+and onnx are checked before the model is loaded.
 
 Blackwell GPUs multiply block-scaled 8- and 4-bit numbers natively. These two
 precisions build the `fp16` engine above (FP16-E: fp32 attention logits, fp32
