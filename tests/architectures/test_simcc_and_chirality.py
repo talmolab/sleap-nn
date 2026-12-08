@@ -444,6 +444,28 @@ def test_simcc_decodes_the_training_target_everywhere(sigma, split):
     assert torch.isnan(coords[0, 1, 0]) and torch.isfinite(coords[0, 1, 1])
 
 
+def test_bare_model_decodes_simcc_keypoints_at_the_borders(tmp_path: Path):
+    """The border correction needs no training module around the model."""
+    h, w = 128, 64
+    model = _make_pose_model(
+        _tiny_dinov3_dir(tmp_path),
+        vit_decoder=f"simcc_b:{h}x{w}",
+        output_stride=8,
+        prompt_channels=0,
+        chirality_view_factored=False,  # no left/right swap by the untrained head
+    ).eval()
+    gt = torch.tensor([[[0.0, 0.0], [w - 1.0, h - 1.0], [2.0, h - 3.0], [30.0, 60.0]]])
+    target = make_simcc_gaussian_targets(
+        gt, img_hw=(h, w), split_ratio=2.0, sigma_bins=6.0
+    )
+    # A head that predicts its training target (sigma 3 px) exactly.
+    logits = tuple(t.clamp_min(1e-30).log() for t in target)
+    model.simcc_head.forward = lambda feat: logits
+    with torch.no_grad():
+        coords = model(torch.zeros(1, 3, h, w))["SimCCCoords"]
+    assert torch.allclose(coords, gt, atol=0.1)
+
+
 @pytest.mark.parametrize("sigma_bins", [0.0, 0.1, 0.4, 0.5, 0.6])
 def test_simcc_narrow_targets_are_not_bent(sigma_bins):
     """A target narrower than a bin has no invertible mean: no made-up shifts."""

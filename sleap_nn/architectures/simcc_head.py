@@ -440,10 +440,10 @@ class SimCCDecodeStatic(nn.Module):
     even at large pixel coordinates (``y > 256``).
 
     The training targets are truncated at the crop borders, which pulls their
-    expected value inward. :meth:`set_target_sigma` (called by the training module,
-    which knows the sigma) turns on the correction: the decoded coordinate is the
-    center of the training target with the predicted expected value. Away from the
-    borders the two are the same. Without it, the plain expected value is returned.
+    expected value inward. :meth:`set_target_sigma` (called by ``Model``, with the
+    head's sigma) turns on the correction: the decoded coordinate is the center of
+    the training target with the predicted expected value. Away from the borders the
+    two are the same. Without it, the plain expected value is returned.
     """
 
     def __init__(

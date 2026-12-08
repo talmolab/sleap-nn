@@ -619,6 +619,9 @@ class Model(nn.Module):
                         img_hw=simcc_spec.img_hw,
                         split_ratio=simcc_spec.split_ratio,
                     )
+                    self.simcc_decode.set_target_sigma(
+                        float(head.sigma) * simcc_spec.split_ratio
+                    )
                     if getattr(head, "probpose_head", False):
                         self.probpose_head = ProbPoseSimCCHead(
                             in_channels=in_ch,
