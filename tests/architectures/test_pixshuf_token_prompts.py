@@ -430,7 +430,7 @@ def test_prompt_kernel_warm_start_between_image_and_token_space(tmp_path):
 # --------------------------------------------------------------------------- #
 # A saved config of a DINOv3 ViT-B pose model with this decoder and prompts
 # (tests/assets/model_ckpts/pixshuf_token_prompts: config, the encoder's HF config
-# and the checkpoint's non-encoder state-dict keys; no weights)
+# and the names and shapes of its non-encoder tensors; no weights)
 # --------------------------------------------------------------------------- #
 SAVED = Path(__file__).resolve().parents[1] / "assets/model_ckpts/pixshuf_token_prompts"
 
@@ -438,11 +438,12 @@ SAVED = Path(__file__).resolve().parents[1] / "assets/model_ckpts/pixshuf_token_
 def test_saved_config_builds_the_checkpoint_layout(tmp_path):
     """A saved pixshuf / token-prompt config builds its checkpoint's layout.
 
-    The ViT-B encoder is swapped for the tiny DINOv3 (no weights are fetched); every
-    state-dict key outside the encoder is the checkpoint's, and the model loads its
-    own state dict strictly.
+    The ViT-B encoder is cut to two random blocks (no weights are fetched); every
+    tensor outside the encoder has the name and shape recorded for the saved config.
     """
     import json
+
+    import transformers
 
     from sleap_nn.config.training_job_config import verify_training_cfg
     from sleap_nn.inference.loaders import _load_training_config
@@ -455,7 +456,11 @@ def test_saved_config_builds_the_checkpoint_layout(tmp_path):
     assert spec.symmetrize_pairs == SPEC.symmetrize_pairs
     pretrained = cfg.model_config.backbone_config.pretrained
     assert pretrained.vit_decoder == "pixshuf_s4_s8"
-    pretrained.model_name = _tiny_dinov3_dir(tmp_path)
+    transformers.TimmWrapperConfig(
+        architecture="vit_base_patch16_dinov3",
+        model_args={"dynamic_img_size": True, "depth": 2},
+    ).save_pretrained(tmp_path / "vit_b_2_blocks")
+    pretrained.model_name = (tmp_path / "vit_b_2_blocks").as_posix()
     pretrained.weights = False
     model = Model(
         backbone_type="pretrained",
@@ -466,8 +471,15 @@ def test_saved_config_builds_the_checkpoint_layout(tmp_path):
     assert isinstance(model.backbone.prompt_adapter, TokenSpacePromptAdapter)
     assert isinstance(model.backbone.vit_dec, PixelShufflePoseDecoder)
     assert model.backbone.vit_dec.detail_stem is not None
-    assert tuple(model.backbone.prompt_adapter.proj.weight.shape) == (32, 10, 1, 1)
-    sd = model.state_dict()
-    want = json.loads((SAVED / "state_dict_keys.json").read_text())
-    assert sorted(k for k in sd if not k.startswith("backbone.enc.")) == want
-    model.load_state_dict(sd, strict=True)
+    assert tuple(model.backbone.prompt_adapter.proj.weight.shape) == (768, 10, 1, 1)
+    # `vit_decoder_channels: 256` (the ViTPose default) means 96 mid channels here.
+    assert pretrained.vit_decoder_channels == 256
+    up1 = model.backbone.vit_dec.up1[0].weight  # before PixelShuffle(2)
+    assert tuple(up1.shape) == (96 * 4, 768, 1, 1)
+    want = json.loads((SAVED / "state_dict_shapes.json").read_text())
+    got = {
+        k: list(v.shape)
+        for k, v in model.state_dict().items()
+        if not k.startswith("backbone.enc.")
+    }
+    assert got == want
