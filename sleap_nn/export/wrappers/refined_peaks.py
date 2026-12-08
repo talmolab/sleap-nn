@@ -57,8 +57,9 @@ class WSADecode(nn.Module):
     Global confidence-map maximum per node, refined by a ``window x window``
     soft-argmax, scaled to crop pixels; sigmoids of the auxiliary heads. Every
     output is computed in fp32. Held by :class:`RefinedPeaksONNXWrapper` as
-    ``wsa_decode``, so its nodes carry that scope and the FP16-E rewrite keeps them
-    in fp32 whatever precision the rest of the graph is cast to.
+    ``wsa_decode``, so its nodes carry that scope and the rewrite for strongly typed
+    TensorRT builds keeps them in fp32 whatever precision the rest of the graph is
+    cast to (TensorRT 10's builder flags do not).
 
     Args:
         n_nodes: Number of confidence-map channels.

@@ -30,7 +30,10 @@ from sleap_nn.export.exporters.tensorrt_exporter import (  # noqa: E402
     _write_typed_graph,
     input_profiles,
 )
-from sleap_nn.export.wrappers.refined_peaks import RefinedPeaksONNXWrapper  # noqa: E402
+from sleap_nn.export.wrappers.refined_peaks import (  # noqa: E402
+    DECODE_SCOPE,
+    RefinedPeaksONNXWrapper,
+)
 from tests.export.test_refined_peaks_export import _export  # noqa: E402
 
 pytestmark = [requires_onnx, requires_onnxruntime]
@@ -142,6 +145,40 @@ def test_typed_fp16_graph(tmp_path):
     np.testing.assert_allclose(b[1], a[1], atol=1e-3)  # peak values
     err = np.abs(b[0] - a[0])
     assert err.max() < 5e-3 and np.median(err) < 1e-3
+
+
+class _PlainPose(torch.nn.Module):
+    """A confidence-map network with no ViT backbone and no auxiliary pose heads."""
+
+    def __init__(self):
+        super().__init__()
+        self.head_layers = torch.nn.Conv2d(3, 4, 3, stride=4, padding=1)
+
+    def forward(self, x):
+        return {"CenteredInstanceConfmapsHead": self.head_layers(x)}
+
+
+@pytest.mark.parametrize("precision", ["fp16", "bf16"])
+def test_whole_graph_rewrite_keeps_the_decode_fp32(tmp_path, precision):
+    """With no scope or exclusions (what a non-ViT model without pose heads, or
+    ``--no-fp32-attention-logits``, gets), the decode still runs in fp32."""
+    import onnx
+
+    wrapper = RefinedPeaksONNXWrapper(_PlainPose(), n_nodes=4, output_stride=4).eval()
+    path = _export(wrapper, tmp_path / "model.onnx")
+    typed_path, info = _write_typed_graph(path, precision, None)
+    assert info["reduced_nodes"] > 0  # the network
+    typed = onnx.load(str(typed_path))
+    low = {onnx.TensorProto.FLOAT16, onnx.TensorProto.BFLOAT16}
+    elem = {
+        v.name: v.type.tensor_type.elem_type
+        for v in onnx.shape_inference.infer_shapes(typed).graph.value_info
+    }
+    elem.update({t.name: t.data_type for t in typed.graph.initializer})
+    decode = [n for n in typed.graph.node if f"/{DECODE_SCOPE}/" in _scope_path(n)]
+    assert {"ReduceMax", "Softmax"} <= {n.op_type for n in decode}
+    reads_low = [n.name for n in decode for t in n.input if elem.get(t) in low]
+    assert not reads_low
 
 
 def test_input_profiles_cover_every_input():

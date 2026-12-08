@@ -160,12 +160,15 @@ How the reduced precisions are built depends on the TensorRT version:
   (`probpose_head/Softmax`, `probpose_head/mlp/mlp.3`,
   `probpose_head/eoks_mlp/eoks_mlp.3`, `window_soft_argmax`, `/Sigmoid`,
   `imcorr_head`, `chirality_head`, and `wsa_decode`, the refined-peaks graph's
-  decode: peak search, soft-argmax, output scaling and sigmoids, also kept fp32
-  by a whole-graph rewrite) so they remain strictly in fp32 (recorded in
+  decode: peak search, soft-argmax, output scaling and sigmoids) so they remain
+  strictly in fp32 (recorded in
   `model.trt.metadata.json` under `graph_casts.exclude_scopes` and
   `graph_casts.fp32_nodes_in_scope["excluded scope"]`). Combined with `--fuse-bn`
   (on by default), direct ViT decoders also contain zero `BatchNormalization` ops,
-  avoiding unnecessary fp32 `Cast` boundaries.
+  avoiding unnecessary fp32 `Cast` boundaries. `wsa_decode` stays fp32 in every
+  strongly typed build, also where the rest of the graph is fp16 (a model without
+  these heads, or `--no-fp32-attention-logits`); TensorRT 10's builder flags do not
+  hold it in fp32.
 
 `model.onnx` itself stays fp32. On the strongly typed path the graph TensorRT parsed is
 saved as `tensorrt_graph/model.<precision>.onnx` at the export's opset: the fp16 graph
