@@ -15,9 +15,13 @@ from torch import nn
 
 from sleap_nn.inference.bbox import DEFAULT_MAX_DETECTIONS, BBoxDecoder
 from sleap_nn.inference.layers.backends import TorchBackend
-from sleap_nn.inference.layers.bbox import BBoxStageLayer
+from sleap_nn.inference.layers.bbox import BBoxLayer, BBoxStageLayer
 from sleap_nn.inference.layers.configs import PostprocessConfig, PreprocessConfig
-from sleap_nn.inference.layers.topdown import TopDownLayer
+from sleap_nn.inference.layers.topdown import (
+    _STAGE_1_SLOT_FIELDS,
+    TopDownLayer,
+    _keep_first_slots,
+)
 from sleap_nn.inference.outputs import Outputs
 from sleap_nn.inference.predictor import Predictor
 
@@ -150,10 +154,14 @@ def test_trimmed_outputs_are_the_full_ones_cut_short(name, device):
     frames = FRAMES[name]
     n_slots = max(1, max(len(f) for f in frames))
     image = _image(len(frames), device)
-    on = _layer(frames, device=device).predict(image)  # trimming is the default
-    off = _layer(frames, device=device, trim_instances=False).predict(image)
+    layer = _layer(frames, device=device)  # trimming is the default
+    padded = _layer(frames, device=device, trim_instances=False)
+    on, off = layer.predict(image), padded.predict(image)
     _assert_prefix(on, off, n_slots)
     if name != "all empty":
+        # The pose model is given the same crops in the same order.
+        crops = [la.centered_instance_layer.crops for la in (layer, padded)]
+        assert len(crops[0]) == sum(map(len, frames)) and torch.equal(*crops)
         assert {"pred_bbox_keypoints", "pred_query_features"} <= set(_slot_fields(on))
         assert on.instance_bboxes is not None and on.pred_crop_keypoints is not None
 
@@ -169,6 +177,32 @@ def test_no_boxes_left_over_threshold_in_the_cut_slots(device):
     n = int(torch.isfinite(off.pred_bbox_scores).sum(dim=1).max())
     assert n > 16 and on.n_instances == n
     _assert_prefix(on, off, n)
+
+
+def test_every_stage_1_slot_field_is_trimmed():
+    """No per-slot field of the detector stage is left at its old width.
+
+    The detector's ``Outputs`` are given a tensor in every field, so this also
+    catches a field that ``BBoxStageLayer`` starts to pass on later, whatever option
+    it needs: add it to ``_STAGE_1_SLOT_FIELDS``.
+    """
+    other = {"preprocess_info", "pred_masks"}
+    everything = Outputs(
+        **{
+            f.name: torch.zeros(3, FULL, 4)
+            for f in attrs.fields(Outputs)
+            if f.name not in other
+        }
+    )
+    image = _image(3)
+    stage_1 = _layer(FRAMES["mixed counts"]).centroid_layer
+    with patch.object(BBoxLayer, "predict", return_value=everything):
+        passed_on = stage_1.predict(image)
+    for out in (stage_1.predict(image), passed_on):
+        names = {k for k, v in _slot_fields(out).items() if v.shape[:2] == (3, FULL)}
+        assert names == set(_STAGE_1_SLOT_FIELDS)
+        trimmed = _slot_fields(_keep_first_slots(out, 2))
+        assert {k for k, v in trimmed.items() if v.shape[:2] == (3, 2)} == names
 
 
 def test_a_full_batch_is_left_alone():

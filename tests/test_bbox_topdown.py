@@ -1889,19 +1889,20 @@ def test_gt_boxes_ignore_stale_hidden_points_of_old_files(
     np.testing.assert_array_equal(inst.points["xy"][0], stale_xy)  # unchanged
 
 
-@pytest.mark.parametrize("max_instances", [None, 2])
+@pytest.mark.parametrize(
+    "max_instances, trim_instances", [(None, True), (None, False), (2, True)]
+)
 def test_compiled_crop_model_behind_detector_pads_to_animals_found(
-    trained_pair, max_instances, monkeypatch
+    trained_pair, max_instances, trim_instances, monkeypatch
 ):
     """A compiled crop model behind a detector is padded to the animals found.
 
-    A detector without ``max_instances`` keeps up to 100 slots per frame, nearly
-    all empty, so its slot count is no bound on the crops: each crop batch must be
-    padded to its frame count times the most animals found in one of its frames
-    (as behind a centroid model), not to 100 crops per frame. With
-    ``max_instances`` the frame count times the cap is reserved. The padded size
-    only grows, each new size compiles once, and the pad crops never become
-    instances.
+    A detector without ``max_instances`` keeps 100 slots per frame, nearly all
+    empty, unless they are trimmed to the batch (``trim_instances``, the default).
+    Neither width is the number of crops: each crop batch must be padded to the
+    power of two that holds the animals found in it, the same with and without
+    trimming and with ``max_instances``. Each new size compiles once, and the pad
+    crops never become instances.
     """
     import torch._dynamo
 
@@ -1930,6 +1931,7 @@ def test_compiled_crop_model_behind_detector_pads_to_animals_found(
             device="cpu",
             batch_size=4,
             max_instances=max_instances,
+            trim_instances=trim_instances,
             peak_threshold=0.1,
         )
         layer = pred.layer
@@ -1952,12 +1954,17 @@ def test_compiled_crop_model_behind_detector_pads_to_animals_found(
     monkeypatch.undo()
     eager_outs, _ = run(use_compile=False)
 
-    found = [
-        int(torch.isfinite(o.pred_centroids).all(dim=-1).sum()) for o in eager_outs
-    ]
+    used = [torch.isfinite(o.pred_centroids).all(dim=-1) for o in eager_outs]
+    found = [int(u.sum()) for u in used]
     assert found[0] >= 1 and found[-1] >= 1
-    if max_instances is None:
-        assert eager_outs[0].pred_centroids.shape[1] > max(found)  # empty slots
+    widths = [u.shape[1] for u in used]
+    if max_instances is not None:
+        assert widths == [max_instances] * len(batches)
+    elif trim_instances:
+        # As wide as the batch needs: the last slot is used by some frame.
+        assert all(u[:, -1].any() for u in used) and max(widths) < 100
+    else:
+        assert widths == [100] * len(batches) and 100 > max(found)  # empty slots
 
     # Expected padding: each batch snaps independently to its power-of-2 bucket
     # so the short last batch drops back to a small bucket instead of staying
