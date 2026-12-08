@@ -169,6 +169,9 @@ How the reduced precisions are built depends on the TensorRT version:
   strongly typed build, also where the rest of the graph is fp16 (a model without
   these heads, or `--no-fp32-attention-logits`); TensorRT 10's builder flags do not
   hold it in fp32.
+  **Changed since 0.4.0a2:** those whole-graph fp16 engines computed the decode in fp16,
+  so re-exporting one can change its peaks slightly. Every strongly typed fp16 or bf16
+  refined-peaks export now lists `wsa_decode` in `graph_casts.exclude_scopes`.
 
 `model.onnx` itself stays fp32. On the strongly typed path the graph TensorRT parsed is
 saved as `tensorrt_graph/model.<precision>.onnx` at the export's opset: the fp16 graph
