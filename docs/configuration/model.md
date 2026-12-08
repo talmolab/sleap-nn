@@ -648,6 +648,8 @@ model_config:
 | `stacks` | int | `1` | Number of decoder stacks |
 | `convs_per_block` | int | `2` | Convolutions per block |
 | `output_stride` | int | `1` | Output resolution divisor |
+| `prompt_channels` | int | `0` | **Experimental.** Input channels of the zero-initialized spatial prompt adapter (`centered_instance` only); must match the data config's prompt settings (see [Spatial prompts](../guides/topdown-pose-options.md#spatial-prompts)). `0`: no adapter |
+| `prompt_sigma` / `prompt_vis_power` | float | `16.0` / `1.0` | Prompt map width in crop pixels at inference, and the power applied to detector visibilities (`1.0`: use the data config's value); both must be positive |
 
 ### ConvNextConfig
 
@@ -1111,7 +1113,7 @@ RF-DETR's; the [guide](../guides/bbox-detr.md) gives animal defaults.
 | `set_cost_giou` | float | `2.0` | Matcher weight of the GIoU cost |
 | `focal_alpha` | float | `0.25` | Alpha of the matcher's focal cost and of the IA-BCE soft target |
 | `focal_gamma` | float | `2.0` | Gamma of the matcher's focal cost and of the IA-BCE negative weight |
-| `lr_component_decay` | float | `0.7` | The decoder trains at `lr * lr_component_decay`, the backbone at `lr * encoder_lr_scale * lr_component_decay^2` (times its layer decay), everything else at `lr` |
+| `lr_component_decay` | float | `0.7` | The decoder trains at `lr * lr_component_decay`, the backbone at `lr * encoder_lr_scale * lr_component_decay^2` (times its layer decay), everything else at `lr`. A from-scratch `unet` backbone has no pretrained weights to protect and trains at `lr` |
 | `keypoints` | dict | `null` | Experimental: also predict keypoints per query, boxes and poses in one pass (see below). `null`: a box detector only; left out of the saved config while unset |
 
 ### bbox_detr.detr.keypoints (experimental)

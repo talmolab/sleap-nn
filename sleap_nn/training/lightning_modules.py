@@ -2533,6 +2533,8 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             float(self.model.simcc_spec.split_ratio) if self._is_simcc else 2.0
         )
         self._simcc_sigma_bins = float(cm_cfg.sigma) * self._simcc_split_ratio
+        if self._is_simcc:
+            self.model.simcc_decode.set_target_sigma(self._simcc_sigma_bins)
         self._probpose_loss_weight = float(
             getattr(cm_cfg, "probpose_loss_weight", 0.002) or 0.0
         )
@@ -2543,6 +2545,8 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         self._imcorr_loss_weight = float(
             getattr(cm_cfg, "imcorr_loss_weight", 0.01) or 0.0
         )
+        #: Per-stage ``[[correct pos, neg], [count pos, neg]]`` sums of this epoch.
+        self._epoch_chirality: Dict[str, torch.Tensor] = {}
         self._chirality_loss_weight = float(
             getattr(cm_cfg, "chirality_loss_weight", 0.0005) or 0.0
         )
@@ -2856,22 +2860,54 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         )
 
     def _log_chirality_metrics(self, stage: str, metrics: Dict) -> None:
-        """Log the chirality accuracy, overall and per class.
+        """Log the overall chirality accuracy and accumulate the per-class ones.
 
-        A class missing from a batch is logged with weight 0 instead of skipped:
-        with ``sync_dist`` every rank must log the same keys in the same order.
+        The per-class sums stay on the device (no host sync per step);
+        `_log_epoch_chirality` logs them at the end of the epoch.
         """
         self._log_epoch(f"{stage}/chirality_acc", metrics["chirality_acc"])
-        for cls in ("pos", "neg"):
-            self.log(
-                f"{stage}/chirality_{cls}_acc",
-                torch.nan_to_num(metrics[f"chirality_{cls}_acc"], nan=0.0),
-                prog_bar=False,
-                on_step=False,
-                on_epoch=True,
-                sync_dist=True,
-                batch_size=int(metrics[f"chirality_{cls}_count"]),
-            )
+        counts = torch.stack([metrics[f"chirality_{c}_count"] for c in ("pos", "neg")])
+        accs = torch.stack([metrics[f"chirality_{c}_acc"] for c in ("pos", "neg")])
+        # A class missing from the batch has accuracy NaN and count 0.
+        sums = torch.stack([torch.nan_to_num(accs, nan=0.0) * counts, counts]).detach()
+        total = self._epoch_chirality.get(stage)
+        self._epoch_chirality[stage] = sums if total is None else total + sums
+
+    def _log_epoch_chirality(self, stage: str) -> None:
+        """Log ``{stage}/chirality_{pos,neg}_acc`` over the epoch's samples.
+
+        A class with no samples this epoch is not logged. A collective under DDP
+        (the sums are reduced across ranks), so every rank of a model with a
+        chirality head calls it, and then logs the same keys.
+        """
+        if getattr(self.model, "chirality_head", None) is None:
+            return
+        sums = self._epoch_chirality.pop(stage, None)
+        if sums is None:
+            sums = torch.zeros(2, 2, device=self.device)
+        if self.trainer.world_size > 1:
+            sums = self.trainer.strategy.reduce(sums, reduce_op="sum")
+        correct, counts = sums.tolist()
+        for cls, n_correct, n in zip(("pos", "neg"), correct, counts):
+            if n > 0:
+                self.log(
+                    f"{stage}/chirality_{cls}_acc",
+                    n_correct / n,
+                    prog_bar=False,
+                    on_step=False,
+                    on_epoch=True,
+                    sync_dist=False,
+                )
+
+    def on_train_epoch_end(self):
+        """Base epoch logs, then the per-class chirality accuracies."""
+        super().on_train_epoch_end()
+        self._log_epoch_chirality("train")
+
+    def on_validation_epoch_end(self):
+        """Base epoch logs, then the per-class chirality accuracies."""
+        super().on_validation_epoch_end()
+        self._log_epoch_chirality("val")
 
     def _probpose_terms(self, outputs, batch, X, y_preds, stage: str, total=None):
         """ProbPose BCE and expected-OKS losses (experimental; logged per epoch).
@@ -3160,8 +3196,8 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             )
 
         # Exact algebraic view-factored chirality: permute bilateral GT targets
-        # (L <-> R) for positive-handedness (ventral) samples while ChiralityHead
-        # trains on original ch_targets.
+        # (L <-> R) for positive-handedness samples while ChiralityHead trains on
+        # the original ch_targets.
         train_batch = batch
         if (
             self._chirality_view_factored
@@ -7042,7 +7078,8 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
     * **Parameter groups** (RF-DETR's ``get_param_dict``): the backbone trains at
       ``lr * encoder_lr_scale * lr_component_decay ** 2`` times its layer decay
       (``layer_decay``), the decoder at ``lr * lr_component_decay``, everything
-      else at ``lr``. With ``weight_decay`` set, every parameter decays except
+      else at ``lr``. A backbone trained from scratch (``trains_at_base_lr``: the
+      UNet) has no pretrained weights to protect, so it trains at ``lr`` too. With ``weight_decay`` set, every parameter decays except
       backbone norms, biases and embeddings (:data:`DETR_BACKBONE_NO_DECAY`), and
       backbone position embeddings / special tokens by name (timm's
       ``cls_token`` / ``reg_token``: :func:`~sleap_nn.training.optim.
@@ -7187,7 +7224,15 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
 
         backbone_groups = None
         groups_fn = getattr(backbone, "encoder_param_groups", None)
-        if groups_fn is not None:
+        if getattr(backbone, "trains_at_base_lr", False):
+            if (self.encoder_lr_scale not in (None, 1.0)) or self.layer_decay:
+                logger.warning(
+                    "trainer_config.optimizer.encoder_lr_scale / layer_decay apply to "
+                    "pretrained backbones only; this bbox_detr backbone trains at the "
+                    "base learning rate."
+                )
+            backbone_groups = []
+        elif groups_fn is not None:
             backbone_groups = groups_fn(
                 backbone_lr, encoder_lr_scale=1.0, layer_decay=self.layer_decay
             )
@@ -7243,7 +7288,7 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
         params = []
         for group in self._trainable_param_groups():
             rest = {k: v for k, v in group.items() if k != "params"}
-            name = rest.pop("name")
+            group_name = rest.pop("name")
             decay, no_decay = [], []
             for p in group["params"]:
                 name = name_of.get(id(p), "")
@@ -7263,7 +7308,7 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
                             **rest,
                             "params": half,
                             "weight_decay": half_wd,
-                            "name": f"{name}/{suffix}",
+                            "name": f"{group_name}/{suffix}",
                         }
                     )
         kwargs: Dict[str, Any] = dict(lr=self.lr, amsgrad=self.amsgrad, weight_decay=wd)

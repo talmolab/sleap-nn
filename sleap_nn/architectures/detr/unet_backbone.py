@@ -28,6 +28,9 @@ class UNetDetrBackbone(FreezableEncoderMixin, nn.Module):
     """
 
     supports_encoder_autocast = True
+    #: No pretrained encoder to protect: the optimizer gives every parameter the base
+    #: learning rate instead of RF-DETR's backbone discount.
+    trains_at_base_lr = True
 
     def __init__(
         self,

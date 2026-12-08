@@ -14,6 +14,8 @@ from sleap_nn.config.model_config import (
     ModelConfig,
     BackboneConfig,
     UNetConfig,
+    UNetLargeRFConfig,
+    UNetMediumRFConfig,
     ConvNextConfig,
     SwinTConfig,
     SwinTBaseConfig,
@@ -58,6 +60,37 @@ def default_config():
 def test_default_initialization(default_config):
     """Test default initialization of ModelConfig."""
     assert default_config.init_weights == "default"
+
+
+@pytest.mark.parametrize(
+    "config_type", [UNetConfig, UNetMediumRFConfig, UNetLargeRFConfig]
+)
+def test_unet_prompt_options_are_validated(config_type):
+    config_type(prompt_channels=10, prompt_sigma=4.0, prompt_vis_power=0.5)
+    for key, value in (
+        ("prompt_channels", -3),
+        ("prompt_sigma", 0.0),
+        ("prompt_vis_power", -1.0),
+    ):
+        with pytest.raises(ValueError, match=key):
+            config_type(**{key: value})
+
+
+def test_invalid_unet_prompt_channels_fail_at_config_load():
+    from sleap_nn.config.training_job_config import verify_training_cfg
+
+    cfg = OmegaConf.create(
+        {
+            "data_config": {"train_labels_path": ["labels.slp"]},
+            "model_config": {
+                "backbone_config": {"unet": {"prompt_channels": -3}},
+                "head_configs": {"single_instance": {"confmaps": {"sigma": 2.0}}},
+            },
+            "trainer_config": {},
+        }
+    )
+    with pytest.raises(ValueError, match="prompt_channels"):
+        verify_training_cfg(cfg)
 
 
 def test_invalid_pre_trained_weights(caplog):

@@ -106,7 +106,7 @@ def test_unet_detr_backbone_and_4kp_box_distiller(tmp_path):
     def _make_detr_cfg(part_names, filters=16, dn=True):
         hc = OmegaConf.structured(get_head_configs("bbox_detr"))
         hc.bbox_detr.detr.update(
-            categories=["mouse"],
+            categories=["animal"],
             hidden_dim=32,
             num_queries=12,
             group_detr=1,
@@ -227,6 +227,43 @@ def test_unet_detr_backbone_and_4kp_box_distiller(tmp_path):
         for p in student.model.detr.keypoint_embed.parameters()
     )
     assert distiller.projector.weight.grad.abs().sum() > 0
+
+
+def test_unet_detr_backbone_trains_at_the_base_lr():
+    """No RF-DETR backbone discount for a backbone without pretrained weights."""
+    hc = OmegaConf.structured(get_head_configs("bbox_detr"))
+    hc.bbox_detr.detr.update(
+        categories=["animal"],
+        hidden_dim=32,
+        num_queries=4,
+        group_detr=1,
+        dec_layers=2,
+        sa_nheads=2,
+        ca_nheads=4,
+        dim_feedforward=64,
+        num_select=4,
+    )
+    unet = UNetConfig(in_channels=3, filters=8, max_stride=32, output_stride=16)
+    module = BBoxDetrLightningModule(
+        model_type="bbox_detr",
+        backbone_type="unet",
+        backbone_config=OmegaConf.create(
+            {"unet": OmegaConf.to_container(OmegaConf.structured(unet))}
+        ),
+        head_configs=hc,
+        learning_rate=1e-3,
+    )
+    for encoder_lr_scale, layer_decay in ((None, None), (1.5, 0.8)):
+        module.encoder_lr_scale = encoder_lr_scale
+        module.layer_decay = layer_decay
+        groups = module._trainable_param_groups()
+        lr_of = {id(p): g["lr"] for g in groups for p in g["params"]}
+        assert len(lr_of) == sum(len(g["params"]) for g in groups)
+        for p in module.model.backbone.parameters():
+            assert lr_of[id(p)] == pytest.approx(1e-3)
+        # The decoder keeps RF-DETR's component decay.
+        for p in module.model.detr.decoder.parameters():
+            assert lr_of[id(p)] == pytest.approx(0.7e-3)
 
 
 @pytest.mark.parametrize("stem_stride,output_stride", [(None, 8), (2, 1), (2, 4)])

@@ -28,6 +28,9 @@ class UNetConfig:
         stacks: (int) Number of upsampling blocks in the decoder. *Default*: `1`.
         convs_per_block: (int) Number of convolutional layers per block. *Default*: `2`.
         output_stride: (int) The stride of the output confidence maps relative to the input image. This is the reciprocal of the resolution, e.g., an output stride of 2 results in confidence maps that are 0.5x the size of the input. Increasing this value can considerably speed up model performance and decrease memory requirements, at the cost of decreased spatial resolution. *Default*: `1`.
+        prompt_channels: (int) **Experimental.** Input channels of the zero-initialized spatial prompt adapter (`centered_instance` models); must equal the number of channels the `data_config.preprocessing` prompt settings draw. `0` builds no adapter. *Default*: `0`.
+        prompt_sigma: (float) Gaussian width of the prompt maps in crop pixels at inference. Must be positive. *Default*: `16.0`.
+        prompt_vis_power: (float) Power applied to stage-1 visibilities before drawing them at inference (`1.0`: use the data config's value). Must be positive. *Default*: `1.0`.
     """
 
     in_channels: int = 1
@@ -41,9 +44,9 @@ class UNetConfig:
     stacks: int = 1
     convs_per_block: int = 2
     output_stride: int = 1
-    prompt_channels: int = 0
-    prompt_sigma: float = 16.0
-    prompt_vis_power: float = 1.0
+    prompt_channels: int = field(default=0, validator=validators.ge(0))
+    prompt_sigma: float = field(default=16.0, validator=validators.gt(0))
+    prompt_vis_power: float = field(default=1.0, validator=validators.gt(0))
 
 
 @define
@@ -62,6 +65,9 @@ class UNetLargeRFConfig(UNetConfig):
         stacks: (int) Number of upsampling blocks in the decoder. *Default*: `1`.
         convs_per_block: (int) Number of convolutional layers per block. *Default*: `2`.
         output_stride: (int) The stride of the output confidence maps relative to the input image. This is the reciprocal of the resolution, e.g., an output stride of 2 results in confidence maps that are 0.5x the size of the input. Increasing this value can considerably speed up model performance and decrease memory requirements, at the cost of decreased spatial resolution. *Default*: `1`.
+        prompt_channels: (int) **Experimental.** Input channels of the zero-initialized spatial prompt adapter (`centered_instance` models); must equal the number of channels the `data_config.preprocessing` prompt settings draw. `0` builds no adapter. *Default*: `0`.
+        prompt_sigma: (float) Gaussian width of the prompt maps in crop pixels at inference. Must be positive. *Default*: `16.0`.
+        prompt_vis_power: (float) Power applied to stage-1 visibilities before drawing them at inference (`1.0`: use the data config's value). Must be positive. *Default*: `1.0`.
     """
 
     in_channels: int = 1
@@ -75,9 +81,9 @@ class UNetLargeRFConfig(UNetConfig):
     stacks: int = 1
     convs_per_block: int = 2
     output_stride: int = 1
-    prompt_channels: int = 0
-    prompt_sigma: float = 16.0
-    prompt_vis_power: float = 1.0
+    prompt_channels: int = field(default=0, validator=validators.ge(0))
+    prompt_sigma: float = field(default=16.0, validator=validators.gt(0))
+    prompt_vis_power: float = field(default=1.0, validator=validators.gt(0))
 
 
 @define
@@ -96,6 +102,9 @@ class UNetMediumRFConfig(UNetConfig):
         stacks: (int) Number of upsampling blocks in the decoder. *Default*: `1`.
         convs_per_block: (int) Number of convolutional layers per block. *Default*: `2`.
         output_stride: (int) The stride of the output confidence maps relative to the input image. This is the reciprocal of the resolution, e.g., an output stride of 2 results in confidence maps that are 0.5x the size of the input. Increasing this value can considerably speed up model performance and decrease memory requirements, at the cost of decreased spatial resolution. *Default*: `1`.
+        prompt_channels: (int) **Experimental.** Input channels of the zero-initialized spatial prompt adapter (`centered_instance` models); must equal the number of channels the `data_config.preprocessing` prompt settings draw. `0` builds no adapter. *Default*: `0`.
+        prompt_sigma: (float) Gaussian width of the prompt maps in crop pixels at inference. Must be positive. *Default*: `16.0`.
+        prompt_vis_power: (float) Power applied to stage-1 visibilities before drawing them at inference (`1.0`: use the data config's value). Must be positive. *Default*: `1.0`.
     """
 
     in_channels: int = 1
@@ -109,9 +118,9 @@ class UNetMediumRFConfig(UNetConfig):
     stacks: int = 1
     convs_per_block: int = 2
     output_stride: int = 1
-    prompt_channels: int = 0
-    prompt_sigma: float = 16.0
-    prompt_vis_power: float = 1.0
+    prompt_channels: int = field(default=0, validator=validators.ge(0))
+    prompt_sigma: float = field(default=16.0, validator=validators.gt(0))
+    prompt_vis_power: float = field(default=1.0, validator=validators.gt(0))
 
 
 @define

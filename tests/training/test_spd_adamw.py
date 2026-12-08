@@ -31,55 +31,56 @@ def test_groups_without_spd_match_adamw_exactly():
         assert torch.equal(x, y)
 
 
-def test_selective_radial_contraction_outward_only_and_cold_start():
-    anchor = torch.zeros(4, 3)
-    g = torch.ones(4, 3)
-
-    def run(grad, init_val=2.0, lam=0.5):
-        p = torch.nn.Parameter(torch.full((4, 3), init_val))
-        q = torch.nn.Parameter(torch.full((4, 3), init_val))
-        spd = SPDAdamW(
-            [{"params": [p], "spd": True}],
-            lr=0.1,
-            spd_lambda=lam,
-            spd_anchors={id(p): anchor},
-        )
-        ref = torch.optim.AdamW([q], lr=0.1, weight_decay=0.0)
-        _step(spd, [p], [grad])
-        _step(ref, [q], [grad])
-        return p.detach(), q.detach()
-
-    # Moving AWAY from anchor (p=+2, grad=-1 => -g=+1 => d_new > d_old):
-    # exact geometric identity ||p - anchor|| == d_old + (1 - lam) * (d_new - d_old).
-    p_out, q_out = run(-g, init_val=2.0, lam=0.5)
-    d_old = torch.full((4, 3), 2.0).norm()
-    d_new = (q_out - anchor).norm()
-    expected_d = d_old + 0.5 * (d_new - d_old)
-    assert torch.allclose((p_out - anchor).norm(), expected_d, atol=1e-5)
-
-    # Moving TOWARD anchor (p=+2, grad=+1 => -g=-1 => d_new < d_old):
-    # inward step passes through unchanged (exact match to pure AdamW with wd=0).
-    p_in, q_in = run(g, init_val=2.0, lam=0.5)
-    assert torch.allclose(p_in, q_in, atol=1e-6)
-
-    # Starting right at the anchor, steady gradients still move the weights.
-    p_cold = torch.nn.Parameter(anchor.clone())
-    q_cold = torch.nn.Parameter(anchor.clone())
+def _spd_and_adamw(init, lam, anchor):
+    """The same parameter under SPDAdamW and under AdamW without decay."""
+    p, q = (torch.nn.Parameter(init.clone()) for _ in range(2))
     spd = SPDAdamW(
-        [{"params": [p_cold], "spd": True}],
-        lr=0.05,
-        spd_lambda=0.25,
-        spd_anchors={id(p_cold): anchor},
+        [{"params": [p], "spd": True}],
+        lr=0.1,
+        spd_lambda=lam,
+        spd_anchors={id(p): anchor},
     )
-    ref = torch.optim.AdamW([q_cold], lr=0.05, weight_decay=0.0)
-    for _ in range(10):
-        _step(spd, [p_cold], [-g])
-        _step(ref, [q_cold], [-g])
-    assert (p_cold - anchor).norm() > 0.65 * (q_cold - anchor).norm()
+    return p, q, spd, torch.optim.AdamW([q], lr=0.1, weight_decay=0.0)
 
-    # spd_lambda=1 never lets the distance grow: from the anchor, nothing moves.
-    frozen, _ = run(-g, init_val=0.0, lam=1.0)
-    assert torch.allclose(frozen, anchor, atol=1e-6)
+
+@pytest.mark.parametrize("lam", [0.5, 1.0])
+def test_steps_the_gradient_supports_pass_through(lam):
+    anchor = torch.zeros(4, 3)
+    outward, inward = -torch.ones(4, 3), torch.ones(4, 3)
+    # (start, gradients): away from the anchor along the descent direction, from
+    # the anchor itself, and back toward the anchor.
+    for start, grads in (
+        (2.0, [outward] * 5),
+        (0.0, [outward] * 5),
+        (2.0, [inward] * 5),
+    ):
+        p, q, spd, ref = _spd_and_adamw(torch.full((4, 3), start), lam, anchor)
+        for grad in grads:
+            _step(spd, [p], [grad])
+            _step(ref, [q], [grad])
+        assert torch.equal(p, q)
+        assert not torch.equal(p, torch.full((4, 3), start))
+
+
+@pytest.mark.parametrize("lam", [0.5, 0.75, 1.0])
+def test_unsupported_outward_steps_are_contracted(lam):
+    anchor = torch.zeros(4, 3)
+    p, q, spd, ref = _spd_and_adamw(torch.full((4, 3), 2.0), lam, anchor)
+    # A supported step builds up outward momentum ...
+    for opt, param in ((spd, p), (ref, q)):
+        _step(opt, [param], [-torch.ones(4, 3)])
+    assert torch.equal(p, q)
+    d_old = (p.detach() - anchor).norm()
+    # ... which carries the next step outward, against its gradient.
+    for opt, param in ((spd, p), (ref, q)):
+        _step(opt, [param], [torch.full((4, 3), 0.1)])
+    d_new = (q.detach() - anchor).norm()
+    assert d_new > d_old + 1e-2
+    expected = d_old + (1.0 - lam) * (d_new - d_old)
+    assert torch.allclose((p.detach() - anchor).norm(), expected, atol=1e-5)
+    # Only the distance changes, not the direction from the anchor.
+    scale = expected / d_new
+    assert torch.allclose(p - anchor, scale * (q - anchor), atol=1e-5)
 
 
 def test_spd_lambda_zero_and_validation():

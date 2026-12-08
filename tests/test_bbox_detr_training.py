@@ -658,6 +658,13 @@ def test_param_groups_follow_rfdetr(tiny_import):
             expected_lr, expected_wd = lr, wd
         assert group["lr"] == pytest.approx(expected_lr), name
         assert group["weight_decay"] == expected_wd, name
+    # Groups are named after the learning-rate group (the `perf/lr/<name>` metrics).
+    group_names = [g["name"] for g in optimizer.param_groups]
+    assert len(set(group_names)) == len(group_names)
+    assert {"base/decay", "decoder/decay"} <= set(group_names)
+    for group_name in group_names:
+        assert group_name.startswith(("base/", "decoder/", "backbone/"))
+        assert group_name.endswith(("/decay", "/no_decay"))
     # Spot checks of RF-DETR's weight-decay rule.
     names = {id(p): n for n, p in trainable.items()}
     by_name = {names[k]: g for k, g in group_of.items()}

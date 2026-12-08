@@ -328,6 +328,29 @@ otherwise.
   `*.trace_head.*`, and `*.dataset_residual_head.*` keys so checkpoints reload
   strictly (`strict=True`).
 
+## Between 0.4 pre-releases
+
+- **`SPDAdamW` (experimental) follows the paper from 0.4.0a3.** Selective Projection
+  Decay pulls an encoder weight matrix back toward its pretrained value only when its
+  gradient points back there. 0.4.0a2 had that condition but sized the pull by the
+  length of the whole step, so it also pulled on steps that did not move away. From
+  0.4.0a3 the pull removes the fraction `optimizer.spd_lambda` of the step's increase
+  in distance, and nothing otherwise. Who: runs with `optimizer_name: SPDAdamW`, which
+  do not reproduce 0.4.0a2; a good `spd_lambda` may differ. No switch. See
+  [SPDAdamW](topdown-pose-options.md#spdadamw-and-gram-anchoring).
+- **Models and configs saved by 0.4.0a3 do not all work in 0.4.0a2.** A saved config
+  lists every option, at its off value when unused, and 0.4.0a2 does not have the new
+  ones: `trainer_config.qat` and `save_preview`, `backbone_config.unet.prompt_*`,
+  `backbone_config.pretrained.prompt_token_space` and
+  `head_configs.centered_instance.confmaps.chirality_feature_source` /
+  `chirality_pos_weight`. 0.4.0a2 refuses to train from any config saved by 0.4.0a3
+  (`Key 'qat' not in 'TrainerConfig'`, or another of these keys), and cannot predict
+  with a `centered_instance` model trained by 0.4.0a3; other model types predict. Who:
+  anyone who trains on one machine and runs the model, or continues training, on
+  another, such as a remote worker. Upgrade both; or, when the options are unused,
+  delete these keys from a copy of `training_config.yaml`. The other direction works:
+  0.4.0a3 reads what 0.4.0a2 saved.
+
 ## Configs saved by other builds
 
 A config saved by another sleap-nn build (a development branch or a fork)

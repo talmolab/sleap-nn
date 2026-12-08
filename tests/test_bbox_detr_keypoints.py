@@ -723,7 +723,7 @@ def test_box_distillation_refuses_box_only_teacher_for_keypoint_student(monkeypa
 
     class Student:
         model_type = "bbox_detr"
-        categories = ["mouse"]
+        categories = ["animal"]
 
     torch.manual_seed(0)
     Student.model = torch.nn.Module()
@@ -734,7 +734,7 @@ def test_box_distillation_refuses_box_only_teacher_for_keypoint_student(monkeypa
     t_cfg = OmegaConf.create(
         {
             "model_config": {
-                "head_configs": {"bbox_detr": {"detr": {"categories": ["mouse"]}}}
+                "head_configs": {"bbox_detr": {"detr": {"categories": ["animal"]}}}
             }
         }
     )
