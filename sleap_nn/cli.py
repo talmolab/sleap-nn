@@ -4691,8 +4691,8 @@ def _common_inference_options(f):
             help="Adaptive distance-gate strength: drop foreground pixels whose "
             "offset-predicted center exceeds alpha*sqrt(area/pi) from their "
             "assigned center (a scale-free stray-pixel/phantom filter). Unset "
-            "(default) keeps the byte-for-byte argmin grouping. Recommended "
-            "dense-mice value ~0.5; opt-in, validate before relying on it "
+            "(default) keeps the byte-for-byte argmin grouping. Recommended value "
+            "for crowded animals: ~0.5; opt-in, validate before relying on it "
             "(bottom-up segmentation models only).",
         ),
         click.option(
