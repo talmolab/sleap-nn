@@ -340,7 +340,9 @@ def test_token_adapter_pads_a_target_only_prompt():
         )
 
 
-@pytest.mark.parametrize("hw,max_stride", [((96, 64), 16), ((80, 48), 32)])
+@pytest.mark.parametrize(
+    "hw,max_stride", [((96, 64), 16), ((80, 48), 32), ((18, 40), 32)]
+)
 def test_token_grid_prompt_traced_like_eager(tmp_path, hw, max_stride):
     """A token-grid prompt under tracing is padded to the padded image's token grid.
 
@@ -349,7 +351,8 @@ def test_token_grid_prompt_traced_like_eager(tmp_path, hw, max_stride):
     ``max_stride`` (6x4 -> 16x16, then resized by the adapter): the traced model
     with token-grid prompts gives the eager model's outputs for the full-resolution
     prompts they pool from, padded like the export (96x64: no padding; 80x48 with
-    max_stride 32: image 96x64, prompt 5x3 -> 6x4).
+    max_stride 32: image 96x64, prompt 5x3 -> 6x4; 18x40, which does not tile the
+    token grid: image 32x64, prompt 2x3 -> 2x4).
     """
     from torch import nn
 
@@ -361,7 +364,8 @@ def test_token_grid_prompt_traced_like_eager(tmp_path, hw, max_stride):
     g = torch.Generator().manual_seed(1)
     x = torch.rand(2, 3, h, w, generator=g)
     full = torch.rand(2, 10, h, w, generator=g)
-    token = F.avg_pool2d(full, 16)
+    gh, gw = -(-h // 16), -(-w // 16)  # cells that hold part of the image
+    token = F.avg_pool2d(F.pad(full, (0, gw * 16 - w, 0, gh * 16 - h)), 16)
     with torch.no_grad(), padded_like_export():
         ref = model(x, prompt=full)[HEAD]
 

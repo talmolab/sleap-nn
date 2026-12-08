@@ -143,7 +143,10 @@ def _pad_to_stride_traced(x: torch.Tensor, max_stride: int) -> torch.Tensor:
 
 
 def _pad_prompt_to_stride_traced(
-    prompt: torch.Tensor, image: torch.Tensor, max_stride: int
+    prompt: torch.Tensor,
+    image: torch.Tensor,
+    max_stride: int,
+    token_stride: Optional[int] = None,
 ) -> torch.Tensor:
     """Pad a spatial prompt like its (unpadded) ``image``, in a traced graph.
 
@@ -152,12 +155,26 @@ def _pad_prompt_to_stride_traced(
     token-space prompt, ``image / token_stride``, which the export of a
     ``TokenSpacePromptAdapter`` model takes): it is padded to the matching multiple
     of its grid, ``max_stride / token_stride``, so it stays the padded image's
-    token grid.
+    token grid. A prompt on neither grid is padded by its own ratio to the image.
+
+    Args:
+        prompt: ``(B, C_prompt, H, W)`` prompt.
+        image: The image the prompt belongs to, before padding.
+        max_stride: The stride the image is padded to.
+        token_stride: The backbone's token stride; ``None`` if it has no token grid.
     """
     if prompt.shape[-2] >= image.shape[-2] and prompt.shape[-1] >= image.shape[-1]:
         return _pad_to_stride_traced(prompt, max_stride)
     # Token-grid prompts are exported at a static size.
-    ratio = max(1, int(image.shape[-2]) // max(1, int(prompt.shape[-2])))
+    image_hw = [int(n) for n in image.shape[-2:]]
+    prompt_hw = [int(n) for n in prompt.shape[-2:]]
+    ratio = max(1, image_hw[0] // max(1, prompt_hw[0]))
+    if token_stride and all(
+        p in (n // token_stride, math.ceil(n / token_stride))
+        for p, n in zip(prompt_hw, image_hw)
+    ):
+        # The ratio is not the stride for an image that does not tile the grid.
+        ratio = int(token_stride)
     return _pad_to_stride_traced(prompt, max(1, max_stride // ratio))
 
 
@@ -854,7 +871,10 @@ class Model(nn.Module):
         ):
             if prompt is not None:
                 prompt = _pad_prompt_to_stride_traced(
-                    prompt, x, int(self.backbone_config.max_stride)
+                    prompt,
+                    x,
+                    int(self.backbone_config.max_stride),
+                    token_stride=getattr(self.backbone, "token_stride", None),
                 )
             x = _pad_to_stride_traced(x, int(self.backbone_config.max_stride))
 
