@@ -320,7 +320,8 @@ layer is the largest of:
   (validation) labels. `--calibration` prepares frames for box detectors; for other
   models pass `--act-amax`.
 
-With neither, `nvfp4` refuses to build (there is no default range). `mxfp8` needs no
+With neither, or when a selected layer of the graph is in none of them, `nvfp4`
+refuses to build (there is no default range). `mxfp8` needs no
 ranges (`--calibration` / `--act-amax` are ignored).
 
 **What the export checks.** The rewritten graph
@@ -350,6 +351,9 @@ sleap-nn export models/detector_qat -o exports/det_576_nvfp4 --format tensorrt \
   --calibration labels.val.slp --max-batch-size 32 --opt-batch-size 16 \
   --workspace-size-gb 10
 ```
+
+As in `fp16`, a `bbox_detr` detector's activations can overflow in these engines (the
+export warns when the fp32 attention logits do not apply).
 
 Large batch profiles of ViT-B detectors need more TensorRT workspace than the
 default (`--workspace-size-gb 10` at batch 32 and 768 x 1024).

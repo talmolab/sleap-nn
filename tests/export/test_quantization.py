@@ -1,5 +1,6 @@
-"""MXFP8 / NVFP4 export (`sleap_nn.export.quantization`): encoders, layer mapping,
-graph rewrites, calibration and the exporter / CLI plumbing.
+"""MXFP8 / NVFP4 export (`sleap_nn.export.quantization`): layer mapping, graph
+rewrites, calibration and the exporter / CLI plumbing (number formats:
+``test_quantization_formats.py``; checks that need no onnx: ``test_quantization_cli.py``).
 
 CPU only: the graph-level parts run on a tiny random-init plain ViT exported to
 ONNX; TensorRT builds are covered by ``test_quantization_trt.py`` (GPU).
@@ -615,6 +616,87 @@ def test_cli_refuses_quantized_bundles(tmp_path):
         export, [str(a), str(b), "--precision", "mxfp8", "--format", "tensorrt"]
     )
     assert result.exit_code != 0 and "one model directory" in result.output
+
+
+def _build_spec(tiny_vit, tiny_graphs, tmp_path, amax, targets=()):
+    """`sleap-nn export --precision nvfp4 --act-amax`'s quantization spec."""
+    from sleap_nn.export.cli import _build_quantization_spec
+
+    model, wrapper = tiny_vit
+    path = save_act_amax(tmp_path / "amax.json", amax)
+    return _build_quantization_spec(
+        "nvfp4",
+        torch_model=model,
+        wrapper=wrapper,
+        model_type="single_instance",
+        model_path=tmp_path,
+        ckpt_path=tmp_path / "best.ckpt",
+        onnx_path=tiny_graphs[0],
+        cfg=None,
+        backbone_type="pretrained",
+        quant_targets=tuple(targets),
+        act_amax=path,
+        calibration=(),
+        calibration_frames=16,
+        graph_shape=(1, 3, 64, 64),
+        input_scale=1.0,
+        max_hw=(None, None),
+        input_dtype="uint8",
+        input_channels=3,
+        device="cpu",
+    )
+
+
+def test_cli_refuses_layers_without_an_amax(tiny_vit, tiny_graphs, tmp_path):
+    """Selected layers the saved ranges do not cover are a CLI error before the build;
+    a layer that never runs needs no range."""
+    import click
+
+    model, _ = tiny_vit
+    names = list(select_quant_targets(model, None, 16))
+    covered = {n: 3.0 for n in names[1:]}
+    with pytest.raises(click.ClickException, match="1 of the 12 selected") as e:
+        _build_spec(tiny_vit, tiny_graphs, tmp_path, covered)
+    assert names[0] in str(e.value) and "--quant-targets" in str(e.value)
+    with pytest.raises(click.ClickException, match="1 of the 12 selected"):
+        _build_spec(tiny_vit, tiny_graphs, tmp_path, {**covered, names[0]: 0.0})
+    # --quant-targets picks the covered layers only.
+    spec = _build_spec(tiny_vit, tiny_graphs, tmp_path, covered, names[1:])
+    assert set(spec.modules) == set(spec.act_amax) == set(names[1:])
+    model.never_runs = torch.nn.Linear(D, D)
+    try:
+        spec = _build_spec(
+            tiny_vit, tiny_graphs, tmp_path, covered, names[1:] + ["never_runs"]
+        )
+    finally:
+        del model.never_runs
+    assert "never_runs" in spec.modules and "never_runs" not in spec.act_amax
+
+
+@pytest.mark.parametrize("precision", ["fp16", "mxfp8", "nvfp4", "bf16"])
+def test_cli_warns_of_fp16_overflow_in_detr_engines(tmp_path, monkeypatch, precision):
+    """mxfp8 / nvfp4 engines are the fp16 graph: the `bbox_detr` warning covers them."""
+    import sleap_nn.export.cli as export_cli
+    import sleap_nn.export.exporters as exporters
+    from tests.export.test_fp16e_export_and_predictor import _make_keypoint_detr_run_dir
+
+    def fake_export_to_tensorrt(model, save_path, *, precision, _build_info, **kw):
+        _build_info["precision_built"] = precision
+        return save_path
+
+    monkeypatch.setattr(exporters, "export_to_tensorrt", fake_export_to_tensorrt)
+    monkeypatch.setattr(export_cli, "_check_quantization_environment", lambda *a: None)
+    monkeypatch.setattr(export_cli, "_build_quantization_spec", lambda *a, **k: None)
+    result = CliRunner().invoke(
+        export_cli.export,
+        [str(_make_keypoint_detr_run_dir(tmp_path)), "-o", str(tmp_path / "out")]
+        + ["--format", "tensorrt", "--precision", precision],
+    )
+    assert result.exit_code == 0, result.output
+    warned = result.output.count("a bbox_detr detector can lose boxes in")
+    assert warned == (0 if precision == "bf16" else 1)
+    if warned:
+        assert f"unless {precision} is checked" in result.output
 
 
 def test_quantization_metadata_block(tmp_path):
