@@ -29,6 +29,11 @@ repository. Time your own setup (see [When to re-benchmark](#when-to-re-benchmar
       checkpoints 1.9× faster. Results change slightly, so check the
       accuracy on your own data (see
       [Recommended speed setting](#recommended-speed-setting-fp16-channels-last)).
+    - **Either option also works alone**: fp16 ran UNets ~1.5× faster on an
+      A40 ([Reduced precision](#reduced-precision-precision)), and
+      channels-last roughly doubled a top-down pair's speed on an A100
+      without changing its accuracy
+      ([Channels-last](#channels-last-memory_format)).
     - **`torch.compile`** (`use_compile=True` on
       `Predictor.from_model_paths`, Python-only) ran a top-down pair
       1.4-1.9× faster on an RTX 6000 Ada, but compiling took ~30 s — only
@@ -39,11 +44,6 @@ repository. Time your own setup (see [When to re-benchmark](#when-to-re-benchmar
       with a CUDA device), so resizing and top-down cropping don't hold up
       the GPU: 2-3× on a top-down pair (see
       [Batches on the GPU](#batches-on-the-gpu-upload_batches)).
-    - **Either option also works alone**: fp16 ran UNets ~1.5× faster on an
-      A40 ([Reduced precision](#reduced-precision-precision)), and
-      channels-last roughly doubled a top-down pair's speed on an A100
-      without changing its accuracy
-      ([Channels-last](#channels-last-memory_format)).
 
 ---
 
