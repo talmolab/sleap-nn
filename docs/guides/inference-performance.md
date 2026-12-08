@@ -20,13 +20,20 @@ repository. Time your own setup (see [When to re-benchmark](#when-to-re-benchmar
         --batch_size 4
     ```
 
-    - **`--device cuda`** — the only flag that matters for large videos.
+    - **`--device cuda`** — the flag that matters most for large videos.
     - **`--batch_size 4`** is a good starting point; raise to 8 / 16 if
       VRAM allows.
-    - **FP16** (`--precision fp16`) delivers the biggest single-flag win
-      (~1.5× on UNets at the default batch size of 4). Results differ
-      slightly from fp32 (see
-      [Reduced precision](#reduced-precision-precision)).
+    - **For speed on an NVIDIA GPU, add
+      `--precision fp16 --memory_format channels_last`.** The default is
+      strict fp32. Together, the two options ran a top-down pair of trained
+      checkpoints 1.9× faster. Results change slightly, so check the
+      accuracy on your own data (see
+      [Recommended speed setting](#recommended-speed-setting-fp16-channels-last)).
+    - **Either option also works alone**: fp16 ran UNets ~1.5× faster on an
+      A40 ([Reduced precision](#reduced-precision-precision)), and
+      channels-last roughly doubled a top-down pair's speed on an A100
+      without changing its accuracy
+      ([Channels-last](#channels-last-memory_format)).
     - **`torch.compile`** (`use_compile=True` on
       `Predictor.from_model_paths`, Python-only) ran a top-down pair
       1.4-1.9× faster on an RTX 6000 Ada, but compiling took ~30 s — only
@@ -37,10 +44,6 @@ repository. Time your own setup (see [When to re-benchmark](#when-to-re-benchmar
       with a CUDA device), so resizing and top-down cropping don't hold up
       the GPU: 2-3× on a top-down pair (see
       [Batches on the GPU](#batches-on-the-gpu-upload_batches)).
-    - **On NVIDIA, channels-last** (`--memory_format channels_last`)
-      roughly doubled a top-down pair's speed on an A100. It changes
-      results slightly (about as much as TF32 does), not accuracy (see
-      [Channels-last](#channels-last-memory_format)).
 
 ---
 
@@ -95,6 +98,38 @@ inference.
 ---
 
 ## Per-flag deep dive
+
+### Recommended speed setting: fp16 + channels-last
+
+```bash
+sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
+    --device cuda --batch_size 16 --precision fp16 --memory_format channels_last
+```
+
+From Python: `precision="fp16", memory_format="channels_last"`. This is for trained
+checkpoints on an NVIDIA GPU. Models with a ViT backbone have not been checked in fp16
+(see [Reduced precision](#reduced-precision-precision)).
+
+Neither option is on by default: the default stays strict fp32 because both change the
+results slightly. Before relying on them, check the accuracy on your own data.
+
+| Setting | fps | Speed vs fp32 | Median keypoint shift | Keypoints moved > 1 px | Frames with a different number of animals |
+|---|---:|---:|---:|---:|---:|
+| fp32 (default) | 244 | 1.00× | – | – | – |
+| channels-last | 303 | 1.24× | 0.05 px | 1.0% | 1 of 3,000 |
+| bf16 | 351 | 1.43× | 0.61 px | 21.6% | 6 of 3,000 |
+| fp16 | 372 | 1.52× | 0.10 px | 1.4% | 2 of 3,000 |
+| bf16 + channels-last | 470 | 1.92× | 0.61 px | 21.8% | 5 of 3,000 |
+| **fp16 + channels-last** | **464** | **1.90×** | **0.10 px** | **1.5%** | **2 of 3,000** |
+| fp16 + channels-last + [`torch.compile`](#torchcompile) | 655 | 2.68× | 0.09 px | 1.4% | 2 of 3,000 |
+
+Measured on an **RTX PRO 6000 Blackwell** (torch 2.9.1+cu130) with a box detector
+(MobileNetV4 backbone) and a prompted UNet pose model: 3,000 frames of a 1280×1024
+grayscale video, 3 animals per frame, batch 16, median of 4 runs. The speed includes
+decoding the video but not loading the models or saving, and not the 64 s that compiling
+took. The last three columns compare predictions with fp32's. They show how close a
+setting is to fp32, not how accurate it is. Keypoint shifts are over the frames where both
+found the same number of animals in the same order (at least 97.8% of frames).
 
 ### Reduced precision (`precision`)
 
