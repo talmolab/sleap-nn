@@ -33,9 +33,9 @@ repository. Time your own setup (see [When to re-benchmark](#when-to-re-benchmar
       worth it on long videos (see [`torch.compile`](#torchcompile)).
     - **`paf_workers=0`** is the right default. Workers are a net loss
       for typical bottom-up workloads at fixture-checkpoint scale.
-    - **`--upload_batches`** copies each batch to the GPU before
-      preprocessing, so resizing and top-down cropping don't hold up the
-      GPU: about 2× on a top-down pair (see
+    - **Batches go to the GPU first** (`--upload_batches`, on by default
+      with a CUDA device), so resizing and top-down cropping don't hold up
+      the GPU: 2-3× on a top-down pair (see
       [Batches on the GPU](#batches-on-the-gpu-upload_batches)).
     - **On NVIDIA, channels-last** (`--memory_format channels_last`)
       roughly doubled a top-down pair's speed on an A100. It changes
@@ -107,8 +107,7 @@ cast back to fp32 before peak finding. The default, `32`, is strict fp32.
 
 ```bash
 sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
-    --device cuda --batch_size 16 --upload_batches --memory_format channels_last \
-    --precision fp16
+    --device cuda --batch_size 16 --memory_format channels_last --precision fp16
 ```
 
 - **CUDA only.** On CPU and MPS the models run in fp32 as without the option,
@@ -282,26 +281,35 @@ different cuDNN kernels).
 
 ### Batches on the GPU (`upload_batches`)
 
-`sleap-nn predict --upload_batches` (or `upload_batches=True` on
-`Predictor.from_model_paths` / `sleap_nn.inference.predict` /
-`sleap_nn.inference.open_stream`) copies each `uint8` batch from the
-provider to the GPU the (first) model runs on, before `layer.predict`. Without
-it (the default) the layer gets a numpy batch, and the sizematcher, input
-scaling and top-down crop extraction run on the CPU; only the networks run on
-the GPU. It applies to every pipeline built from model paths in
+With a CUDA device, each `uint8` batch from the provider is copied to the GPU the
+(first) model runs on, before `layer.predict`. Without that the layer gets a numpy
+batch, and the sizematcher, input scaling and top-down crop extraction run on the
+CPU; only the networks run on the GPU.
+
+The option is `upload_batches` on `Predictor.from_model_paths`,
+`sleap_nn.inference.predict` and `sleap_nn.inference.open_stream`, and
+`--upload_batches` / `--no-upload_batches` on `sleap-nn predict`:
+
+| Python | Command line | Frames are uploaded |
+|---|---|---|
+| `None` or `"auto"` (default) | neither flag | with a CUDA device, if the batch takes at most 1/32 of the free GPU memory |
+| `True` | `--upload_batches` | with a CUDA device, whatever the batch size (without one: no effect, with a warning) |
+| `False` | `--no-upload_batches` | never |
+
+The memory check keeps the default from running a job out of GPU memory: the resize
+needs about 10 times the batch for a moment (as float32), and the uploaded frames stay
+on the GPU while the networks run. A batch of 16 4K color frames (400 MB) is uploaded
+with 13 GB free. Batches that are too large are resized on the CPU, with one line in the
+log.
+
+It applies to every pipeline built from model paths in
 `sleap-nn predict`: one-stage models, top-down pairs (a centroid model or a box
 detector first), and network-only export folders passed as model paths. A
 streamed part stage (`--part_streaming`) cuts its crops from the same GPU copy,
 and `open_stream` uploads each pushed frame once in the same way.
-A single exported ONNX/TensorRT model directory is unchanged (the option is
-ignored there, with a warning). The legacy `sleap-nn track` command has no
-such option.
-Off a CUDA device it does nothing (and logs a warning saying so).
-
-```bash
-sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
-    --device cuda --batch_size 16 --upload_batches
-```
+For a single exported ONNX/TensorRT model directory (`Predictor.from_export_dir`) it is
+off unless asked for: most exported graphs take the frames as they are. The legacy
+`sleap-nn track` command has no such option.
 
 Measured on an **NVIDIA A100 40 GB** (torch 2.6, sleap-nn 0.3.3) with a
 top-down pair (centroid at input scale 0.25, output stride 2;
@@ -316,7 +324,18 @@ filters), a 1280×1024 5-animal video, batch 16, fp32:
 Same animals found; 90% of keypoints bit-identical. The rest differ
 because the GPU's `uint8` resize rounds differently from the CPU's: on an
 RTX 6000 Ada, 5–13% of resized pixels came out 1 grey level apart (never
-more). That's why it is opt-in: without it, results are exactly as before.
+more). A detection near the score threshold can appear or disappear. Use
+`--no-upload_batches` for the CPU resize's exact results, for example to compare with
+predictions made before 0.4.
+
+**Pinned decoding.** While batches are uploaded, video files are also decoded straight
+into page-locked ("pinned") host memory, which the GPU reads directly, so each batch is
+copied once less on the CPU. Predictions are the same. It needs sleap-io 0.10.0a2 or
+newer (older versions decode as before), and does nothing for other sources (`.slp` with
+embedded images, image files, HDF5). It holds up to 4 batches of pinned memory, which
+the system can't swap out: about 130 MB for batches of 16 grayscale 1280×1024 frames,
+2 GB for 16 4K color frames. On a machine short of memory, turn it off with
+`--no-pinned_decode` (Python: `pinned_decode=False`) or lower the batch size.
 
 ### Video decoding (`video_plugin`)
 
@@ -343,8 +362,7 @@ sio.set_default_video_plugin("pyav")  # for videos opened after this
 ```
 
 PyAV usually decodes faster than OpenCV, and the gap grows with frame size.
-Combine it with `--upload_batches` when the CPU resize is the bottleneck. The
-two plugins can decode a few pixels differently (e.g. the chroma of a color
+The two plugins can decode a few pixels differently (e.g. the chroma of a color
 video), so predictions can differ slightly between them; with the same plugin,
 predictions are unchanged.
 
@@ -361,7 +379,7 @@ models ignore it, with a warning.
 
 ```bash
 sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
-    --device cuda --batch_size 16 --upload_batches --memory_format channels_last
+    --device cuda --batch_size 16 --memory_format channels_last
 ```
 
 It is also a `TorchBackend` field (`TorchBackend(memory_format=...)`), and
@@ -461,7 +479,6 @@ predictor = Predictor.from_model_paths(
     ["models/centroid/", "models/centered_instance/"],
     device="cuda",
     batch_size=8,
-    upload_batches=True,
     memory_format="channels_last",  # NVIDIA
     precision="fp16",  # CUDA
 )

@@ -593,8 +593,9 @@ def _build_predictor(
     part_strip_prefix,
     part_peak_threshold,
     part_prefix,
-    upload_batches=False,
+    upload_batches=None,
     memory_format="contiguous",
+    pinned_decode=True,
 ):
     """Build the predictor (and the streaming part stage) the way :func:`predict` does.
 
@@ -717,6 +718,7 @@ def _build_predictor(
             build_kwargs["node_filter"] = node_filter
             build_kwargs["strip_prefix"] = strip_prefix
         build_kwargs["upload_batches"] = upload_batches
+        build_kwargs["pinned_decode"] = pinned_decode
         build_kwargs["memory_format"] = memory_format
         predictor = Predictor.from_model_paths(model_paths, **build_kwargs)
     else:
@@ -744,12 +746,9 @@ def _build_predictor(
         build_kwargs["emit_centroid"] = emit_centroid
         if max_instances is not None:
             build_kwargs["max_instances"] = max_instances
-        if upload_batches:
-            logger.warning(
-                "upload_batches is ignored for the exported model directory "
-                "(it applies to trained checkpoints and to network-only exports "
-                "passed as model paths; a --part_model checkpoint still uses it)."
-            )
+        # Off for an exported folder unless asked for (see from_export_dir).
+        build_kwargs["upload_batches"] = bool(upload_batches)
+        build_kwargs["pinned_decode"] = pinned_decode
         if memory_format != "contiguous":
             logger.warning(
                 f"memory_format={memory_format!r} is ignored for an exported "
@@ -856,8 +855,10 @@ def predict(
     pose_nms_oks_threshold: Optional[float] = None,
     pose_nms_box_iou: Optional[float] = None,
     return_features: bool = False,
-    # Copy each uint8 batch to the GPU before preprocessing (CUDA; not export_dir)
-    upload_batches: bool = False,
+    # Copy each uint8 batch to the GPU before preprocessing (None: with CUDA)
+    upload_batches: Optional[Union[bool, str]] = None,
+    # Decode videos into pinned host memory while batches are uploaded
+    pinned_decode: bool = True,
     # Weight layout of every model ("channels_last": faster convs on NVIDIA GPUs)
     memory_format: str = "contiguous",
     # Flip-test (construction-time; centered_instance top-down models only)
@@ -1021,18 +1022,26 @@ def predict(
         upload_batches: Copy each ``uint8`` batch of frames to the GPU before
             preprocessing when ``device`` is CUDA, so the resize / letterbox, the
             crops' frame-size match and the cropping run there instead of on the
-            CPU (off by default). Every pipeline built from ``model_paths``
+            CPU. ``None`` or ``"auto"`` (default): on with a CUDA device, unless
+            a batch takes more than 1/32 of the free GPU memory (logged once).
+            Every pipeline built from ``model_paths``
             (checkpoints and network-only export folders); with
             ``part_streaming`` the part stage cuts its crops from the same GPU
             copy. Results are not bit-identical to the CPU resize: a uint8
             resize on the GPU rounds some pixels one grey level differently,
-            which can move a box near the score threshold. Without a CUDA model
-            the frames stay on the CPU, with a warning. Ignored, with a warning,
-            for an exported model directory (``export_dir``).
+            which can move a box near the score threshold. ``False`` gives the
+            CPU resize. ``True`` without a CUDA model logs a warning and leaves
+            the frames on the CPU. An exported model directory (``export_dir``)
+            uploads only with ``True``.
         memory_format: Weight layout of every model: ``"contiguous"`` (default)
             or ``"channels_last"`` (faster cuDNN convolutions on NVIDIA GPUs;
             no change on AMD ROCm). Trained checkpoints only; ignored, with a
             warning, for an exported model directory.
+        pinned_decode: While batches are uploaded, decode video files straight
+            into page-locked ("pinned") host memory, which the GPU reads without
+            a staging copy (default ``True``). Same results; it holds up to 4
+            batches of memory that can't be swapped out. ``False`` decodes into
+            ordinary memory.
         flip_test: Top-down ``centered_instance`` models only: also run the
             centered-instance model on the mirrored crops and average the
             confmaps (symmetric nodes swapped) before peak finding. Not
@@ -1319,6 +1328,7 @@ def predict(
         part_prefix=part_prefix,
         upload_batches=upload_batches,
         memory_format=memory_format,
+        pinned_decode=pinned_decode,
     )
 
     # Run inference with prediction-time overrides
@@ -1425,7 +1435,7 @@ def open_stream(
     pose_nms_box_iou: Optional[float] = None,
     return_features: bool = False,
     flip_test: bool = False,
-    upload_batches: bool = False,
+    upload_batches: Optional[Union[bool, str]] = None,
     frames_on_gpu: bool = False,
     node_filter: Optional[Union[str, List[str]]] = None,
     strip_prefix: Optional[Union[bool, str]] = None,

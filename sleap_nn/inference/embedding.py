@@ -396,8 +396,9 @@ def _embed_detections(
 
     # Build the native Predictor; its layer is the EmbeddingLayer (mask/pose-driven,
     # single-stage). The forward goes through this layer so it matches training.
+    # Only the layer is used, on crops the dataset already cut: no frames to upload.
     predictor = Predictor.from_model_paths(
-        [str(model_dir)], device=device, batch_size=batch_size
+        [str(model_dir)], device=device, batch_size=batch_size, upload_batches=False
     )
     layer = predictor.layer
 

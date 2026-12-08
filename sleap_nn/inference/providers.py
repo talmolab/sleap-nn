@@ -187,6 +187,22 @@ def _split_held_frames(video: "sio.Video", frames) -> "tuple[list, list, str]":
     return held, missing, why
 
 
+def _reads_into_buffers(video: "sio.Video", frames: np.ndarray) -> bool:
+    """Whether ``video`` decodes frames like ``frames`` into a given buffer.
+
+    Video files only: the other sleap-io backends would decode to memory of their own
+    and copy. ``frames`` is an already read batch.
+    """
+    from sleap_io.io.video_reading import MediaVideo
+
+    return (
+        hasattr(video, "read_batch_into")  # sleap-io >= 0.10.0a2
+        and isinstance(getattr(video, "backend", None), MediaVideo)
+        and frames.dtype == np.uint8
+        and frames.ndim == 4
+    )
+
+
 class _ProducerError:
     """Wraps an exception raised on a prefetch thread for queue delivery.
 
@@ -199,6 +215,84 @@ class _ProducerError:
 
     def __init__(self, exc: BaseException) -> None:
         self.exc = exc
+
+
+def _pinned_array(shape: Tuple[int, ...]) -> np.ndarray:
+    """An uninitialized ``uint8`` array in page-locked (pinned) host memory."""
+    return torch.empty(shape, dtype=torch.uint8, pin_memory=True).numpy()
+
+
+def _copies_done_event(device: Any) -> Any:
+    """A CUDA event that is done once every copy queued on ``device`` so far is."""
+    return torch.cuda.current_stream(device).record_event()
+
+
+class _PinnedSlots:
+    """The pinned host buffers one pass over a video decodes into.
+
+    The decoder takes a slot (:meth:`take`), fills it and hands it to the consumer
+    as ``Batch.images``; the consumer uploads it with a non-blocking copy and gives
+    it back when it asks for the next batch (:meth:`give_back`). The decoder then
+    waits for that copy to finish before it writes to the slot again: giving back
+    records a CUDA event on the upload's stream, behind the copy.
+
+    Slots are made on demand, at most ``MAX_SLOTS``: one being decoded, one in use,
+    and two decoded ahead.
+
+    Args:
+        device: The CUDA device the consumer uploads to.
+    """
+
+    MAX_SLOTS = 4
+
+    def __init__(self, device: Any) -> None:
+        self.device = device
+        self._shape: Optional[Tuple[int, ...]] = None
+        self._n_made = 0
+        self._free: "queue.Queue" = queue.Queue()
+
+    @property
+    def is_open(self) -> bool:
+        """Whether the slots are in use (:meth:`open` was called, no :meth:`close`)."""
+        return self._shape is not None
+
+    def open(self, shape: Tuple[int, ...]) -> None:
+        """Start handing out slots of ``shape`` (batch size, H, W, C)."""
+        self._shape = tuple(shape)
+
+    def close(self) -> None:
+        """Stop handing out slots."""
+        self._shape = None
+
+    def take(
+        self, stop_event: Optional[threading.Event] = None
+    ) -> Optional[np.ndarray]:
+        """A slot that is free to write to; ``None`` if ``stop_event`` is set first.
+
+        Raises:
+            RuntimeError: If a new slot is needed and can't be allocated.
+        """
+        while True:
+            try:
+                slot, event = self._free.get_nowait()
+            except queue.Empty:
+                if self._n_made < self.MAX_SLOTS:
+                    slot, event = _pinned_array(self._shape), None
+                    self._n_made += 1
+                elif stop_event is not None and stop_event.is_set():
+                    return None
+                else:
+                    try:
+                        slot, event = self._free.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+            if event is not None:
+                event.synchronize()
+            return slot
+
+    def give_back(self, slot: np.ndarray) -> None:
+        """Return a slot its consumer has moved on from."""
+        self._free.put((slot, _copies_done_event(self.device)))
 
 
 @attrs.frozen
@@ -417,6 +511,48 @@ class VideoProvider:
                 video_indices=np.zeros(len(chunk_inds), dtype=np.int64),
             )
 
+    def _read_batches_pinned(
+        self,
+        video: "sio.Video",
+        slots: _PinnedSlots,
+        stop_event: Optional[threading.Event] = None,
+    ) -> "Iterator[Tuple[Batch, Optional[np.ndarray]]]":
+        """:meth:`_read_batches` into ``slots``, as ``(batch, its slot)`` pairs.
+
+        The first batch is read as :meth:`_read_batches` reads it (slot ``None``):
+        that opens the video and settles the frames' size and channels. The rest are
+        decoded into the slots if the video can do that. If that fails, the slots are
+        closed, and that batch and the rest are read the ordinary way, whose errors
+        are the ones raised.
+        """
+        n_batches = len(self)
+        for k in range(n_batches):
+            start = k * self.batch_size
+            chunk_inds = self._frame_indices[start : start + self.batch_size]
+            frames = slot = None
+            if slots.is_open:
+                try:
+                    slot = slots.take(stop_event)
+                    if slot is None:
+                        return
+                    frames = video.read_batch_into(chunk_inds, slot[: len(chunk_inds)])
+                except Exception as e:  # noqa: BLE001 - read the ordinary way instead
+                    logger.debug(f"Not decoding into pinned memory any more: {e}")
+                    slots.close()
+                    frames = slot = None
+            if frames is None:
+                frames = np.stack([video[i] for i in chunk_inds], axis=0)
+                if k == 0 and _reads_into_buffers(video, frames):
+                    slots.open((self.batch_size, *frames.shape[1:]))
+            yield (
+                Batch(
+                    images=frames,
+                    frame_indices=np.asarray(chunk_inds, dtype=np.int64),
+                    video_indices=np.zeros(len(chunk_inds), dtype=np.int64),
+                ),
+                slot,
+            )
+
     def _thread_local_video(self) -> "sio.Video":
         """Return a private ``sio.Video`` copy for the prefetch thread.
 
@@ -431,16 +567,20 @@ class VideoProvider:
         return _clone_video_for_prefetch(self._sio_video)
 
     def _prefetch_worker(
-        self, video: "sio.Video", q: "queue.Queue", stop_event: threading.Event
+        self,
+        video: "sio.Video",
+        q: "queue.Queue",
+        stop_event: threading.Event,
+        slots: Optional[_PinnedSlots] = None,
     ) -> None:
         """Decode batches from ``video`` onto ``q`` until exhausted or stopped."""
         try:
-            for batch in self._read_batches(video):
+            for item in self._read_items(video, slots, stop_event):
                 while True:
                     if stop_event.is_set():
                         return
                     try:
-                        q.put(batch, timeout=0.5)
+                        q.put(item, timeout=0.5)
                         break
                     except queue.Full:
                         continue
@@ -464,8 +604,44 @@ class VideoProvider:
         ``MultiVideoProvider`` only ever have one video being decoded ahead
         of time, matching today's sequential, one-source-at-a-time behavior.
         """
+        return self._iterate()
+
+    def iter_pinned(self, device: Any) -> Iterator[Batch]:
+        """Like iterating, but decode into pinned memory for uploads to ``device``.
+
+        The frames are the same. ``Batch.images`` is a ``uint8`` numpy array in
+        page-locked host memory, which a non-blocking ``.to(device)`` copies from
+        without a staging copy, and **valid only until the next batch is asked for**:
+        its memory is reused. So this is for a consumer that is done with a batch by
+        then, like ``Predictor``, which uploads each one; it must upload on the
+        device's current stream.
+
+        Videos that can't decode into a given buffer (anything but a video file, or
+        a sleap-io without ``Video.read_batch_into``) are read the ordinary way.
+
+        Args:
+            device: The CUDA device the batches will be uploaded to.
+        """
+        return self._iterate(_PinnedSlots(device))
+
+    def _read_items(
+        self,
+        video: "sio.Video",
+        slots: Optional[_PinnedSlots],
+        stop_event: Optional[threading.Event] = None,
+    ) -> "Iterator[Tuple[Batch, Optional[np.ndarray]]]":
+        """``(batch, the pinned slot it is in or None)`` for every batch."""
+        if slots is None:
+            return ((batch, None) for batch in self._read_batches(video))
+        return self._read_batches_pinned(video, slots, stop_event)
+
+    def _iterate(self, slots: Optional[_PinnedSlots] = None) -> Iterator[Batch]:
+        """Yield the batches, decoded into ``slots`` if given."""
         if not self.prefetch:
-            yield from self._read_batches(self._sio_video)
+            for batch, slot in self._read_items(self._sio_video, slots):
+                yield batch
+                if slot is not None:
+                    slots.give_back(slot)
             return
 
         thread_video = self._thread_local_video()
@@ -473,7 +649,7 @@ class VideoProvider:
         stop_event = threading.Event()
         thread = threading.Thread(
             target=self._prefetch_worker,
-            args=(thread_video, q, stop_event),
+            args=(thread_video, q, stop_event, slots),
             daemon=True,
         )
         thread.start()
@@ -484,7 +660,10 @@ class VideoProvider:
                     return
                 if isinstance(item, _ProducerError):
                     raise item.exc
-                yield item
+                batch, slot = item
+                yield batch
+                if slot is not None:
+                    slots.give_back(slot)
         finally:
             # Unblock the worker if the consumer stops early (exception,
             # break, or GeneratorExit on partial iteration) so it doesn't
@@ -1482,9 +1661,25 @@ class MultiVideoProvider:
 
     def __iter__(self) -> Iterator[Batch]:
         """Yield each sub-provider's batches with its video offset applied."""
+        return self._offset_batches(iter)
+
+    def iter_pinned(self, device: Any) -> Iterator[Batch]:
+        """Like iterating, with each sub-provider's ``iter_pinned`` if it has one.
+
+        See :meth:`VideoProvider.iter_pinned`.
+        """
+
+        def batches(provider: Any) -> Iterator[Batch]:
+            iter_pinned = getattr(provider, "iter_pinned", None)
+            return iter(provider) if iter_pinned is None else iter_pinned(device)
+
+        return self._offset_batches(batches)
+
+    def _offset_batches(self, batches: Any) -> Iterator[Batch]:
+        """Yield ``batches(provider)`` of every provider, video offsets applied."""
         offsets = self._offsets()
         for provider, offset in zip(self.providers, offsets):
-            for batch in provider:
+            for batch in batches(provider):
                 n = int(batch.images.shape[0])
                 if batch.video_indices is not None:
                     local = np.asarray(batch.video_indices, dtype=np.int64)

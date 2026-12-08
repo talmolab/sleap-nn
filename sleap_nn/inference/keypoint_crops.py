@@ -500,7 +500,7 @@ def run_part_stage(
     part_prefix: Optional[str] = None,
     export_runtime: str = "auto",
     memory_format: str = "contiguous",
-    upload_batches: bool = False,
+    upload_batches: Optional[Union[bool, str]] = None,
 ) -> sio.Labels:
     """Run a part model on crops built from ``base``'s predicted keypoints.
 
@@ -519,7 +519,7 @@ def run_part_stage(
             directory (see ``Predictor.from_model_paths``).
         memory_format: Weight layout of the part model (as for the body run).
         upload_batches: Copy each batch of frames to the part model's GPU before
-            cropping (as for the body run).
+            cropping (as for the body run; default: with a CUDA device).
 
     Returns:
         Merged labels: one instance per body instance, body nodes then part nodes.
@@ -542,8 +542,8 @@ def run_part_stage(
         kwargs["export_runtime"] = export_runtime
     if memory_format != "contiguous":
         kwargs["memory_format"] = memory_format
-    if upload_batches:
-        kwargs["upload_batches"] = True
+    if upload_batches is not None:
+        kwargs["upload_batches"] = upload_batches
     predictor = Predictor.from_model_paths(list(part_model_paths), **kwargs)
     floors = session_floors(base, rule)
     if floors:
@@ -1061,6 +1061,8 @@ def build_streaming_part_stage(
     kwargs: Dict[str, Any] = dict(
         device=device, batch_size=batch_size, boxes="given", box_score_threshold=0.0
     )
+    # The body run uploads the frames and hands them over; this one reads none.
+    kwargs["upload_batches"] = False
     if precision != "32":
         kwargs["precision"] = precision
     if node_filter is not None:
