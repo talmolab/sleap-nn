@@ -309,6 +309,9 @@ def test_safetensors_export_reads_the_checkpoint_once(
             assert AMAX_CHECKPOINT_KEY not in f.metadata()
             assert f.metadata()["global_step"] == "3"
     assert json.loads((out / AMAX_SIDECAR).read_text()) == amax
+    # `sleap-nn export --precision nvfp4` reads the checkpoint itself.
+    found, source = find_saved_amax(src, src / "best.ckpt")
+    assert found == amax["amax"] and source.endswith(AMAX_CHECKPOINT_KEY)
 
 
 # ---------------------------------------------------------------------------
