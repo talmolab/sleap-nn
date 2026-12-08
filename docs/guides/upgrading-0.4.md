@@ -339,7 +339,7 @@ otherwise.
 ## Between 0.4 pre-releases
 
 - **Top-down `Outputs` after a box detector are only as wide as each batch needs.** Up
-  to 0.4.0a2, without `max_instances`, their instance dimension was always 100. Who:
+  to 0.4.0a3, without `max_instances`, their instance dimension was always 100. Who:
   Python code that joins `predict(make_labels=False)` batches along the frames. The
   old width: `trim_instances=False` (`--no-trim_instances`), or set `max_instances`.
   Predictions do not change. See
