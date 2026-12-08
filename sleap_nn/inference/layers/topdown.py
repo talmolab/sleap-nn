@@ -456,7 +456,9 @@ class TopDownLayer:
             o_kpts = o_vis = None
             if valid_kpts is not None:
                 o_kpts, o_vis = _gather_points(
-                    valid_kpts, valid_vis, self.oriented_point_idx
+                    valid_kpts,
+                    valid_vis,
+                    self._point_idx("oriented_point_idx", valid_kpts.device),
                 )
             ori_M, ori_M_inv, is_fallback, bboxes = oriented_crop_affines_torch(
                 valid_boxes, o_kpts, o_vis, (crop_h, crop_w), self.oriented_crop
@@ -692,6 +694,17 @@ class TopDownLayer:
             crops=full_crops,
         )
 
+    def _point_idx(self, name: str, device: torch.device) -> Optional[torch.Tensor]:
+        """The node index ``name`` on ``device``, moved there once and kept.
+
+        Moving it for every batch would wait for all queued GPU work each time.
+        """
+        index = getattr(self, name)
+        if index is not None and index.device != device:
+            index = index.to(device)
+            setattr(self, name, index)
+        return index
+
     def _render_prompts(
         self,
         kpts: torch.Tensor,
@@ -729,7 +742,9 @@ class TopDownLayer:
                 "settings (`prompt_spec`; the predictor sets them from the model's "
                 "data_config.preprocessing.prompt_nodes / prompt_edges)."
             )
-        pk, pv = _gather_points(kpts, vis, self.prompt_point_idx)
+        pk, pv = _gather_points(
+            kpts, vis, self._point_idx("prompt_point_idx", kpts.device)
+        )
         pk = pk.to(device=device, dtype=torch.float32)
         if pv is not None:
             pv = pv.to(device=device, dtype=torch.float32)

@@ -248,11 +248,19 @@ def _set_boxes(
     b, k = queries.shape
     boxes = pred_boxes.float().gather(1, queries[..., None].expand(b, k, 4))
     cx, cy, w, h = boxes.unbind(-1)
-    boxes = torch.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], dim=-1)
-    img_h, img_w = img_hw
-    return _clip_to_image(
-        boxes * boxes.new_tensor([img_w, img_h, img_w, img_h]), img_hw
+    # Scaled by Python floats: a tensor of them would be copied to the GPU, which
+    # waits for all queued GPU work.
+    img_h, img_w = (float(s) for s in img_hw)
+    boxes = torch.stack(
+        [
+            (cx - w / 2) * img_w,
+            (cy - h / 2) * img_h,
+            (cx + w / 2) * img_w,
+            (cy + h / 2) * img_h,
+        ],
+        dim=-1,
     )
+    return _clip_to_image(boxes, img_hw)
 
 
 def _select_set_detections_batched(
@@ -498,13 +506,13 @@ def decode_set_keypoints(
     scores, queries = best.topk(k, dim=1)
     classes = best_class.gather(1, queries)
     boxes = _set_boxes(pred_boxes, queries, img_hw)
-    img_h, img_w = img_hw
-    points = (
-        pred_keypoints.float().gather(
-            1, queries[..., None, None].expand(b, k, n_kpts, 2)
-        )
-        * pred_keypoints.new_tensor([img_w, img_h]).float()
+    img_h, img_w = (float(s) for s in img_hw)
+    px, py = (
+        pred_keypoints.float()
+        .gather(1, queries[..., None, None].expand(b, k, n_kpts, 2))
+        .unbind(-1)
     )
+    points = torch.stack([px * img_w, py * img_h], dim=-1)
     vis = vis_all.gather(1, queries[..., None].expand(b, k, n_kpts))
     points = points.masked_fill((vis < visibility_threshold)[..., None], float("nan"))
     sel, sel_valid = _select_set_detections_batched(

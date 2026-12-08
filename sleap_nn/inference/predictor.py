@@ -743,6 +743,36 @@ def _attach_keypoint_crop_options(layer: TopDownLayer, cfg: Any, detector: Any) 
                 f"{[list(a) for a in prompts.nodes]}: prompts will be empty."
             )
         layer.prompt_point_idx = torch.as_tensor(idx)
+        if stage2_layer is not None:
+            _attach_prompt_flip(stage2_layer, cfg, prompts)
+
+
+def _attach_prompt_flip(stage2_layer: Any, cfg: Any, prompts: Any) -> None:
+    """Flip-test: how the mirrored pass permutes the crop model's prompt channels.
+
+    Left/right partners come from the symmetries of the skeleton the model was
+    trained with, as in training's flip augmentation.
+    """
+    from omegaconf import OmegaConf
+
+    from sleap_nn.inference.utils import get_skeleton_from_config
+
+    skeleton_cfg = OmegaConf.select(cfg, "data_config.skeletons", default=None)
+    if not skeleton_cfg:
+        return
+    symmetries = [
+        tuple(node.name for node in symmetry)
+        for skeleton in get_skeleton_from_config(skeleton_cfg)
+        for symmetry in skeleton.symmetries
+    ]
+    index, unmatched = prompts.flip_channel_idx(symmetries)
+    stage2_layer.prompt_flip_idx = torch.as_tensor(index)
+    if unmatched and getattr(stage2_layer, "flip_test", False):
+        logger.warning(
+            f"flip_test: the mirror image of prompt_edges entries {list(unmatched)} "
+            "is not one of the model's prompt_edges, so the mirrored pass only "
+            "mirrors those channels, without swapping left and right."
+        )
 
 
 def _seed_from_boxes(
