@@ -422,7 +422,9 @@ def test_accumulated_batches_keep_optimizer_steps(tmp_path):
 
     path, _ = _session_slp(tmp_path)
     one = run_training(_config(tmp_path / "one", path)).trainer
-    two = run_training(_config(tmp_path / "two", path, accumulate_grad_batches=2)).trainer
+    two = run_training(
+        _config(tmp_path / "two", path, accumulate_grad_batches=2)
+    ).trainer
     assert one.accumulate_grad_batches == 1 and two.accumulate_grad_batches == 2
     # train_steps_per_epoch (2) counts optimizer steps; the sampler draws twice the batches
     assert one.num_training_batches == 2 and two.num_training_batches == 4
