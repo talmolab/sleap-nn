@@ -1621,7 +1621,7 @@ def _run_inference_impl(**kwargs):
     the new :class:`Predictor`-based pipeline.
     """
     from sleap_nn import redirect_logs_to_stderr
-    from sleap_nn.legacy_predict import frame_list
+    from sleap_nn.inference.utils import frame_list
 
     if kwargs.get("gui"):
         redirect_logs_to_stderr()
@@ -3604,6 +3604,7 @@ def _run_in_memory_new_flow(
         ),
         "pose_nms_oks_threshold": kwargs.get("pose_nms_oks_threshold"),
         "pose_nms_box_iou": kwargs.get("pose_nms_box_iou"),
+        "trim_instances": kwargs.get("trim_instances", True),
         "flip_test": kwargs.get("flip_test", False),
         # Every route: export directories among several --model_paths (network-only
         # exports, box detectors) and a --part_model export run on this runtime.
@@ -4171,6 +4172,7 @@ def _run_stream_to_file(
         ),
         "pose_nms_oks_threshold": kwargs.get("pose_nms_oks_threshold"),
         "pose_nms_box_iou": kwargs.get("pose_nms_box_iou"),
+        "trim_instances": kwargs.get("trim_instances", True),
         "flip_test": kwargs.get("flip_test", False),
         **_node_filter_kwargs(kwargs),
         "min_mask_area": kwargs.get("min_mask_area", 0),
@@ -4631,6 +4633,16 @@ def _common_inference_options(f):
             default=None,
             help="Box-IoU threshold in [0, 1] for unconditional duplicate "
             "suppression when --pose_nms_oks_threshold is enabled. Default: 0.60.",
+        ),
+        click.option(
+            "--trim_instances/--no-trim_instances",
+            "--trim-instances/--no-trim-instances",
+            "trim_instances",
+            default=True,
+            help="Top-down with a box detector and no --max_instances: carry only "
+            "the instance slots each batch of frames uses (default), instead of "
+            "padding every frame to the detector's default cap of 100. The "
+            "predictions are the same either way; trimming is faster.",
         ),
         click.option(
             "--fg_threshold",

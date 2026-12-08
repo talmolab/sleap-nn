@@ -1967,6 +1967,7 @@ class Predictor:
         chirality_view: Optional[str] = None,
         pose_nms_oks_threshold: Optional[float] = None,
         pose_nms_box_iou: Optional[float] = None,
+        trim_instances: bool = True,
         return_features: bool = False,
         flip_test: bool = False,
         boxes: Optional[str] = None,
@@ -2076,6 +2077,11 @@ class Predictor:
                 threshold in ``[0, 1]`` for top-down pipelines.
             pose_nms_box_iou: Box-IoU threshold in ``[0, 1]`` for unconditional
                 duplicate suppression when ``pose_nms_oks_threshold`` is set.
+            trim_instances: Top-down with a box detector and no ``max_instances``:
+                end the instance dimension of each batch's ``Outputs`` after the
+                last slot any of its frames uses (default). ``False`` pads every
+                batch to the detector's default cap (100). Predictions are the
+                same either way.
             return_features: When ``True``, populate ``Outputs.pred_query_features``
                 for ``bbox_detr`` detectors (off by default).
             flip_test: Top-down ``centered_instance`` models only: also run the
@@ -2219,6 +2225,8 @@ class Predictor:
             pose_nms_box_iou=pose_nms_box_iou,
             return_features=return_features,
         )
+        if isinstance(layer, TopDownLayer):
+            layer.trim_instances = trim_instances
         autocast_backends = _set_autocast_precision(layer, precision)
         if precision != "32":
             _warn_precision_scope(precision, device, autocast_backends)
@@ -2322,6 +2330,7 @@ class Predictor:
         chirality_view: Optional[str] = None,
         pose_nms_oks_threshold: Optional[float] = None,
         pose_nms_box_iou: Optional[float] = None,
+        trim_instances: bool = True,
         return_features: bool = False,
     ) -> "Predictor":
         """Build a :class:`Predictor` from one or more exported ONNX/TensorRT directories.
@@ -2359,6 +2368,8 @@ class Predictor:
             chirality_view: CLI alias for ``chirality_prior``.
             pose_nms_oks_threshold: Optional Stage-2 Pose-OKS duplicate NMS threshold.
             pose_nms_box_iou: Box-IoU threshold for Pose-OKS duplicate NMS.
+            trim_instances: As for :meth:`from_model_paths` (an exported detector
+                paired with an exported pose model; no effect otherwise).
             return_features: Return DETR ``pred_query_features`` on ``Outputs`` when
                 present in the exported graph.
         """
@@ -2517,6 +2528,7 @@ class Predictor:
                         chirality_prior=resolved_chirality,
                         pose_nms_oks_threshold=pose_nms_oks_threshold,
                         pose_nms_box_iou=pose_nms_box_iou,
+                        trim_instances=trim_instances,
                         return_features=return_features,
                         export_runtime=runtime,
                     )

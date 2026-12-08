@@ -295,13 +295,13 @@ class FilterPipeline:
             located = torch.isfinite(e)
             ks = torch.where(located, torch.exp(-e.nan_to_num(0.0)), 0.0)
             oks = ks.sum(dim=-1) / located.sum(dim=-1).clamp(min=1)  # (k, k)
-            suppressed = torch.zeros(len(idx), dtype=torch.bool, device=kpts.device)
+            # One readback of every pair, then the greedy pass on the host.
+            duplicate = (oks > threshold).cpu()
+            suppressed = torch.zeros(len(idx), dtype=torch.bool)
             for i in range(len(idx)):
-                if suppressed[i]:
-                    continue
-                later = torch.arange(len(idx), device=kpts.device) > i
-                suppressed |= later & (oks[i] > threshold)
-            keep_mask[b, idx[suppressed]] = False
+                if not suppressed[i]:
+                    suppressed[i + 1 :] |= duplicate[i, i + 1 :]
+            keep_mask[b, idx[suppressed.to(idx.device)]] = False
         return FilterPipeline._nan_out_where(~keep_mask, outputs)
 
     @staticmethod
@@ -399,9 +399,15 @@ class FilterPipeline:
             if outputs.instance_scores is not None
             else torch.zeros(B, I, device=dev)
         )
-        keep_mask = torch.ones(B, I, dtype=torch.bool, device=dev)
+        # The IoU is the same on the host to the last bit (min, max, differences
+        # and products), so its pairs are read from one copy. OKS takes an ``exp``
+        # and a mean, which can differ in the last bit: it stays on the device.
+        all_kpts = outputs.pred_keypoints
+        if method == "iou":
+            all_kpts = all_kpts.detach().cpu()
+        keep_mask = torch.ones(B, I, dtype=torch.bool)
         for b in range(B):
-            valid_b = ~torch.isnan(outputs.pred_keypoints[b]).all(dim=-1).all(dim=-1)
+            valid_b = ~torch.isnan(all_kpts[b]).all(dim=-1).all(dim=-1)
             if valid_b.sum() <= 1:
                 continue
             order = scores[b].argsort(descending=True)
@@ -409,15 +415,13 @@ class FilterPipeline:
             for idx in order.tolist():
                 if not valid_b[idx]:
                     continue
-                inst = outputs.pred_keypoints[b, idx]  # (N, 2)
+                inst = all_kpts[b, idx]  # (N, 2)
                 drop = False
                 for k in kept_idx:
                     sim = (
-                        FilterPipeline._oks(inst, outputs.pred_keypoints[b, k])
+                        FilterPipeline._oks(inst, all_kpts[b, k])
                         if method == "oks"
-                        else FilterPipeline._bbox_iou(
-                            inst, outputs.pred_keypoints[b, k]
-                        )
+                        else FilterPipeline._bbox_iou(inst, all_kpts[b, k])
                     )
                     if sim > threshold:
                         drop = True
@@ -426,7 +430,7 @@ class FilterPipeline:
                     keep_mask[b, idx] = False
                 else:
                     kept_idx.append(idx)
-        return FilterPipeline._nan_out_where(~keep_mask, outputs)
+        return FilterPipeline._nan_out_where(~keep_mask.to(dev), outputs)
 
     @staticmethod
     def _bbox_iou(a: torch.Tensor, b: torch.Tensor) -> float:

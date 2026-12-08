@@ -392,6 +392,19 @@ class BBoxStageLayer(BBoxLayer):
         return self.use_gt_boxes
 
     @property
+    def pads_instances(self) -> bool:
+        """Whether the slots are padded to the decoder's cap, not one asked for.
+
+        ``True`` for a detector without ``max_instances``. Given and GT boxes keep
+        the slots they came in.
+        """
+        return (
+            not self.use_gt_boxes
+            and not self.use_given_boxes
+            and self.postprocess_config.max_instances is None
+        )
+
+    @property
     def categories(self) -> List[str]:
         """Detector class names (``[]`` without a detector)."""
         return self.decoder.categories if self.decoder is not None else []

@@ -298,6 +298,7 @@ class TopDownEmbeddingLayer(TopDownLayer):
         centroid_vals: torch.Tensor,
         valid_mask: torch.Tensor,
         eff_scale: Optional[torch.Tensor] = None,
+        valid_idx: Optional[torch.Tensor] = None,
     ) -> Outputs:
         """Crop around valid centroids, embed each crop, scatter into ``(B, I, D)``.
 
@@ -311,7 +312,8 @@ class TopDownEmbeddingLayer(TopDownLayer):
         crop_h, crop_w = self.crop_size
         D = self.centered_instance_layer.embedding_dim
 
-        valid_idx = valid_mask.nonzero(as_tuple=False)  # (n_valid, 2) — (b, i)
+        if valid_idx is None:
+            valid_idx = valid_mask.nonzero(as_tuple=False)  # (n_valid, 2) — (b, i)
         n_valid = valid_idx.shape[0]
 
         if eff_scale is None:

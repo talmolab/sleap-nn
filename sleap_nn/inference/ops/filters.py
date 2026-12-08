@@ -4,7 +4,7 @@ This module provides filters that run after model inference but before tracking.
 These filters are independent of tracking configuration and can be used standalone.
 """
 
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 import attrs
 import numpy as np
@@ -671,6 +671,30 @@ def _derive_instance_boxes_xyxy(
     return out
 
 
+def _instance_fields_to_numpy(
+    outputs: "Outputs", names: Tuple[str, ...]
+) -> Dict[str, Optional[np.ndarray]]:
+    """``Outputs`` fields as numpy arrays (``None`` if unset), in one copy.
+
+    Fields on the same device are joined into one tensor per dtype there (in
+    practice one, float32) and split again on the host, so the CPU waits for a GPU
+    once rather than once per field. Values, shapes and dtypes are unchanged.
+    """
+    out: Dict[str, Optional[np.ndarray]] = dict.fromkeys(names)
+    groups: Dict[Any, List[str]] = {}
+    for name in names:
+        t = getattr(outputs, name)
+        if t is not None:
+            groups.setdefault((t.device, t.dtype), []).append(name)
+    for group in groups.values():
+        tensors = [getattr(outputs, name).detach() for name in group]
+        joined = torch.cat([t.reshape(-1) for t in tensors]).cpu()
+        parts = joined.split([t.numel() for t in tensors])
+        for name, t, part in zip(group, tensors, parts):
+            out[name] = part.reshape(t.shape).numpy()
+    return out
+
+
 def apply_pose_oks_nms_to_outputs(
     outputs: "Outputs",
     cfg: "PostprocessConfig",
@@ -698,33 +722,26 @@ def apply_pose_oks_nms_to_outputs(
     ):
         return outputs
 
-    kpts_all = outputs.pred_keypoints.detach().cpu().numpy()  # (B, I, N, 2)
+    host = _instance_fields_to_numpy(
+        outputs,
+        (
+            "pred_keypoints",
+            "pred_peak_values",
+            "pred_bboxes",
+            "instance_bboxes",
+            "pred_bbox_scores",
+            "instance_scores",
+        ),
+    )
+    kpts_all = host["pred_keypoints"]  # (B, I, N, 2)
     B, max_inst, n_nodes, _ = kpts_all.shape
-    pvals_all = (
-        outputs.pred_peak_values.detach().cpu().numpy()
-        if outputs.pred_peak_values is not None
-        else np.ones((B, max_inst, n_nodes), dtype=np.float32)
-    )
-    pred_bboxes_all = (
-        outputs.pred_bboxes.detach().cpu().numpy()
-        if outputs.pred_bboxes is not None
-        else None
-    )
-    inst_bboxes_all = (
-        outputs.instance_bboxes.detach().cpu().numpy()
-        if outputs.instance_bboxes is not None
-        else None
-    )
-    bbox_scores_all = (
-        outputs.pred_bbox_scores.detach().cpu().numpy()
-        if outputs.pred_bbox_scores is not None
-        else None
-    )
-    inst_scores_all = (
-        outputs.instance_scores.detach().cpu().numpy()
-        if outputs.instance_scores is not None
-        else None
-    )
+    pvals_all = host["pred_peak_values"]
+    if pvals_all is None:
+        pvals_all = np.ones((B, max_inst, n_nodes), dtype=np.float32)
+    pred_bboxes_all = host["pred_bboxes"]
+    inst_bboxes_all = host["instance_bboxes"]
+    bbox_scores_all = host["pred_bbox_scores"]
+    inst_scores_all = host["instance_scores"]
 
     drop_mask_np = np.zeros((B, max_inst), dtype=bool)
     any_dropped = False
@@ -787,13 +804,16 @@ def apply_pose_oks_nms_to_outputs(
     if not any_dropped:
         return outputs
 
-    drop_mask_cpu = torch.from_numpy(drop_mask_np)
+    # One copy of the mask per device the fields are on (in practice one).
+    drop_masks: Dict[torch.device, torch.Tensor] = {}
     updates: Dict[str, Any] = {}
 
     def _mask_tensor(t: torch.Tensor, fill_val: Any) -> torch.Tensor:
         if t.ndim < 2 or t.shape[0] != B or t.shape[1] != max_inst:
             return t
-        dm = drop_mask_cpu.to(device=t.device).view(B, max_inst, *([1] * (t.ndim - 2)))
+        if t.device not in drop_masks:
+            drop_masks[t.device] = torch.from_numpy(drop_mask_np).to(t.device)
+        dm = drop_masks[t.device].view(B, max_inst, *([1] * (t.ndim - 2)))
         return t.masked_fill(dm, fill_val)
 
     for fname in _INSTANCE_FLOAT_FIELDS:
