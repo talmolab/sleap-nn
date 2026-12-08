@@ -380,6 +380,8 @@ class QATAmaxCheckpoint(Callback):
         model = getattr(pl_module, "model", pl_module)
         reduce = None
         if getattr(trainer, "world_size", 1) > 1:
+            # A collective call: every rank must save the checkpoint (as Lightning's
+            # callbacks do). A rank-0-only `trainer.save_checkpoint` would hang here.
 
             def reduce(values):
                 t = torch.tensor(values, device=pl_module.device)
