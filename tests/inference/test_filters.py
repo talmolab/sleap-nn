@@ -21,6 +21,8 @@ from __future__ import annotations
 import math
 import pickle
 
+import attrs
+import numpy as np
 import pytest
 import torch
 
@@ -513,3 +515,188 @@ def test_predictor_resolves_oks_nms_sigmas_from_skeleton():
         filter_config=FilterConfig(oks_nms_threshold=0.9, oks_sigmas=0.05),
     )
     assert pred.filter_config.oks_sigmas == pytest.approx((0.05,) * 3)
+
+
+# ---------------------------------------------------------------------------
+# Fewer GPU copies, same instances kept
+# ---------------------------------------------------------------------------
+
+_DEVICES = [
+    "cpu",
+    pytest.param(
+        "cuda",
+        marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"),
+    ),
+]
+
+
+def _crowded(device="cpu", seed=0, B=3, I=12, N=4):
+    """Frames of clustered instances, most of them near-duplicates of another."""
+    rng = np.random.default_rng(seed)
+    center = rng.uniform(0, 60, (B, 3, 1, 2))[:, np.arange(I) % 3]
+    shape = rng.uniform(0, 40, (B, 1, N, 2))
+    kpts = center + shape + rng.normal(0, 3, (B, I, N, 2))
+    kpts[rng.random((B, I, N)) < 0.1] = np.nan
+    kpts[:, -3:] = np.nan
+    kpts = torch.from_numpy(kpts.astype(np.float32))
+    lo = kpts.nan_to_num(1e6).amin(dim=2)
+    hi = kpts.nan_to_num(-1e6).amax(dim=2)
+    boxes = torch.cat([lo, hi], dim=-1)
+    boxes[:, -3:] = float("nan")
+    boxes[:, 2] = float("nan")  # an instance without its box
+    scores = torch.from_numpy(rng.random((B, I)).astype(np.float32))
+    scores[:, -3:] = float("nan")
+    half = scores.clone()
+    half[:, ::2] = float("nan")  # the NMS then falls back to instance_scores
+    corners = torch.stack([lo, hi, lo, hi], dim=2)
+    vals = torch.from_numpy(rng.uniform(0.2, 1, (B, I, N)).astype(np.float32))
+    return Outputs(
+        pred_keypoints=kpts,
+        pred_peak_values=vals,
+        pred_bboxes=boxes,
+        pred_bbox_scores=half,
+        pred_bbox_classes=torch.zeros(B, I, dtype=torch.long),
+        instance_bboxes=corners,
+        instance_scores=scores,
+        instance_valid=torch.ones(B, I, dtype=torch.bool),
+    ).to(device)
+
+
+def _loop_pose_nms(outputs, cfg):
+    """Which slots go, from :func:`pose_oks_duplicate_nms` alone, field by field."""
+    from sleap_nn.inference.ops.filters import (
+        _derive_instance_boxes_xyxy,
+        pose_oks_duplicate_nms,
+    )
+
+    o = outputs.cpu()
+    k, v = o.pred_keypoints.numpy(), o.pred_peak_values.numpy()
+    pb, ib = o.pred_bboxes.numpy(), o.instance_bboxes.numpy()
+    drop = np.zeros(k.shape[:2], dtype=bool)
+    for b in range(len(k)):
+        has = np.isfinite(k[b]).all(-1).any(-1) | np.isfinite(pb[b]).all(-1)
+        a = np.flatnonzero(has)
+        s = o.pred_bbox_scores[b].numpy().astype(np.float64)
+        s = np.where(np.isfinite(s), s, o.instance_scores[b].numpy())[a]
+        boxes = _derive_instance_boxes_xyxy(k[b, a], pb[b, a], ib[b, a])
+        kept = pose_oks_duplicate_nms(
+            boxes,
+            s,
+            k[b, a],
+            v[b, a],
+            box_iou_thr=cfg.pose_nms_box_iou,
+            pose_oks_thr=cfg.pose_nms_oks_threshold,
+            min_box_iou_for_pose_nms=cfg.pose_nms_min_box_iou,
+            min_kpt_conf=cfg.pose_nms_min_kpt_conf,
+            min_shared_kpts=cfg.pose_nms_min_shared_kpts,
+            oks_sigma=cfg.pose_nms_oks_sigma,
+        )
+        drop[b, np.setdiff1d(a, a[kept])] = True
+    return torch.from_numpy(drop)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("seed", range(3))
+def test_pose_nms_drops_what_the_numpy_algorithm_drops(seed, device):
+    from sleap_nn.inference.layers.configs import PostprocessConfig
+    from sleap_nn.inference.ops.filters import apply_pose_oks_nms_to_outputs
+
+    cfg = PostprocessConfig(pose_nms_oks_threshold=0.65)
+    out = _crowded(device, seed)
+    drop = _loop_pose_nms(out, cfg)
+    assert 0 < drop.sum() < drop.numel()
+    got = apply_pose_oks_nms_to_outputs(out, cfg)
+    for name in ("pred_keypoints", "pred_peak_values", "instance_scores"):
+        before, after = getattr(out, name), getattr(got, name)
+        assert after.device == before.device and after.dtype == before.dtype
+        want = before.cpu().clone()
+        want[drop] = float("nan")
+        torch.testing.assert_close(after.cpu(), want, rtol=0, atol=0, equal_nan=True)
+    assert torch.equal(got.pred_bbox_classes.cpu() == -1, drop)
+    assert torch.equal(got.instance_valid.cpu(), ~drop)
+
+
+def test_pose_nms_without_peak_values_boxes_or_scores():
+    """Unset fields are ``None`` on the host, as they were."""
+    from sleap_nn.inference.layers.configs import PostprocessConfig
+    from sleap_nn.inference.ops.filters import (
+        _instance_fields_to_numpy,
+        apply_pose_oks_nms_to_outputs,
+    )
+
+    full = _crowded()
+    out = Outputs(pred_keypoints=full.pred_keypoints)
+    host = _instance_fields_to_numpy(out, ("pred_keypoints", "pred_bboxes"))
+    assert host["pred_bboxes"] is None
+    np.testing.assert_array_equal(host["pred_keypoints"], full.pred_keypoints.numpy())
+    cfg = PostprocessConfig(pose_nms_oks_threshold=0.65)
+    got = apply_pose_oks_nms_to_outputs(out, cfg)
+    n = torch.isfinite(got.pred_keypoints).any(-1).any(-1).sum()
+    assert 0 < n < torch.isfinite(out.pred_keypoints).any(-1).any(-1).sum()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_pose_nms_makes_one_copy_each_way(monkeypatch):
+    """Six fields, one GPU-to-host copy, and the drop mask goes back once."""
+    from sleap_nn.inference.layers.configs import PostprocessConfig
+    from sleap_nn.inference.ops.filters import apply_pose_oks_nms_to_outputs
+
+    out = _crowded("cuda")
+    down, up = [], []
+    cpu, to = torch.Tensor.cpu, torch.Tensor.to
+
+    def spy_cpu(self, *args, **kwargs):
+        down.append(self.is_cuda)
+        return cpu(self, *args, **kwargs)
+
+    def spy_to(self, *args, **kwargs):
+        result = to(self, *args, **kwargs)
+        up.append(result.is_cuda and not self.is_cuda)
+        return result
+
+    monkeypatch.setattr(torch.Tensor, "cpu", spy_cpu)
+    monkeypatch.setattr(torch.Tensor, "to", spy_to)
+    off = apply_pose_oks_nms_to_outputs(out, PostprocessConfig())
+    assert off is out and not down and not up  # off: nothing at all
+    on = apply_pose_oks_nms_to_outputs(
+        out, PostprocessConfig(pose_nms_oks_threshold=0.65)
+    )
+    assert on is not out and sum(down) == 1 and sum(up) == 1
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_fields_of_several_dtypes_come_back_unchanged(device):
+    from sleap_nn.inference.ops.filters import _instance_fields_to_numpy
+
+    out = _crowded(device)
+    out = attrs.evolve(out, instance_scores=out.instance_scores.half())
+    names = ("pred_keypoints", "instance_scores", "pred_bbox_classes", "pred_bboxes")
+    host = _instance_fields_to_numpy(out, names)
+    for name in names:
+        want = getattr(out, name).cpu().numpy()
+        assert host[name].dtype == want.dtype
+        np.testing.assert_array_equal(host[name], want)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        FilterConfig(oks_nms_threshold=0.5, oks_sigmas=(0.1,) * 4),
+        FilterConfig(overlapping=True, overlapping_threshold=0.5),
+        FilterConfig(
+            overlapping=True, overlapping_threshold=0.3, overlapping_method="oks"
+        ),
+    ],
+)
+def test_greedy_filters_keep_the_same_instances_on_any_device(cfg, device):
+    """The greedy passes run on the host; the result is on the outputs' device."""
+    out = _crowded(device)
+    got = FilterPipeline.run(out, cfg)
+    want = FilterPipeline.run(_crowded("cpu"), cfg)
+    assert got.pred_keypoints.device.type == device
+    torch.testing.assert_close(
+        got.pred_keypoints.cpu(), want.pred_keypoints, rtol=0, atol=0, equal_nan=True
+    )
+    n = torch.isfinite(want.pred_keypoints).any(-1).any(-1).sum()
+    assert 3 <= n < torch.isfinite(out.pred_keypoints).any(-1).any(-1).sum()

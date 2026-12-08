@@ -167,6 +167,7 @@ class TopDownSegmentationLayer(TopDownLayer):
         centroid_vals: torch.Tensor,
         valid_mask: torch.Tensor,
         eff_scale: Optional[torch.Tensor] = None,
+        valid_idx: Optional[torch.Tensor] = None,
     ) -> Outputs:
         """Crop around valid centroids, run the seg model, place per-crop masks.
 
@@ -188,7 +189,8 @@ class TopDownSegmentationLayer(TopDownLayer):
         B, max_inst, _ = centroids.shape
         crop_h, crop_w = self.crop_size
 
-        valid_idx = valid_mask.nonzero(as_tuple=False)  # (n_valid, 2) — (b, i)
+        if valid_idx is None:
+            valid_idx = valid_mask.nonzero(as_tuple=False)  # (n_valid, 2) — (b, i)
         n_valid = valid_idx.shape[0]
 
         if eff_scale is None:

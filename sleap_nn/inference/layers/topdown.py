@@ -78,6 +78,12 @@ class TopDownLayer:
             before cropping -- the crop-consuming model's training target. When
             ``None``, stage 1's own size matcher is reused (the historical
             centroid behavior).
+        trim_instances: When ``True`` (default) and stage 1 is a box detector
+            with no ``max_instances`` cap, the instance dimension ``I`` of each
+            batch's ``Outputs`` ends after the last slot any of its frames uses
+            (at least 1), instead of the detector's default cap. Slot indices do
+            not change. ``False`` keeps the full NaN-padded width, the same for
+            every batch. A cap that was set is always the width.
 
     Notes:
         Not an :class:`InferenceLayer` subclass — composes two layers
@@ -101,6 +107,7 @@ class TopDownLayer:
         prompt_spec: Optional[Any] = None,
         zero_target_prompt_on_fallback: Optional[bool] = None,
         chirality_prior: Optional[str] = None,
+        trim_instances: bool = True,
     ) -> None:
         """Stash the inner layers and crop knobs."""
         self.centroid_layer = centroid_layer
@@ -120,6 +127,7 @@ class TopDownLayer:
         self.prompt_spec = prompt_spec
         self.zero_target_prompt_on_fallback = zero_target_prompt_on_fallback
         self.chirality_prior = chirality_prior
+        self.trim_instances = trim_instances
 
     # Defaults for subclasses whose __init__ does not take the box-stage knobs (the
     # predictor sets them on the instance when stage 1 is a box detector).
@@ -136,6 +144,7 @@ class TopDownLayer:
     prompt_point_idx: Optional[torch.Tensor] = None
     zero_target_prompt_on_fallback: Optional[bool] = None
     chirality_prior: Optional[str] = None
+    trim_instances: bool = True
 
     def predict(
         self,
@@ -178,17 +187,32 @@ class TopDownLayer:
         else:
             centroid_out = self.centroid_layer.predict(image, instances=instances)
         centroids = centroid_out.pred_centroids
-        centroid_vals = centroid_out.pred_centroid_values
         if centroids is None:
             return Outputs()
-
-        B, max_inst, _ = centroids.shape
 
         # Stage B.1: drop NaN centroids (no model time on garbage crops).
         valid_mask = ~torch.isnan(centroids).any(dim=-1)  # (B, max_inst)
 
+        # Cut off the slots no frame of the batch uses. The indices of the valid
+        # slots are found on the host, so the width costs no extra readback: this
+        # one stands in for the ``nonzero`` of ``_run_stage_2``.
+        valid_idx = None
+        if (
+            self.trim_instances
+            and getattr(self.centroid_layer, "pads_instances", False)
+            and not self.centered_instance_layer.use_gt_peaks
+        ):
+            valid_idx = valid_mask.cpu().nonzero(as_tuple=False)  # (n_valid, 2)
+            n_slots = int(valid_idx[:, 1].max()) + 1 if len(valid_idx) else 1
+            centroid_out = _keep_first_slots(centroid_out, n_slots)
+            valid_mask = valid_mask[:, :n_slots]
+            valid_idx = valid_idx.to(valid_mask.device, non_blocking=True)
+        centroids = centroid_out.pred_centroids
+        centroid_vals = centroid_out.pred_centroid_values
+
         # Stage B.2: optional centroid-NMS.
         if self.centroid_nms:
+            valid_idx = None  # the NMS empties more slots
             valid_mask = valid_mask & self._centroid_nms_mask(
                 centroids, centroid_vals, valid_mask
             )
@@ -232,6 +256,8 @@ class TopDownLayer:
         sized_centroids = centroids * eff_scale.view(-1, 1, 1).to(centroids.device)
         boxes = centroid_out.pred_bboxes
         stage_2_kwargs = {}
+        if valid_idx is not None:
+            stage_2_kwargs["valid_idx"] = valid_idx
         if self.bbox_crop is not None:
             if boxes is None:
                 raise ValueError(
@@ -383,6 +409,7 @@ class TopDownLayer:
         boxes: Optional[torch.Tensor] = None,
         bbox_keypoints: Optional[torch.Tensor] = None,
         bbox_keypoint_vis: Optional[torch.Tensor] = None,
+        valid_idx: Optional[torch.Tensor] = None,
     ) -> Outputs:
         """Crop around valid centroids, run model, lift back to image space.
 
@@ -396,12 +423,15 @@ class TopDownLayer:
         With ``self.bbox_crop``, ``boxes`` (``(B, max_inst, 4)``, sized space) are
         resized to the crop instead (:class:`BBoxCropSpec`), and keypoints are
         mapped back through the same window.
+
+        ``valid_idx`` is ``valid_mask.nonzero()`` when the caller already has it.
         """
         B, max_inst, _ = centroids.shape
         crop_h, crop_w = self.crop_size
 
         # Flatten valid (b, i) pairs into per-crop indices.
-        valid_idx = valid_mask.nonzero(as_tuple=False)  # (n_valid, 2) — (b, i)
+        if valid_idx is None:
+            valid_idx = valid_mask.nonzero(as_tuple=False)  # (n_valid, 2) — (b, i)
         n_valid = valid_idx.shape[0]
 
         if eff_scale is None:
@@ -947,6 +977,33 @@ class TopDownLayer:
             frame_boxes=frame_boxes,
             frame_box_scores=frame_box_scores,
         )
+
+
+# ``(B, I, ...)`` fields a box-detector stage 1 reports.
+_STAGE_1_SLOT_FIELDS = (
+    "pred_centroids",
+    "pred_centroid_values",
+    "pred_bboxes",
+    "pred_bbox_scores",
+    "pred_bbox_classes",
+    "pred_bbox_keypoints",
+    "pred_bbox_keypoint_vis",
+    "pred_query_features",
+)
+
+
+def _keep_first_slots(outputs: Outputs, n_slots: int) -> Outputs:
+    """Stage-1 ``Outputs`` cut to their first ``n_slots`` instance slots.
+
+    The slots are copied, so nothing downstream holds on to the padded tensors.
+    """
+    if n_slots >= outputs.pred_centroids.shape[1]:
+        return outputs
+    fields = {name: getattr(outputs, name) for name in _STAGE_1_SLOT_FIELDS}
+    return attrs.evolve(
+        outputs,
+        **{k: v[:, :n_slots].clone() for k, v in fields.items() if v is not None},
+    )
 
 
 def _gather_points(

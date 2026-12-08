@@ -593,6 +593,7 @@ def _build_predictor(
     part_strip_prefix,
     part_peak_threshold,
     part_prefix,
+    trim_instances=True,
     upload_batches=None,
     memory_format="contiguous",
     pinned_decode=True,
@@ -695,6 +696,8 @@ def _build_predictor(
             build_kwargs["pose_nms_oks_threshold"] = pose_nms_oks_threshold
         if pose_nms_box_iou is not None:
             build_kwargs["pose_nms_box_iou"] = pose_nms_box_iou
+        if not trim_instances:
+            build_kwargs["trim_instances"] = False
         if return_features:
             build_kwargs["return_features"] = True
         build_kwargs["merge_fragments"] = merge_fragments
@@ -782,6 +785,8 @@ def _build_predictor(
             build_kwargs["pose_nms_oks_threshold"] = pose_nms_oks_threshold
         if pose_nms_box_iou is not None:
             build_kwargs["pose_nms_box_iou"] = pose_nms_box_iou
+        if not trim_instances:
+            build_kwargs["trim_instances"] = False
         if return_features:
             build_kwargs["return_features"] = True
         predictor = Predictor.from_export_dir(export_dir, **build_kwargs)
@@ -856,6 +861,7 @@ def predict(
     chirality_view: Optional[str] = None,
     pose_nms_oks_threshold: Optional[float] = None,
     pose_nms_box_iou: Optional[float] = None,
+    trim_instances: bool = True,
     return_features: bool = False,
     # Copy each uint8 batch to the GPU before preprocessing (None: with CUDA)
     upload_batches: Optional[Union[bool, str]] = None,
@@ -1019,6 +1025,10 @@ def predict(
             for top-down pipelines.
         pose_nms_box_iou: Box-IoU threshold for unconditional duplicate
             suppression when ``pose_nms_oks_threshold`` is enabled.
+        trim_instances: Top-down with a box detector and no ``max_instances``: carry
+            only the instance slots each batch uses (default) instead of padding
+            every frame to the detector's default cap (100). The predictions are
+            the same either way.
         return_features: Populate ``Outputs.pred_query_features`` for ``bbox_detr``
             detectors when ``True`` (off by default).
         upload_batches: Copy each ``uint8`` batch of frames to the GPU before
@@ -1305,6 +1315,7 @@ def predict(
         chirality_view=chirality_view,
         pose_nms_oks_threshold=pose_nms_oks_threshold,
         pose_nms_box_iou=pose_nms_box_iou,
+        trim_instances=trim_instances,
         return_features=return_features,
         merge_fragments=merge_fragments,
         merge_method=merge_method,

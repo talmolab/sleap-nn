@@ -13,7 +13,6 @@ import matplotlib.figure
 from loguru import logger
 from torch import nn
 import torch.distributed as dist
-import seaborn as sns
 from typing import List, Optional
 import shutil
 import os
@@ -376,6 +375,8 @@ def plot_peaks(
             )
         )
     else:
+        import seaborn as sns
+
         cmap = sns.color_palette("tab20")
         for i, pts in enumerate(pts_gt):
             handles.append(

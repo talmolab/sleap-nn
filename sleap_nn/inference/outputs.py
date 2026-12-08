@@ -316,6 +316,19 @@ class Outputs:
     # ═══════════════════════════════════════════════════════════════════
 
     @staticmethod
+    def _instance_slots(kpts: np.ndarray) -> List[int]:
+        """Slots of ``(I, N, 2)`` keypoints that hold any coordinate."""
+        empty = np.isnan(kpts).all(axis=tuple(range(1, kpts.ndim)))
+        return np.flatnonzero(~empty).tolist()
+
+    @staticmethod
+    def _bbox_slots(boxes: np.ndarray, scores: np.ndarray) -> List[int]:
+        """Slots of ``(I, 4)`` boxes whose corners and ``(I,)`` score are finite."""
+        return np.flatnonzero(
+            np.isfinite(boxes).all(axis=-1) & np.isfinite(scores)
+        ).tolist()
+
+    @staticmethod
     def _instances_from_numpy(
         kpts: np.ndarray,
         vals: Optional[np.ndarray],
@@ -333,10 +346,8 @@ class Outputs:
             vals = np.full(kpts.shape[:2], np.nan, dtype=np.float32)
 
         instances: List[sio.PredictedInstance] = []
-        slots: List[int] = []
-        for i in range(kpts.shape[0]):
-            if np.all(np.isnan(kpts[i])):
-                continue
+        slots = Outputs._instance_slots(kpts)
+        for i in slots:
             inst_score = (
                 float(instance_scores[i])
                 if instance_scores is not None
@@ -374,7 +385,6 @@ class Outputs:
                     **kwargs,
                 )
             )
-            slots.append(i)
         return instances, slots
 
     def to_instances(
@@ -670,10 +680,9 @@ class Outputs:
             classes = np.zeros((boxes.shape[0],), dtype=np.int64)
         named = categories is not None and list(categories) != [DEFAULT_BBOX_CATEGORY]
         out: List["sio.PredictedBoundingBox"] = []
-        slots: List[int] = []
-        for idx, (box, score, cls) in enumerate(zip(boxes, scores, classes)):
-            if not np.isfinite(box).all() or not np.isfinite(score):
-                continue
+        slots = Outputs._bbox_slots(boxes, scores)
+        for idx in slots:
+            box, score, cls = boxes[idx], scores[idx], classes[idx]
             category = (
                 categories[int(cls)]
                 if named and 0 <= int(cls) < len(categories)
@@ -689,7 +698,6 @@ class Outputs:
                     category=category,
                 )
             )
-            slots.append(idx)
         return out, slots
 
     def to_bboxes(
@@ -755,9 +763,7 @@ class Outputs:
             return
         if inst_slots is None:
             kpts = self.pred_keypoints[batch_index].detach().cpu().numpy()
-            inst_slots = [
-                i for i in range(kpts.shape[0]) if not np.all(np.isnan(kpts[i]))
-            ]
+            inst_slots = self._instance_slots(kpts)
         if box_slots is None:
             boxes = self.pred_bboxes[batch_index].detach().cpu().numpy()
             scores = (
@@ -765,11 +771,7 @@ class Outputs:
                 if self.pred_bbox_scores is not None
                 else np.ones((boxes.shape[0],), dtype=np.float32)
             )
-            box_slots = [
-                i
-                for i in range(boxes.shape[0])
-                if np.isfinite(boxes[i]).all() and np.isfinite(scores[i])
-            ]
+            box_slots = self._bbox_slots(boxes, scores)
         if len(inst_slots) != len(instances) or len(box_slots) != len(bboxes):
             return
         by_slot = dict(zip(inst_slots, instances))

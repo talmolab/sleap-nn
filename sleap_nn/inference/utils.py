@@ -1,5 +1,7 @@
 """Miscellaneous utility functions for Inference modules."""
 
+from typing import List, Optional
+
 from omegaconf import OmegaConf
 import sleap_io as sio
 from sleap_io.io.skeleton import SkeletonYAMLDecoder
@@ -128,3 +130,22 @@ def interp1d(x: torch.Tensor, y: torch.Tensor, xnew: torch.Tensor) -> torch.Tens
         ynew = ynew.view(-1)
 
     return ynew
+
+
+def frame_list(frame_str: str) -> Optional[List[int]]:
+    """Converts 'n-m' string to list of ints.
+
+    Args:
+        frame_str: string representing range
+
+    Returns:
+        List of ints, or None if string does not represent valid range.
+    """
+    # Handle ranges of frames. Must be of the form "1-200" (or "1,-200")
+    if "-" in frame_str:
+        min_max = frame_str.split("-")
+        min_frame = int(min_max[0].rstrip(","))
+        max_frame = int(min_max[1])
+        return list(range(min_frame, max_frame + 1))
+
+    return [int(x) for x in frame_str.split(",")] if len(frame_str) else None
