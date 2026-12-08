@@ -648,6 +648,8 @@ model_config:
 | `stacks` | int | `1` | Number of decoder stacks |
 | `convs_per_block` | int | `2` | Convolutions per block |
 | `output_stride` | int | `1` | Output resolution divisor |
+| `prompt_channels` | int | `0` | **Experimental.** Input channels of the zero-initialized spatial prompt adapter (`centered_instance` only); must match the data config's prompt settings (see [Spatial prompts](../guides/topdown-pose-options.md#spatial-prompts)). `0`: no adapter |
+| `prompt_sigma` / `prompt_vis_power` | float | `16.0` / `1.0` | Prompt map width in crop pixels at inference, and the power applied to detector visibilities (`1.0`: use the data config's value); both must be positive |
 
 ### ConvNextConfig
 
