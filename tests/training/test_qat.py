@@ -240,6 +240,46 @@ def test_amax_checkpoint_callback_resumes(tmp_path):
     assert model.fc.act_amax == 5.0
 
 
+@pytest.mark.parametrize("zipfile", [True, False], ids=["zip", "legacy"])
+def test_safetensors_export_reads_the_checkpoint_once(
+    tmp_path, monkeypatch, minimal_instance_centered_instance_ckpt, zipfile
+):
+    """The amax comes from the one load of the weights (which takes legacy non-zip
+    checkpoints too), and only into its own file."""
+    from safetensors import safe_open
+
+    from sleap_nn.checkpoints import QAT_AMAX_KEY, export_safetensors
+
+    assert QAT_AMAX_KEY == AMAX_CHECKPOINT_KEY
+    src = tmp_path / "run"
+    src.mkdir()
+    cfg = minimal_instance_centered_instance_ckpt / "training_config.yaml"
+    (src / cfg.name).write_text(cfg.read_text())
+    amax = {"format": "nvfp4_act_amax", "amax": {"x.fc": 2.0}}
+    ckpt = {"state_dict": {"model.w": torch.ones(2)}, "global_step": 3}
+    real_load, loads = torch.load, []
+
+    def load(*args, **kwargs):
+        loads.append(args)
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", load)
+    for name, extra in (("plain", {}), ("qat", {AMAX_CHECKPOINT_KEY: amax})):
+        torch.save(
+            {**ckpt, **extra},
+            src / "best.ckpt",
+            _use_new_zipfile_serialization=zipfile,
+        )
+        loads.clear()
+        out = export_safetensors(src, tmp_path / name)
+        assert len(loads) == 1
+        assert (out / AMAX_SIDECAR).exists() == bool(extra)
+        with safe_open(out / "model.safetensors", framework="pt") as f:
+            assert AMAX_CHECKPOINT_KEY not in f.metadata()
+            assert f.metadata()["global_step"] == "3"
+    assert json.loads((out / AMAX_SIDECAR).read_text()) == amax
+
+
 # ---------------------------------------------------------------------------
 # A tiny CLIP vision encoder (needs transformers: the pretrained-backbones CI job)
 # ---------------------------------------------------------------------------
