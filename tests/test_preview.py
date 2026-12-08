@@ -153,18 +153,18 @@ def test_box_preview(video, out):
     labels = _labels(
         video,
         bboxes=[
-            [box(0, category="mouse")],
-            [box(10, category="mouse"), box(1000, category="rat")],
+            [box(0, category="animal")],
+            [box(10, category="animal"), box(1000, category="other")],
             # More boxes, but of a class this detector is not trained on.
             [box(i, category="car") for i in range(5)],
         ],
     )
-    head = {"bbox_centernet": {"center": {"categories": ["mouse", "rat"]}}}
+    head = {"bbox_centernet": {"center": {"categories": ["animal", "other"]}}}
     preview = write_preview([labels], [labels], out, _cfg(head), "bbox_centernet")
     assert preview.frame.frame_idx == 1
 
     predicted = [
-        box(i, sio.PredictedBoundingBox, score=score, category="rat")
+        box(i, sio.PredictedBoundingBox, score=score, category="other")
         for i, score in enumerate([0.1, *np.linspace(0.3, 0.9, 600)])
     ]
     _labels(video, bboxes=[[], predicted, []]).save(
@@ -174,7 +174,7 @@ def test_box_preview(video, out):
 
     gt, pr = _check_files(out)
     assert "skeleton" not in gt and "skeleton" not in pr
-    assert [i["label"] for i in gt["instances"]] == ["mouse", "rat"]
+    assert [i["label"] for i in gt["instances"]] == ["animal", "other"]
     np.testing.assert_allclose(
         gt["instances"][1]["bbox"],
         np.array([1000, 100, 1200, 300]) * SCALE,

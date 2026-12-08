@@ -320,22 +320,26 @@ more). That's why it is opt-in: without it, results are exactly as before.
 
 ### Video decoding (`video_plugin`)
 
-`sleap-nn predict --video_plugin pyav` decodes the run's videos with PyAV
-instead of sleap-io's default plugin (OpenCV). It sets sleap-io's default video
-plugin for the run, so it applies to a video file and to the videos of a `.slp`,
-and restores the previous default afterwards:
+`sleap-nn predict --video_plugin pyav` makes PyAV sleap-io's default video plugin
+for the run, and restores the previous default afterwards. Without the option,
+sleap-io picks the plugin: OpenCV, but PyAV for AV1 video when PyAV is installed.
 
 ```bash
 sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
     --device cuda --batch_size 16 --video_plugin pyav
 ```
 
+It applies to a video file and to the videos of a `.slp`, except a video whose plugin
+is saved in the `.slp` (`video.backend_metadata["plugin"]`): a plugin named for one
+video wins over the default. It does not change how embedded images (`.pkg.slp`) or
+image files are read.
+
 From Python, set the default before opening the videos:
 
 ```python
 import sleap_io as sio
 
-sio.set_default_video_plugin("pyav")  # every video opened after this
+sio.set_default_video_plugin("pyav")  # for videos opened after this
 ```
 
 PyAV usually decodes faster than OpenCV, and the gap grows with frame size.

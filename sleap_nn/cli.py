@@ -4428,10 +4428,12 @@ def _common_inference_options(f):
             "--video_plugin",
             type=click.Choice(["opencv", "pyav"], case_sensitive=False),
             default=None,
-            help="Plugin that decodes the videos of this run (sleap-io's default "
-            "video plugin): `opencv` or `pyav`. PyAV usually decodes faster. The "
-            "two can decode some pixels differently, so predictions can differ "
-            "slightly. Default: sleap-io's default (OpenCV).",
+            help="sleap-io's default video plugin for this run: `opencv` or "
+            "`pyav`. It decodes the videos that do not name a plugin of their own, "
+            "as a video saved in a .slp may. PyAV usually decodes faster. The two "
+            "can decode some pixels differently, so predictions can differ "
+            "slightly. Default: sleap-io's choice (OpenCV, but PyAV for AV1 video "
+            "when PyAV is installed).",
         ),
         click.option(
             "--memory_format",
@@ -5370,8 +5372,9 @@ def predict(**kwargs):
 def _default_video_plugin(plugin: Optional[str]):
     """sleap-io's default video plugin set to ``plugin`` for the block.
 
-    ``--video_plugin``: every video the run opens (a video file, or the videos of
-    a ``.slp``) is read with it. ``None`` leaves sleap-io's default.
+    ``--video_plugin``: the videos the run opens (a video file, or the videos of a
+    ``.slp``) are read with it, except those whose saved ``backend_metadata`` names a
+    plugin, which wins. ``None`` leaves sleap-io's default.
     """
     if not plugin:
         yield
