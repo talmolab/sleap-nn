@@ -10,8 +10,8 @@ otherwise.
 
 !!! warning "Requirements & Platform Notes"
     - **Python 3.11–3.13** is required (`>=3.11,<3.14`; Python 3.10 is no longer supported, and Python 3.14 is not yet supported).
-    - **`sleap-io >= 0.10.0a1, < 0.11.0`** is required for SLP format 3.0 support.
-    - **macOS (Apple Silicon) and PyAV:** `sleap-io[pyav]` pins `av >= 18.1.1` (avoiding `av 19.0.0–19.0.2`), whose prebuilt Apple Silicon (`arm64`) wheels target **macOS 14 (Sonoma) or newer** (`macosx_14_0_arm64`). On **macOS 13 (Ventura) or older on Apple Silicon**, `sleap-nn` automatically skips the `pyav` extra and installs cleanly using OpenCV for local video decoding—no OS upgrade or source build is required. If you need PyAV on macOS 13 or older on Apple Silicon (for AV1 decoding or remote HTTP/S3 video streaming), either install FFmpeg and build PyAV from source (`brew install ffmpeg pkg-config && pip install "sleap-io[pyav]>=0.10.0a1"`), or upgrade to macOS 14+. Intel Macs (`x86_64`), Linux, and Windows include `pyav` automatically.
+    - **`sleap-io >= 0.10.0a2, < 0.11.0`** is required for SLP format 3.0 support.
+    - **macOS (Apple Silicon) and PyAV:** `sleap-io[pyav]` pins `av >= 18.1.1` (avoiding `av 19.0.0–19.0.2`), whose prebuilt Apple Silicon (`arm64`) wheels target **macOS 14 (Sonoma) or newer** (`macosx_14_0_arm64`). On **macOS 13 (Ventura) or older on Apple Silicon**, `sleap-nn` automatically skips the `pyav` extra and installs cleanly using OpenCV for local video decoding—no OS upgrade or source build is required. If you need PyAV on macOS 13 or older on Apple Silicon (for AV1 decoding or remote HTTP/S3 video streaming), either install FFmpeg and build PyAV from source (`brew install ffmpeg pkg-config && pip install "sleap-io[pyav]>=0.10.0a2"`), or upgrade to macOS 14+. Intel Macs (`x86_64`), Linux, and Windows include `pyav` automatically.
 
 ## Files and dependencies
 
