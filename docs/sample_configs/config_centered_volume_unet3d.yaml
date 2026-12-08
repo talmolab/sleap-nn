@@ -51,6 +51,7 @@ model_config:
         ce_sigma_voxels: 1.5
         weight_decay: 1.0e-4
         grad_clip_norm: 1.0
+        accumulate_grad_batches: 1  # 2 with batch_size 4 trains as batch 8 (a cube too big for batch 8)
         image_decode: full          # full: sleap-nn's own top-down crops; reduced: the study's
         output_stride: 1
 

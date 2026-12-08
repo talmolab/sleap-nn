@@ -873,6 +873,7 @@ class VolumeModelTrainer(ModelTrainer):
             strategy=tc.trainer_strategy,
             enable_progress_bar=bool(tc.enable_progress_bar),
             gradient_clip_val=vol.grad_clip_norm,
+            accumulate_grad_batches=int(vol.accumulate_grad_batches),
             log_every_n_steps=min(50, int(spe)),
             num_sanity_val_steps=0,
             use_distributed_sampler=False,
@@ -885,7 +886,10 @@ class VolumeModelTrainer(ModelTrainer):
             int(tc.seed or 0) + int(self.trainer.global_rank)
         )
         sampler = torch.utils.data.RandomSampler(
-            train_ds, replacement=True, num_samples=int(spe) * bs, generator=gen
+            train_ds,
+            replacement=True,
+            num_samples=int(spe) * bs * int(vol.accumulate_grad_batches),
+            generator=gen,
         )
         train_dl = torch.utils.data.DataLoader(
             train_ds,

@@ -416,6 +416,25 @@ def test_train_end_to_end(tmp_path):
     assert "val/median_error" in metrics and "train/loss_step" in metrics
 
 
+def test_accumulated_batches_keep_optimizer_steps(tmp_path):
+    """Batch 2 x 2 accumulated: twice the batches, the optimizer steps and schedule of batch 4."""
+    from sleap_nn.train import run_training
+
+    path, _ = _session_slp(tmp_path)
+    one = run_training(_config(tmp_path / "one", path)).trainer
+    two = run_training(_config(tmp_path / "two", path, accumulate_grad_batches=2)).trainer
+    assert one.accumulate_grad_batches == 1 and two.accumulate_grad_batches == 2
+    # train_steps_per_epoch (2) counts optimizer steps; the sampler draws twice the batches
+    assert one.num_training_batches == 2 and two.num_training_batches == 4
+    assert one.global_step == two.global_step == 2 * 2
+    # the per-step cosine schedule ran to the same end
+    lr = [t.optimizers[0].param_groups[0]["lr"] for t in (one, two)]
+    assert lr[0] == pytest.approx(lr[1])
+    bad = _config(tmp_path / "bad", path, accumulate_grad_batches=0)
+    with pytest.raises(ValueError):
+        verify_training_cfg(bad)
+
+
 def test_training_refuses_unknown_center(tmp_path):
     path, _ = _session_slp(tmp_path, n_frames=2)
     cfg = _config(tmp_path, path, center_nodes=None)
