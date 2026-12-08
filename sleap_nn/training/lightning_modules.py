@@ -3196,8 +3196,8 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             )
 
         # Exact algebraic view-factored chirality: permute bilateral GT targets
-        # (L <-> R) for positive-handedness (ventral) samples while ChiralityHead
-        # trains on original ch_targets.
+        # (L <-> R) for positive-handedness samples while ChiralityHead trains on
+        # the original ch_targets.
         train_batch = batch
         if (
             self._chirality_view_factored

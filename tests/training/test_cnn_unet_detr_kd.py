@@ -106,7 +106,7 @@ def test_unet_detr_backbone_and_4kp_box_distiller(tmp_path):
     def _make_detr_cfg(part_names, filters=16, dn=True):
         hc = OmegaConf.structured(get_head_configs("bbox_detr"))
         hc.bbox_detr.detr.update(
-            categories=["mouse"],
+            categories=["animal"],
             hidden_dim=32,
             num_queries=12,
             group_detr=1,

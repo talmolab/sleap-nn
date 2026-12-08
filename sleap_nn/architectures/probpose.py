@@ -474,8 +474,9 @@ def compute_chirality_loss(
         logits: ``(B, 1)`` or ``(B,)`` predicted handedness logits.
         targets: ``(B,)`` binary handedness targets in ``{0, 1}``.
         valid_mask: ``(B,)`` boolean mask of samples with valid targets.
-        pos_weight: Positive-class BCE weight (>0) to balance rare positive
-            (e.g. ventral/bottom-view) examples. Default ``1.0``.
+        pos_weight: Positive-class BCE weight (>0), for data in which one
+            handedness (one sign of the keypoints' cross product, see
+            :func:`compute_chirality_targets`) is rarer. Default ``1.0``.
 
     Returns:
         ``(loss, metrics)`` with detached ``chirality_acc``, and the accuracy and

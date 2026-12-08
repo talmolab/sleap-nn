@@ -168,7 +168,7 @@ def test_chirality_config_validation():
 
 
 def test_compute_chirality_loss_pos_weight_and_metrics():
-    # 1 positive (bottom) and 1 negative (top), both with equal raw BCE (logit=0)
+    # 1 positive and 1 negative sample, both with equal raw BCE (logit=0)
     logits = torch.tensor([[0.0], [0.0]], requires_grad=True)
     targets = torch.tensor([1.0, 0.0])
     valid = torch.tensor([1.0, 1.0])
@@ -308,11 +308,11 @@ def test_simcc_lightning_train_val_and_inference_layer(tmp_path: Path):
     assert not any("border_shift" in key for key in lm.state_dict())
     assert math.isclose(lm._chirality_pos_weight, 8.0)
 
-    # Synthetic batch (1 top sample + 1 bottom sample)
+    # Synthetic batch (1 sample of each handedness)
     B = 2
     img = torch.randint(0, 255, (B, 1, 3, 128, 64), dtype=torch.uint8)
-    # Top view: nose(32, 20), left_ear(22, 35), right_ear(42, 35), tail_base(32, 100)
-    # Bottom view: mirror L/R ears
+    # First sample: nose(32, 20), left_ear(22, 35), right_ear(42, 35), tail_base(32, 100)
+    # Second sample: L/R ears mirrored
     inst = torch.tensor(
         [
             [[[32.0, 20.0], [22.0, 35.0], [42.0, 35.0], [32.0, 100.0]]],
