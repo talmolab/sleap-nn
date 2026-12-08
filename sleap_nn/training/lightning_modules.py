@@ -7044,7 +7044,8 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
     * **Parameter groups** (RF-DETR's ``get_param_dict``): the backbone trains at
       ``lr * encoder_lr_scale * lr_component_decay ** 2`` times its layer decay
       (``layer_decay``), the decoder at ``lr * lr_component_decay``, everything
-      else at ``lr``. With ``weight_decay`` set, every parameter decays except
+      else at ``lr``. A backbone trained from scratch (``trains_at_base_lr``: the
+      UNet) has no pretrained weights to protect, so it trains at ``lr`` too. With ``weight_decay`` set, every parameter decays except
       backbone norms, biases and embeddings (:data:`DETR_BACKBONE_NO_DECAY`), and
       backbone position embeddings / special tokens by name (timm's
       ``cls_token`` / ``reg_token``: :func:`~sleap_nn.training.optim.
@@ -7189,7 +7190,15 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
 
         backbone_groups = None
         groups_fn = getattr(backbone, "encoder_param_groups", None)
-        if groups_fn is not None:
+        if getattr(backbone, "trains_at_base_lr", False):
+            if (self.encoder_lr_scale not in (None, 1.0)) or self.layer_decay:
+                logger.warning(
+                    "trainer_config.optimizer.encoder_lr_scale / layer_decay apply to "
+                    "pretrained backbones only; this bbox_detr backbone trains at the "
+                    "base learning rate."
+                )
+            backbone_groups = []
+        elif groups_fn is not None:
             backbone_groups = groups_fn(
                 backbone_lr, encoder_lr_scale=1.0, layer_decay=self.layer_decay
             )
