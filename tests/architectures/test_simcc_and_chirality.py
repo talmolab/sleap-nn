@@ -444,28 +444,58 @@ def test_simcc_decodes_the_training_target_everywhere(sigma, split):
     assert torch.isnan(coords[0, 1, 0]) and torch.isfinite(coords[0, 1, 1])
 
 
-def test_chirality_accuracies_are_logged_for_every_batch():
-    """With sync_dist, all ranks must log the same keys whatever their batch holds."""
-    logged = []
+def _chirality_logger():
+    """A stand-in for the module with its chirality logging; returns it and the log."""
+    logged = {}
     module = SimpleNamespace(
-        _log_epoch=lambda key, value: logged.append((key, None, value)),
-        log=lambda key, value, **kw: logged.append((key, kw["batch_size"], value)),
+        model=SimpleNamespace(chirality_head=object()),
+        device=torch.device("cpu"),
+        trainer=SimpleNamespace(world_size=1),
+        _epoch_chirality={},
+        _log_epoch=lambda key, value: None,
+        log=lambda key, value, **kw: logged.__setitem__(key, value),
     )
-    for targets, valid in (
-        ([1.0, 0.0], [1, 1]),
-        ([0.0, 0.0], [1, 1]),
-        ([0.0, 0.0], [0, 0]),
+    for name in ("_log_chirality_metrics", "_log_epoch_chirality"):
+        method = getattr(TopDownCenteredInstanceLightningModule, name)
+        setattr(module, name, method.__get__(module))
+    return module, logged
+
+
+def test_chirality_class_accuracies_are_pooled_over_the_epoch():
+    module, logged = _chirality_logger()
+    # Logits > 0 predict positive; the last batch has no valid sample.
+    for logits, targets, valid in (
+        ([1.0, 1.0, -1.0], [1.0, 0.0, 0.0], [1, 1, 1]),
+        ([-1.0, -1.0, -1.0], [0.0, 0.0, 1.0], [1, 1, 0]),
+        ([1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0, 0, 0]),
     ):
         _, metrics = compute_chirality_loss(
-            torch.zeros(2, 1), torch.tensor(targets), torch.tensor(valid)
+            torch.tensor(logits), torch.tensor(targets), torch.tensor(valid)
         )
-        TopDownCenteredInstanceLightningModule._log_chirality_metrics(
-            module, "val", metrics
-        )
-    keys = ["val/chirality_acc", "val/chirality_pos_acc", "val/chirality_neg_acc"]
-    assert [key for key, _, _ in logged] == keys * 3
-    assert [n for _, n, _ in logged] == [None, 1, 1, None, 0, 2, None, 0, 0]
-    assert all(torch.isfinite(value) for _, _, value in logged)
+        module._log_chirality_metrics("val", metrics)
+    module._log_epoch_chirality("val")
+    assert logged == {"val/chirality_pos_acc": 1.0, "val/chirality_neg_acc": 0.75}
+
+    # The next epoch starts from zero, and a class it does not have is not logged.
+    logged.clear()
+    _, metrics = compute_chirality_loss(
+        torch.ones(2), torch.zeros(2), torch.ones(2, dtype=torch.bool)
+    )
+    module._log_chirality_metrics("val", metrics)
+    module._log_epoch_chirality("val")
+    assert logged == {"val/chirality_neg_acc": 0.0}
+
+
+def test_chirality_logging_is_the_same_on_every_rank():
+    """A rank without samples still joins the reduction and logs the same keys."""
+    module, logged = _chirality_logger()
+    other_rank = torch.tensor([[3.0, 0.0], [4.0, 0.0]])
+    module.trainer = SimpleNamespace(
+        world_size=2,
+        strategy=SimpleNamespace(reduce=lambda x, reduce_op: x + other_rank),
+    )
+    module._log_epoch_chirality("train")
+    assert logged == {"train/chirality_pos_acc": 0.75}
 
 
 def test_simcc_visualization(tmp_path: Path):

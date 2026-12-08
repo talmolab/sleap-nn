@@ -2545,6 +2545,8 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         self._imcorr_loss_weight = float(
             getattr(cm_cfg, "imcorr_loss_weight", 0.01) or 0.0
         )
+        #: Per-stage ``[[correct pos, neg], [count pos, neg]]`` sums of this epoch.
+        self._epoch_chirality: Dict[str, torch.Tensor] = {}
         self._chirality_loss_weight = float(
             getattr(cm_cfg, "chirality_loss_weight", 0.0005) or 0.0
         )
@@ -2858,22 +2860,54 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         )
 
     def _log_chirality_metrics(self, stage: str, metrics: Dict) -> None:
-        """Log the chirality accuracy, overall and per class.
+        """Log the overall chirality accuracy and accumulate the per-class ones.
 
-        A class missing from a batch is logged with weight 0 instead of skipped:
-        with ``sync_dist`` every rank must log the same keys in the same order.
+        The per-class sums stay on the device (no host sync per step);
+        `_log_epoch_chirality` logs them at the end of the epoch.
         """
         self._log_epoch(f"{stage}/chirality_acc", metrics["chirality_acc"])
-        for cls in ("pos", "neg"):
-            self.log(
-                f"{stage}/chirality_{cls}_acc",
-                torch.nan_to_num(metrics[f"chirality_{cls}_acc"], nan=0.0),
-                prog_bar=False,
-                on_step=False,
-                on_epoch=True,
-                sync_dist=True,
-                batch_size=int(metrics[f"chirality_{cls}_count"]),
-            )
+        counts = torch.stack([metrics[f"chirality_{c}_count"] for c in ("pos", "neg")])
+        accs = torch.stack([metrics[f"chirality_{c}_acc"] for c in ("pos", "neg")])
+        # A class missing from the batch has accuracy NaN and count 0.
+        sums = torch.stack([torch.nan_to_num(accs, nan=0.0) * counts, counts]).detach()
+        total = self._epoch_chirality.get(stage)
+        self._epoch_chirality[stage] = sums if total is None else total + sums
+
+    def _log_epoch_chirality(self, stage: str) -> None:
+        """Log ``{stage}/chirality_{pos,neg}_acc`` over the epoch's samples.
+
+        A class with no samples this epoch is not logged. A collective under DDP
+        (the sums are reduced across ranks), so every rank of a model with a
+        chirality head calls it, and then logs the same keys.
+        """
+        if getattr(self.model, "chirality_head", None) is None:
+            return
+        sums = self._epoch_chirality.pop(stage, None)
+        if sums is None:
+            sums = torch.zeros(2, 2, device=self.device)
+        if self.trainer.world_size > 1:
+            sums = self.trainer.strategy.reduce(sums, reduce_op="sum")
+        correct, counts = sums.tolist()
+        for cls, n_correct, n in zip(("pos", "neg"), correct, counts):
+            if n > 0:
+                self.log(
+                    f"{stage}/chirality_{cls}_acc",
+                    n_correct / n,
+                    prog_bar=False,
+                    on_step=False,
+                    on_epoch=True,
+                    sync_dist=False,
+                )
+
+    def on_train_epoch_end(self):
+        """Base epoch logs, then the per-class chirality accuracies."""
+        super().on_train_epoch_end()
+        self._log_epoch_chirality("train")
+
+    def on_validation_epoch_end(self):
+        """Base epoch logs, then the per-class chirality accuracies."""
+        super().on_validation_epoch_end()
+        self._log_epoch_chirality("val")
 
     def _probpose_terms(self, outputs, batch, X, y_preds, stage: str, total=None):
         """ProbPose BCE and expected-OKS losses (experimental; logged per epoch).
