@@ -7288,7 +7288,7 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
         params = []
         for group in self._trainable_param_groups():
             rest = {k: v for k, v in group.items() if k != "params"}
-            name = rest.pop("name")
+            group_name = rest.pop("name")
             decay, no_decay = [], []
             for p in group["params"]:
                 name = name_of.get(id(p), "")
@@ -7308,7 +7308,7 @@ class BBoxDetrLightningModule(_BBoxLightningModel):
                             **rest,
                             "params": half,
                             "weight_decay": half_wd,
-                            "name": f"{name}/{suffix}",
+                            "name": f"{group_name}/{suffix}",
                         }
                     )
         kwargs: Dict[str, Any] = dict(lr=self.lr, amsgrad=self.amsgrad, weight_decay=wd)
