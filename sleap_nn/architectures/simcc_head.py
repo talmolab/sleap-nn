@@ -13,7 +13,8 @@ InstanceNorm ops after export folding:
   linear classifiers producing ``2x`` sub-pixel bins (``0.5 px`` resolution).
 - :class:`SimCCDecodeStatic`: static expected-value soft-argmax decoder in
   normalized ``[0, 1]`` coordinates (maximizing IEEE FP16 precision) rescaled to
-  crop pixel space.
+  crop pixel space, corrected for the truncation of the training targets at the
+  crop borders.
 - :class:`ProbPoseSimCCHead`: per-keypoint ``(in_crop, visible, oob)`` logits and
   optional crop-level ``ProbPoseEOKS`` logit directly from SimCC 1D marginals and
   shared neck features (using native ``nn.LayerNorm``).
@@ -28,6 +29,7 @@ import re
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple, Union
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -389,12 +391,52 @@ class SimCC1DHead(nn.Module):
         return self.fc_x(fx), self.fc_y(fy)
 
 
+#: Entries per bin of the border-shift table of :class:`SimCCDecodeStatic`.
+_SHIFT_STEPS_PER_BIN = 8
+
+
+def _simcc_border_shift(n_bins: int, sigma_bins: float) -> torch.Tensor:
+    """Shift, in bins, from the mean of a truncated target to the target's center.
+
+    The training target is a Gaussian cut off at the first and last bin and
+    renormalized, so within about 3 sigma of a border its mean lies further inside
+    the crop than its center.
+
+    Args:
+        n_bins: Number of bins.
+        sigma_bins: Sigma of the training Gaussian in bins.
+
+    Returns:
+        ``((n_bins - 1) * _SHIFT_STEPS_PER_BIN + 1,)`` float32 shifts for means
+        evenly spaced from bin 0 to the last bin.
+    """
+    sigma = max(float(sigma_bins), 1e-4)
+    bins = np.arange(n_bins, dtype=np.float64)
+    # Centers outside the bins too, so that the shift is smooth up to the borders.
+    step = min(0.25, max(sigma, 0.5) / 8.0)
+    centers = np.arange(-4.0 * sigma, n_bins - 1 + 4.0 * sigma, step)
+    means = []
+    for chunk in np.array_split(centers, len(centers) // 1024 + 1):
+        logits = -0.5 * ((bins - chunk[:, None]) / sigma) ** 2
+        target = np.exp(logits - logits.max(axis=1, keepdims=True))
+        means.append((target @ bins) / target.sum(axis=1))
+    grid = np.linspace(0.0, n_bins - 1, (n_bins - 1) * _SHIFT_STEPS_PER_BIN + 1)
+    shift = np.interp(grid, np.concatenate(means), centers) - grid
+    return torch.from_numpy(shift.astype(np.float32))
+
+
 class SimCCDecodeStatic(nn.Module):
     """Static ONNX opset-17 expected-value soft-argmax decoder for SimCC-1D logits.
 
     Accumulates expectations over normalized ``[0, 1]`` bin coordinates before
     multiplying by ``(L - 1) / split_ratio`` so IEEE FP16 precision stays tight
     even at large pixel coordinates (``y > 256``).
+
+    The training targets are truncated at the crop borders, which pulls their
+    expected value inward. :meth:`set_target_sigma` (called by the training module,
+    which knows the sigma) turns on the correction: the decoded coordinate is the
+    center of the training target with the predicted expected value. Away from the
+    borders the two are the same. Without it, the plain expected value is returned.
     """
 
     def __init__(
@@ -425,6 +467,37 @@ class SimCCDecodeStatic(nn.Module):
             torch.linspace(0.0, 1.0, ly, dtype=torch.float32).view(1, 1, ly),
             persistent=False,
         )
+        self.register_buffer("border_shift_x", None, persistent=False)
+        self.register_buffer("border_shift_y", None, persistent=False)
+
+    def set_target_sigma(self, sigma_bins: float) -> None:
+        """Correct the decoded coordinates for targets truncated at the borders.
+
+        Args:
+            sigma_bins: Sigma of the training Gaussians in bins.
+        """
+        device = self.grid_x_norm.device
+        self.border_shift_x = _simcc_border_shift(self.lx, sigma_bins).to(device)
+        self.border_shift_y = _simcc_border_shift(self.ly, sigma_bins).to(device)
+
+    def _unshift(
+        self,
+        mean_norm: torch.Tensor,
+        coord: torch.Tensor,
+        shift: Optional[torch.Tensor],
+        size: int,
+    ) -> torch.Tensor:
+        """Add the border shift, interpolated at ``mean_norm``, and clip to the crop."""
+        if shift is None:
+            return coord
+        pos = mean_norm.float() * (shift.shape[0] - 1)
+        # A NaN prediction stays NaN, but must not become an index.
+        low = torch.nan_to_num(pos, nan=0.0).floor().clamp(0, shift.shape[0] - 2)
+        idx = low.long()
+        start = shift[idx]
+        delta = start + (pos - low) * (shift[idx + 1] - start)
+        out = coord.float() + delta / self.split_ratio
+        return out.clamp(0.0, float(size)).to(dtype=coord.dtype)
 
     def forward(
         self, simcc_x: torch.Tensor, simcc_y: torch.Tensor
@@ -438,8 +511,14 @@ class SimCCDecodeStatic(nn.Module):
             prob_y = F.softmax(simcc_y, dim=-1)
         gx = self.grid_x_norm.to(dtype=prob_x.dtype)
         gy = self.grid_y_norm.to(dtype=prob_y.dtype)
-        pred_x = (prob_x * gx).sum(dim=-1) * self.scale_x
-        pred_y = (prob_y * gy).sum(dim=-1) * self.scale_y
+        mean_x = (prob_x * gx).sum(dim=-1)
+        mean_y = (prob_y * gy).sum(dim=-1)
+        pred_x = self._unshift(
+            mean_x, mean_x * self.scale_x, self.border_shift_x, self.img_w
+        )
+        pred_y = self._unshift(
+            mean_y, mean_y * self.scale_y, self.border_shift_y, self.img_h
+        )
         coords_xy = torch.stack([pred_x, pred_y], dim=-1)  # (B, K, 2)
         peak_vals = 0.5 * (prob_x.amax(dim=-1) + prob_y.amax(dim=-1))  # (B, K)
         return coords_xy, peak_vals, prob_x, prob_y

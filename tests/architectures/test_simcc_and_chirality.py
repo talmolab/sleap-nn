@@ -21,6 +21,7 @@ from sleap_nn.architectures.simcc_head import (
     ProbPoseSimCCHead,
     SimCC1DHead,
     SimCCDecodeStatic,
+    make_simcc_gaussian_targets,
     parse_simcc_decoder_spec,
     simcc_confmaps,
 )
@@ -302,6 +303,9 @@ def test_simcc_lightning_train_val_and_inference_layer(tmp_path: Path):
     lm = _simcc_module(tmp_path)
     assert lm._is_simcc is True
     assert math.isclose(lm._simcc_sigma_bins, 6.0)
+    # The decoder is told the sigma, so it undoes the truncation at the borders.
+    assert lm.model.simcc_decode.border_shift_x is not None
+    assert not any("border_shift" in key for key in lm.state_dict())
     assert math.isclose(lm._chirality_pos_weight, 8.0)
 
     # Synthetic batch (1 top sample + 1 bottom sample)
@@ -408,6 +412,36 @@ def test_simcc_confmaps_match_the_training_gaussian():
     assert math.isclose(float(cms.max()), 1.0, rel_tol=1e-3)
     row, col = divmod(int(cms.argmax()), 32)
     assert (col * 2, row * 2) == (x, y)
+
+
+@pytest.mark.parametrize("sigma", [1.0, 5.0, 12.0])
+@pytest.mark.parametrize("split", [1.0, 2.0, 3.0])
+def test_simcc_decodes_the_training_target_everywhere(sigma, split):
+    """A model that predicts its target exactly is exact up to the crop borders."""
+    h, w = 320, 192
+    fracs = torch.cat([torch.linspace(0, 1, 401)[:-1], torch.tensor([0.9999])])
+    gt = torch.stack([fracs * w, fracs * h], dim=-1)[None]
+    tx, ty = make_simcc_gaussian_targets(
+        gt, img_hw=(h, w), split_ratio=split, sigma_bins=sigma * split
+    )
+    logits = tx.clamp_min(1e-30).log(), ty.clamp_min(1e-30).log()
+    decode = SimCCDecodeStatic(img_hw=(h, w), split_ratio=split)
+    plain = decode(*logits)[0]
+    decode.set_target_sigma(sigma * split)
+    coords, _, prob_x, _ = decode(*logits)
+    assert float((coords - gt).abs().max()) < 0.1
+    # Far from the borders the correction changes nothing.
+    middle = (gt > 5 * sigma) & (gt < torch.tensor([w, h]) - 5 * sigma)
+    assert torch.allclose(coords[middle], plain[middle], atol=1e-3)
+    assert torch.allclose(prob_x, tx, atol=1e-5)
+
+    # Predictions past the targets' range are clipped to the crop; NaN stays NaN.
+    logits = torch.zeros(1, 2, round(w * split)), torch.zeros(1, 2, round(h * split))
+    logits[0][0, 0, 0] = logits[1][0, 0, -1] = 100.0
+    logits[0][0, 1] = float("nan")
+    coords = decode(*logits)[0]
+    assert torch.allclose(coords[0, 0], torch.tensor([0.0, float(h)]), atol=1e-3)
+    assert torch.isnan(coords[0, 1, 0]) and torch.isfinite(coords[0, 1, 1])
 
 
 def test_chirality_accuracies_are_logged_for_every_batch():

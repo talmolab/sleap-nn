@@ -2533,6 +2533,8 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             float(self.model.simcc_spec.split_ratio) if self._is_simcc else 2.0
         )
         self._simcc_sigma_bins = float(cm_cfg.sigma) * self._simcc_split_ratio
+        if self._is_simcc:
+            self.model.simcc_decode.set_target_sigma(self._simcc_sigma_bins)
         self._probpose_loss_weight = float(
             getattr(cm_cfg, "probpose_loss_weight", 0.002) or 0.0
         )
