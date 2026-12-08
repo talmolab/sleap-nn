@@ -857,6 +857,7 @@ def test_numpy_provider_and_inference_layer_handle_negative_stride_views():
         assert torch.equal(ov.pred_keypoints, oc.pred_keypoints)
 
     # 3. Predictor._upload_images with upload device enabled on negative-stride view.
+    predictor = Predictor(layer=layer, upload_batches=True)
     predictor._upload_device = "cpu"
     uploaded = predictor._upload_images(rgb_view)
     assert isinstance(uploaded, torch.Tensor)

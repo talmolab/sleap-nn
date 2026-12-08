@@ -31,12 +31,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+from sleap_nn.architectures.prompt_adapter import pick_columns
 from sleap_nn.data.instance_cropping import _uses_4d_grid_sample, crop_hw
 
 
@@ -386,6 +388,22 @@ def _masked_mean(
     return total / n.clamp_min(1).unsqueeze(-1).to(pts.dtype), n > 0
 
 
+@lru_cache(maxsize=32)
+def _crop_corners(ch: int, cw: int, device: torch.device) -> torch.Tensor:
+    """``(4, 2)`` crop corners (TL, TR, BR, BL) in crop pixel-center coordinates.
+
+    Cached per crop size and device, since building it copies host memory to the
+    GPU and so waits for all queued GPU work. Callers must not modify it.
+    """
+    # A normal tensor even when first built inside an inference-mode block.
+    with torch.inference_mode(False):
+        return torch.tensor(
+            [[-0.5, -0.5], [cw - 0.5, -0.5], [cw - 0.5, ch - 0.5], [-0.5, ch - 0.5]],
+            dtype=torch.float32,
+            device=device,
+        )
+
+
 def oriented_crop_affines_torch(
     boxes: torch.Tensor,
     kpts: Optional[torch.Tensor],
@@ -454,19 +472,20 @@ def oriented_crop_affines_torch(
 
         g_pts, g_ok = [], []
         for group in spec.front_groups:
-            idx = list(group)
-            p, has = _masked_mean(kp_safe[:, idx], ok[:, idx])
+            p, has = _masked_mean(pick_columns(kp_safe, group), pick_columns(ok, group))
             g_pts.append(p)
             g_ok.append(has)
         g_pts_t = torch.stack(g_pts, dim=1)  # (N, G, 2)
         g_ok_t = torch.stack(g_ok, dim=1)  # (N, G)
         head, has_head = _masked_mean(g_pts_t, g_ok_t)
-        scales = torch.tensor(spec.front_scales, dtype=torch.float32, device=device)
-        scale_k = torch.where(g_ok_t, scales, torch.zeros_like(scales)).sum(
-            dim=1
-        ) / g_ok_t.sum(dim=1).clamp_min(1).to(torch.float32)
-        back_idx = list(spec.back_nodes)
-        tb, has_tb = _masked_mean(kp_safe[:, back_idx], ok[:, back_idx])
+        # Scaled by Python floats: a tensor of them would be copied to the GPU.
+        scale_k = torch.stack(
+            [g.to(torch.float32) * float(s) for g, s in zip(g_ok, spec.front_scales)],
+            dim=1,
+        ).sum(dim=1) / g_ok_t.sum(dim=1).clamp_min(1).to(torch.float32)
+        tb, has_tb = _masked_mean(
+            pick_columns(kp_safe, spec.back_nodes), pick_columns(ok, spec.back_nodes)
+        )
 
         dx = head[:, 0] - tb[:, 0]
         dy = head[:, 1] - tb[:, 1]
@@ -539,11 +558,7 @@ def oriented_crop_affines_torch(
     )
 
     # Crop corners in frame pixel-center coordinates: TL, TR, BR, BL
-    c_local = torch.tensor(
-        [[-0.5, -0.5], [cw - 0.5, -0.5], [cw - 0.5, ch - 0.5], [-0.5, ch - 0.5]],
-        dtype=torch.float32,
-        device=device,
-    )  # (4, 2)
+    c_local = _crop_corners(ch, cw, device)  # (4, 2)
     corners = apply_affine_points(c_local.unsqueeze(0).expand(n, -1, -1), M_inv)
     return M, M_inv, is_fallback, corners
 

@@ -1651,7 +1651,8 @@ def _run_inference_impl(**kwargs):
             "for every pipeline (see --upload_batches). --frames_on_gpu is a "
             "deprecated alias and will be removed in a later release."
         )
-        kwargs["upload_batches"] = True
+        if kwargs.get("upload_batches") is None:  # --no-upload_batches wins
+            kwargs["upload_batches"] = True
 
     if "model_paths" in kwargs and kwargs["model_paths"]:
         kwargs["model_paths"] = list(kwargs["model_paths"])
@@ -3562,7 +3563,8 @@ def _run_in_memory_new_flow(
         "device": _resolve_device(kwargs.get("device")),
         "batch_size": kwargs.get("batch_size", 4),
         "paf_workers": paf_workers,
-        "upload_batches": bool(kwargs.get("upload_batches")),
+        "upload_batches": kwargs.get("upload_batches"),
+        "pinned_decode": kwargs.get("pinned_decode", True),
         "memory_format": kwargs.get("memory_format") or "contiguous",
         "precision": kwargs.get("precision") or "32",
         "peak_threshold": peak_thresh,
@@ -4151,7 +4153,8 @@ def _run_stream_to_file(
         "return_confmaps": False,
         "anchor_part": kwargs.get("anchor_part"),
         "paf_workers": paf_workers,
-        "upload_batches": bool(kwargs.get("upload_batches")),
+        "upload_batches": kwargs.get("upload_batches"),
+        "pinned_decode": kwargs.get("pinned_decode", True),
         "memory_format": kwargs.get("memory_format") or "contiguous",
         "precision": kwargs.get("precision") or "32",
         # Bottom-up PAF grouping knobs (inert for non-bottom-up models). #583.
@@ -4411,20 +4414,31 @@ def _common_inference_options(f):
             help="Number of frames to predict at a time.",
         ),
         click.option(
-            "--upload_batches",
-            is_flag=True,
-            default=False,
+            "--upload_batches/--no-upload_batches",
+            default=None,
             help="With a CUDA device, copy each batch of frames to the GPU before "
             "preprocessing, so resizing (the detector's resize / letterbox, the "
             "crops' frame-size match) and top-down cropping run on the GPU "
-            "instead of the CPU (2.2x faster for a top-down pair on an A100). "
+            "instead of the CPU (2 to 3 times faster for a top-down pair). On by "
+            "default with a CUDA device, unless a batch takes more than 1/32 of "
+            "the free GPU memory; --upload_batches uploads whatever its size, "
+            "--no-upload_batches never does. "
             "Works for every pipeline built from --model_paths (trained "
             "checkpoints and network-only export folders); with --part_streaming "
             "the part model cuts its crops from the same GPU copy. Results are "
             "not bit-identical to the CPU resize: a uint8 resize on the GPU "
             "rounds some pixels one grey level differently, which can move a box "
-            "near the score threshold. `predict` only; ignored, with a warning, "
-            "for a single exported model directory and without a CUDA device.",
+            "near the score threshold. `predict` only; off for a single exported "
+            "model directory unless given.",
+        ),
+        click.option(
+            "--pinned_decode/--no-pinned_decode",
+            default=True,
+            help="While batches are uploaded to the GPU (see --upload_batches), "
+            "decode video files straight into page-locked (pinned) host memory, "
+            "which saves a copy. Same results either way. It holds up to 4 "
+            "batches of memory that can't be swapped out; turn it off on a "
+            "machine short of memory. `predict` only. Default: on.",
         ),
         click.option(
             "--video_plugin",

@@ -144,7 +144,27 @@ def _torch_backends(layer: Any) -> List[TorchBackend]:
 
 def _is_cuda(device: Any) -> bool:
     """Whether ``device`` (a string, a ``torch.device`` or ``None``) is a CUDA one."""
-    return device is not None and torch.device(device).type == "cuda"
+    if device is None or str(device) == "auto":
+        return False
+    return torch.device(device).type == "cuda"
+
+
+# ``upload_batches="auto"`` uploads a batch only if it takes at most 1/32 of the free
+# GPU memory. The resize briefly needs about 10 times the batch (as float32), and the
+# uploaded frames stay next to the models while they run; the rest is for the models.
+_AUTO_UPLOAD_FREE_FRACTION = 1 / 32
+
+
+def _free_cuda_bytes(device: Any) -> int:
+    """Bytes torch can still allocate on ``device`` (0 if that can't be read)."""
+    try:
+        free, _total = torch.cuda.mem_get_info(device)
+        unused = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
+            device
+        )
+    except (RuntimeError, AssertionError):
+        return 0
+    return int(free + unused)
 
 
 def _safe_num_frames(provider: Any) -> int:
@@ -743,6 +763,36 @@ def _attach_keypoint_crop_options(layer: TopDownLayer, cfg: Any, detector: Any) 
                 f"{[list(a) for a in prompts.nodes]}: prompts will be empty."
             )
         layer.prompt_point_idx = torch.as_tensor(idx)
+        if stage2_layer is not None:
+            _attach_prompt_flip(stage2_layer, cfg, prompts)
+
+
+def _attach_prompt_flip(stage2_layer: Any, cfg: Any, prompts: Any) -> None:
+    """Flip-test: how the mirrored pass permutes the crop model's prompt channels.
+
+    Left/right partners come from the symmetries of the skeleton the model was
+    trained with, as in training's flip augmentation.
+    """
+    from omegaconf import OmegaConf
+
+    from sleap_nn.inference.utils import get_skeleton_from_config
+
+    skeleton_cfg = OmegaConf.select(cfg, "data_config.skeletons", default=None)
+    if not skeleton_cfg:
+        return
+    symmetries = [
+        tuple(node.name for node in symmetry)
+        for skeleton in get_skeleton_from_config(skeleton_cfg)
+        for symmetry in skeleton.symmetries
+    ]
+    index, unmatched = prompts.flip_channel_idx(symmetries)
+    stage2_layer.prompt_flip_idx = torch.as_tensor(index)
+    if unmatched and getattr(stage2_layer, "flip_test", False):
+        logger.warning(
+            f"flip_test: the mirror image of prompt_edges entries {list(unmatched)} "
+            "is not one of the model's prompt_edges, so the mirrored pass only "
+            "mirrors those channels, without swapping left and right."
+        )
 
 
 def _seed_from_boxes(
@@ -1769,16 +1819,35 @@ def _restore_source_order(
     labels.labeled_frames.sort(key=key)
 
 
-def _resolve_upload_batches(upload_batches: bool, frames_on_gpu: bool) -> bool:
-    """``upload_batches`` after its deprecated alias ``frames_on_gpu`` (logs once)."""
+def _upload_option(value: Any) -> Optional[bool]:
+    """``upload_batches`` as ``None`` (``None`` or ``"auto"``), ``True`` or ``False``."""
+    if value is None or (isinstance(value, str) and value.lower() == "auto"):
+        return None
+    if isinstance(value, str):
+        raise ValueError(
+            f"upload_batches must be True, False or 'auto' (None), got {value!r}."
+        )
+    return bool(value)
+
+
+def _resolve_upload_batches(
+    upload_batches: Any, frames_on_gpu: bool
+) -> Optional[Union[bool, str]]:
+    """``upload_batches`` after its deprecated alias ``frames_on_gpu`` (logs once).
+
+    The alias turns an unset or ``"auto"`` option on; ``True`` or ``False`` wins over
+    it. Without the alias, ``"auto"`` is kept apart from ``None`` (unset): an exported
+    model folder uploads with the first only.
+    """
+    given, upload_batches = upload_batches, _upload_option(upload_batches)
     if not frames_on_gpu:
-        return upload_batches
+        return "auto" if isinstance(given, str) else upload_batches
     logger.warning(
         "frames_on_gpu is now upload_batches: the frames are uploaded for every "
         "pipeline (see upload_batches). frames_on_gpu is a deprecated alias and "
         "will be removed in a later release."
     )
-    return True
+    return True if upload_batches is None else upload_batches
 
 
 @attrs.define
@@ -1810,22 +1879,30 @@ class Predictor:
             :meth:`predict` runs the tracker on the resulting
             ``sio.Labels`` (requires ``make_labels=True``) before
             returning.
-        upload_batches: When ``True`` and a model of the layer runs on a CUDA
-            device, each batch of frames from the provider is copied to that
-            GPU (still ``uint8``) before ``layer.predict``, so resizing and
-            top-down cropping run on the GPU instead of the CPU (2.2x faster
-            for a top-down pair on an A100; peak finding is on the GPU either
-            way). It works for every pipeline: one-stage models, top-down
+        upload_batches: Copy each batch of frames from the provider to the GPU
+            (still ``uint8``) before ``layer.predict``, so resizing and
+            top-down cropping run on the GPU instead of the CPU (2 to 3 times
+            faster for a top-down pair; peak finding is on the GPU either
+            way). ``None`` or ``"auto"`` (default): on when a model of the
+            layer runs on a CUDA device, for ``uint8`` batches of at most 1/32
+            of the free GPU memory (larger ones stay on the CPU, with one log
+            line); ``True``: always on with a CUDA model, without one it has no
+            effect (with a logged warning); ``False``: off.
+            It works for every pipeline: one-stage models, top-down
             pairs (a centroid model or a box detector first) and network-only
             export folders given as model paths. A streamed part stage
             (``part_stage``) cuts its crops from the same GPU copy, and
             :func:`~sleap_nn.inference.run.open_stream` uploads each pushed
             frame the same way. The GPU's ``uint8`` resize rounds some
             pixels the other way by 1 grey level, so results are not
-            bit-identical to the default ``False``, which hands the layer the
-            batch as the provider gave it (a box near the score threshold can
-            move, and with it an instance). Without a CUDA model it has no
-            effect (with a logged warning).
+            bit-identical to ``False``, which hands the layer the batch as the
+            provider gave it (a box near the score threshold can move, and with
+            it an instance).
+        pinned_decode: While batches are uploaded, decode video files straight
+            into page-locked ("pinned") host memory, which the GPU copies from
+            without a staging copy (default ``True``). Same results either way.
+            It holds up to 4 batches of pinned memory, which can't be swapped
+            out; ``False`` decodes into ordinary memory.
 
     Notes:
         Keeps no state across calls — same predictor can be reused on
@@ -1849,9 +1926,16 @@ class Predictor:
     # A part stage run on each batch right after the pose stage
     # (keypoint_crops.StreamingPartStage; ``predict(part_streaming=True)``).
     part_stage: Optional[Any] = None
-    upload_batches: bool = False
+    # None = auto: on when a model runs on a CUDA device.
+    upload_batches: Optional[bool] = attrs.field(default=None, converter=_upload_option)
+    pinned_decode: bool = True
     # Where ``upload_batches`` copies frames (resolved in __attrs_post_init__).
     _upload_device: Optional[str] = attrs.field(default=None, init=False, repr=False)
+    # Batch sizes (bytes) the auto memory check let through / turned down so far.
+    _auto_upload_max: int = attrs.field(default=0, init=False, repr=False)
+    _auto_upload_refused: Optional[int] = attrs.field(
+        default=None, init=False, repr=False
+    )
     # 2-slot pinned host staging ring for true async CUDA H2D uploads.
     _pinned_upload_ring: List[Any] = attrs.field(factory=list, init=False, repr=False)
     _pinned_upload_idx: int = attrs.field(default=0, init=False, repr=False)
@@ -1863,7 +1947,8 @@ class Predictor:
     def __attrs_post_init__(self) -> None:
         """Resolve OKS-NMS sigmas; warn (once) about options with no effect.
 
-        ``upload_batches`` off a CUDA device has no effect and is logged.
+        ``upload_batches=True`` off a CUDA device has no effect and is logged;
+        unset, it turns itself on only with a CUDA device, silently.
 
         ``paf_workers > 0`` only pipelines the CPU-bound grouping stage for
         plain bottom-up (:class:`BottomUpLayer`); every other layer type
@@ -1893,7 +1978,7 @@ class Predictor:
                 f"layer={type(self.layer).__name__} will run the inline "
                 "(unpipelined) path; paf_workers has no effect here."
             )
-        if self.upload_batches:
+        if self.upload_batches is not False:
             # Upload to the device the (first) model runs on, not
             # ``self.device``: a layer built by hand may live elsewhere. When
             # that model is not on CUDA but a later one is (a hand-built pair
@@ -1901,9 +1986,12 @@ class Predictor:
             backends = _torch_backends(self.layer)
             devices = [b.device for b in backends] or [self.device]
             device = next((d for d in devices if _is_cuda(d)), devices[0])
-            if _is_cuda(device):
+            if str(device) == "auto" and torch.cuda.is_available():
+                device = "cuda"  # as an exported folder loaded for "auto" runs
+            auto = self.upload_batches is None
+            if _is_cuda(device) and not (auto and not torch.cuda.is_available()):
                 self._upload_device = str(device)
-            else:
+            elif not auto:
                 logger.warning(
                     f"upload_batches=True has no effect on device={device}: it "
                     "copies frames to a CUDA device a model of the pipeline "
@@ -1976,10 +2064,11 @@ class Predictor:
         strip_prefix: Optional[Union[bool, str]] = None,
         precision: str = "32",
         export_runtime: str = "auto",
-        upload_batches: bool = False,
+        upload_batches: Optional[Union[bool, str]] = None,
         memory_format: str = "contiguous",
         frames_on_gpu: bool = False,
         use_compile: bool = False,
+        pinned_decode: bool = True,
     ) -> "Predictor":
         """Build a :class:`Predictor` from one or more checkpoint paths.
 
@@ -2124,14 +2213,17 @@ class Predictor:
             upload_batches: Copy each ``uint8`` batch of frames to the GPU
                 before preprocessing when ``device`` is CUDA, so the resize /
                 letterbox, the crops' frame-size match and the cropping run
-                there instead of on the CPU (off by default). Every pipeline,
+                there instead of on the CPU. ``None`` or ``"auto"`` (default):
+                on when ``device`` is CUDA, unless the batch is too large for
+                the free GPU memory. Every pipeline,
                 network-only export folders among ``model_paths`` included; a
                 streamed part stage reads the same GPU copy. Results are not
                 bit-identical to the CPU resize: a ``uint8`` resize on the GPU
                 rounds some pixels one grey level differently, which can move
-                a box near the score threshold (and with it an instance).
-                Without a CUDA model the frames stay on the CPU, with a
-                warning. See :class:`Predictor`.
+                a box near the score threshold (and with it an instance);
+                ``False`` gives the CPU resize. ``True`` without a CUDA model
+                logs a warning and leaves the frames on the CPU. See
+                :class:`Predictor`.
             memory_format: Weight layout of every model in the composition:
                 ``"contiguous"`` (default) or ``"channels_last"`` (faster cuDNN
                 convolutions on NVIDIA GPUs). See :class:`TorchBackend`.
@@ -2145,11 +2237,17 @@ class Predictor:
                 so the instance model compiles once (see :class:`TorchBackend`).
                 Exported (ONNX/TensorRT) models are not compiled (with a
                 warning). Refused with an ``*-encoder`` ``precision``.
+            pinned_decode: While batches are uploaded, decode video files
+                straight into page-locked host memory (default ``True``; same
+                results, up to 4 batches of memory that can't be swapped out).
+                See :class:`Predictor`.
         """
         from sleap_nn.inference.loaders import load_model_assets
         from sleap_nn.system_info import get_startup_info_string
 
-        upload_batches = _resolve_upload_batches(upload_batches, frames_on_gpu)
+        upload_batches = _upload_option(
+            _resolve_upload_batches(upload_batches, frames_on_gpu)
+        )
         logger.info(get_startup_info_string())
 
         from sleap_nn.inference.exported_network import EXPORT_RUNTIME
@@ -2245,6 +2343,7 @@ class Predictor:
             "device": device,
             "emit_centroid": emit_centroid,
             "upload_batches": upload_batches,
+            "pinned_decode": pinned_decode,
         }
         if filter_config is not None:
             kwargs["filter_config"] = filter_config
@@ -2271,8 +2370,8 @@ class Predictor:
             spec.append(f"precision={precision}")
         if node_filter is not None:
             spec.append(f"node_filter={node_filter!r}")
-        if upload_batches and torch.device(device).type == "cuda":
-            spec.append("upload_batches=True")
+        if upload_batches is not False and _is_cuda(device):
+            spec.append(f"upload_batches={'auto' if upload_batches is None else True}")
         if memory_format != "contiguous":
             spec.append(f"memory_format={memory_format}")
         if use_compile:
@@ -2332,6 +2431,8 @@ class Predictor:
         pose_nms_box_iou: Optional[float] = None,
         trim_instances: bool = True,
         return_features: bool = False,
+        upload_batches: Union[bool, str, None] = False,
+        pinned_decode: bool = True,
     ) -> "Predictor":
         """Build a :class:`Predictor` from one or more exported ONNX/TensorRT directories.
 
@@ -2372,6 +2473,11 @@ class Predictor:
                 paired with an exported pose model; no effect otherwise).
             return_features: Return DETR ``pred_query_features`` on ``Outputs`` when
                 present in the exported graph.
+            upload_batches: As for :meth:`from_model_paths`, but off (``False``)
+                unless asked for: most exported graphs take the frames as they
+                are, with no resize to move to the GPU, and ONNX Runtime takes
+                them from the CPU.
+            pinned_decode: As for :meth:`from_model_paths`.
         """
         from sleap_nn.export.metadata import ExportMetadata
 
@@ -2497,6 +2603,8 @@ class Predictor:
                             "model_paths": [str(d) for d in dirs],
                             "device": resolved_dev,
                             "emit_centroid": emit_centroid,
+                            "upload_batches": upload_batches,
+                            "pinned_decode": pinned_decode,
                         }
                         if filter_config is not None:
                             pair_kwargs["filter_config"] = filter_config
@@ -2531,6 +2639,8 @@ class Predictor:
                         trim_instances=trim_instances,
                         return_features=return_features,
                         export_runtime=runtime,
+                        upload_batches=upload_batches,
+                        pinned_decode=pinned_decode,
                     )
                 finally:
                     FORCE_EXPORT_NETWORK.reset(_force_token)
@@ -2586,6 +2696,8 @@ class Predictor:
             "model_paths": [str(export_dir)],
             "device": device,
             "emit_centroid": emit_centroid,
+            "upload_batches": upload_batches,
+            "pinned_decode": pinned_decode,
         }
         if filter_config is not None:
             kwargs["filter_config"] = filter_config
@@ -3692,16 +3804,21 @@ class Predictor:
         Uses a 2-slot pinned host staging ring on CUDA so ``non_blocking=True``
         is genuinely asynchronous (pageable memory silently serializes
         ``cudaMemcpyAsync``), waiting only on the prior slot's DMA event before
-        reuse. A tensor already on the upload device is returned untouched.
+        reuse. Frames already in pinned memory (``pinned_decode``) skip the ring.
+        A tensor already on the upload device is returned untouched.
         """
         device = self._upload_device
         if device is None:
+            return images
+        if self.upload_batches is None and not self._auto_upload_fits(images):
             return images
         target = torch.device(device)
         if isinstance(images, np.ndarray):
             if any(s < 0 for s in images.strides):
                 images = np.ascontiguousarray(images)
             host_t = torch.from_numpy(images)
+            if target.type == "cuda" and host_t.is_pinned():
+                return host_t.to(device, non_blocking=True)
         elif isinstance(images, torch.Tensor):
             if images.device.type == target.type:
                 if target.type != "cuda":
@@ -3745,6 +3862,59 @@ class Predictor:
             except RuntimeError:
                 pass
         return host_t.to(device, non_blocking=True)
+
+    def _auto_upload_fits(self, images: Any) -> bool:
+        """Whether ``upload_batches="auto"`` uploads ``images``.
+
+        Only ``uint8`` frames, and only if the batch takes at most
+        ``_AUTO_UPLOAD_FREE_FRACTION`` of the free GPU memory, so turning the
+        option on by default does not run a job that worked out of memory. The
+        free memory is read for a source's first batch and again only for a batch
+        larger than those let through.
+        """
+        if isinstance(images, torch.Tensor):
+            if images.device.type != "cpu":
+                return True
+            is_uint8 = images.dtype == torch.uint8
+        else:
+            is_uint8 = isinstance(images, np.ndarray) and images.dtype == np.uint8
+        if not is_uint8:
+            return False
+        size = int(images.nbytes)
+        if size <= self._auto_upload_max:
+            return True
+        if self._auto_upload_refused is not None and size >= self._auto_upload_refused:
+            return False
+        free = _free_cuda_bytes(self._upload_device)
+        if size <= free * _AUTO_UPLOAD_FREE_FRACTION:
+            self._auto_upload_max = size
+            return True
+        if self._auto_upload_refused is None:
+            logger.info(
+                f"Frames are resized on the CPU: a batch of {size / 2**20:.0f} MiB "
+                f"is more than 1/{1 / _AUTO_UPLOAD_FREE_FRACTION:.0f} of the "
+                f"{free / 2**20:.0f} MiB free on {self._upload_device}. Use a "
+                "smaller batch size, or upload_batches=True to upload anyway."
+            )
+        self._auto_upload_refused = size
+        return False
+
+    def _provider_batches(self, provider: Provider) -> Iterator[Batch]:
+        """Iterate ``provider``, decoding into pinned memory while uploads are on."""
+        # The automatic upload's memory check starts afresh with every source.
+        self._auto_upload_max, self._auto_upload_refused = 0, None
+        iter_pinned = getattr(provider, "iter_pinned", None)
+        if (
+            iter_pinned is None
+            or not self.pinned_decode
+            or self._upload_device is None
+            or not torch.cuda.is_available()
+        ):
+            return iter(provider)
+        if self.upload_batches is not None:
+            return iter_pinned(self._upload_device)
+        # No pinned memory for batches the memory check keeps on the CPU.
+        return iter_pinned(self._upload_device, self._auto_upload_fits)
 
     def _bulk_outputs_to_cpu(self, outputs: Outputs) -> Outputs:
         """Transfer all CUDA tensors on ``outputs`` to CPU in a single sync.
@@ -3891,7 +4061,7 @@ class Predictor:
         pipeline = self.filter_pipeline
         total = _safe_num_frames(provider)
         frames_done = 0
-        for batch in provider:
+        for batch in self._provider_batches(provider):
             kwargs: dict = {}
             if batch.instances is not None and layer_accepts_instances:
                 kwargs["instances"] = (
@@ -3990,7 +4160,7 @@ class Predictor:
         with PafGroupingPool(
             n_workers=self.paf_workers, grouping_params=params
         ) as pool:
-            for ordinal, batch in enumerate(provider):
+            for ordinal, batch in enumerate(self._provider_batches(provider)):
                 x, info = layer.preprocess(self._batch_images(batch))
                 raw = layer.backend(x)
                 scored = layer._score_pafs_on_gpu(raw, info)

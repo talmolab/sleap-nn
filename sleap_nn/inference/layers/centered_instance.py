@@ -59,6 +59,11 @@ class CenteredInstanceLayer(InferenceLayer):
             for the mirrored pass (see
             :func:`~sleap_nn.inference.ops.peaks.flip_idx_from_symmetries`).
             ``None`` keeps the channel order.
+        prompt_flip_idx: ``(Cp,)`` spatial prompt channel permutation for the
+            mirrored pass (see
+            :meth:`~sleap_nn.architectures.prompt_adapter.PromptSpec.flip_channel_idx`;
+            the predictor sets it from the model's config). ``None`` keeps the
+            channel order.
         preprocess_config / postprocess_config: Standard knobs.
     """
 
@@ -74,6 +79,7 @@ class CenteredInstanceLayer(InferenceLayer):
         postprocess_config: Optional[PostprocessConfig] = None,
         flip_test: bool = False,
         flip_idx: Optional[torch.Tensor] = None,
+        prompt_flip_idx: Optional[torch.Tensor] = None,
     ) -> None:
         """Compose the layer with default empty configs when omitted."""
         super().__init__(
@@ -86,6 +92,7 @@ class CenteredInstanceLayer(InferenceLayer):
         self.use_gt_peaks = use_gt_peaks
         self.flip_test = flip_test
         self.flip_idx = flip_idx
+        self.prompt_flip_idx = prompt_flip_idx
 
     @property
     def prompt_channels(self) -> int:
@@ -143,6 +150,46 @@ class CenteredInstanceLayer(InferenceLayer):
                 )
                 p = p4.unsqueeze(1)
         return torch.cat([x_f, p], dim=2)
+
+    def _flip_packed(self, packed: torch.Tensor, n_image: int) -> torch.Tensor:
+        """Mirror packed crops + prompts and swap the prompts' left/right channels.
+
+        Args:
+            packed: ``(N, 1, C + Cp, H, W)`` from :meth:`_pack_with_prompts`.
+            n_image: The number of image channels ``C``.
+        """
+        flipped = torch.flip(packed, dims=[-1])
+        index = self.prompt_flip_idx
+        if index is None:
+            return flipped
+        n_prompt = packed.shape[2] - n_image
+        if index.numel() != n_prompt:
+            raise ValueError(
+                f"prompt_flip_idx has {index.numel()} entries for {n_prompt} prompt "
+                "channels."
+            )
+        if index.device != packed.device:
+            # Moved once: a copy per batch would wait for all queued GPU work.
+            index = self.prompt_flip_idx = index.to(packed.device)
+        return torch.cat(
+            [flipped[:, :, :n_image], flipped[:, :, n_image:].index_select(2, index)],
+            dim=2,
+        )
+
+    def _fuse_flips(
+        self, cms: torch.Tensor, cms_flipped: torch.Tensor, input_width: int
+    ) -> torch.Tensor:
+        """Average the confmaps of the crops and of the mirrored crops."""
+        if self.flip_idx is not None and self.flip_idx.device != cms.device:
+            # Moved once: a copy per batch would wait for all queued GPU work.
+            self.flip_idx = self.flip_idx.to(cms.device)
+        return fuse_flip_confmaps(
+            cms,
+            cms_flipped,
+            flip_idx=self.flip_idx,
+            output_stride=self.output_stride,
+            input_width=input_width,
+        )
 
     def _run_backend(
         self, x: torch.Tensor, chirality_prior: Optional[str] = None
@@ -232,13 +279,7 @@ class CenteredInstanceLayer(InferenceLayer):
             cms_flipped = self._extract_confmaps(
                 self._run_backend(torch.flip(x, dims=[-1]), chirality_prior=flip_prior)
             )
-            fused = fuse_flip_confmaps(
-                cms,
-                cms_flipped,
-                flip_idx=self.flip_idx,
-                output_stride=self.output_stride,
-                input_width=x.shape[-1],
-            )
+            fused = self._fuse_flips(cms, cms_flipped, x.shape[-1])
             return self.postprocess({self._TORCH_OUTPUT_KEY: fused}, info)
 
         x, info = self.preprocess(crops)
@@ -248,20 +289,12 @@ class CenteredInstanceLayer(InferenceLayer):
                 self._run_backend(packed, chirality_prior=prior), info
             )
         cms = self._extract_confmaps(self._run_backend(packed, chirality_prior=prior))
-        p_flip = torch.flip(prompts, dims=[-1])
-        if p_flip.shape[-3] == 5:
-            p_flip = p_flip[:, [0, 2, 1, 3, 4]]
-        packed_flip = self._pack_with_prompts(torch.flip(x, dims=[-1]), p_flip)
         cms_flipped = self._extract_confmaps(
-            self._run_backend(packed_flip, chirality_prior=flip_prior)
+            self._run_backend(
+                self._flip_packed(packed, x.shape[2]), chirality_prior=flip_prior
+            )
         )
-        fused = fuse_flip_confmaps(
-            cms,
-            cms_flipped,
-            flip_idx=self.flip_idx,
-            output_stride=self.output_stride,
-            input_width=x.shape[-1],
-        )
+        fused = self._fuse_flips(cms, cms_flipped, x.shape[-1])
         return self.postprocess({self._TORCH_OUTPUT_KEY: fused}, info)
 
     # ──────────────────────────────────────────────────────────────────

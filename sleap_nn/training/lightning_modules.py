@@ -2770,6 +2770,30 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
     #: Spatial prompt channels (set from the config by the training factory).
     prompt_spec = None
 
+    def on_before_batch_transfer(self, batch, dataloader_idx: int):
+        """Find the occupied neighbour prompt slots while the batch is on the CPU.
+
+        Adds ``neighbor_prompt_slots`` ``(B, R)``, the slots
+        :meth:`_prompt_from_batch` draws. Finding them on the GPU would wait for
+        the previous step's work. ``R`` is the smallest that fits; spare entries
+        repeat a slot, which changes nothing (neighbours are combined by maximum).
+        """
+        batch = super().on_before_batch_transfer(batch, dataloader_idx)
+        nk = batch.get("neighbor_prompt_kpts") if isinstance(batch, dict) else None
+        if nk is None or nk.numel() == 0 or nk.device.type != "cpu":
+            return batch
+        from sleap_nn.architectures.prompt_adapter import occupied_neighbor_slots
+
+        slots = occupied_neighbor_slots(nk, batch.get("neighbor_prompt_vis"))
+        # A leading batch dimension, like every other entry (Lightning infers the
+        # batch size from the entries).
+        n_batch = nk.shape[0]
+        spare = -slots.numel() % n_batch
+        batch["neighbor_prompt_slots"] = torch.cat(
+            [slots, slots[:1].expand(spare)]
+        ).reshape(n_batch, -1)
+        return batch
+
     def _prompt_from_batch(
         self, batch: Dict, X: torch.Tensor
     ) -> Optional[torch.Tensor]:
@@ -2805,6 +2829,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         kpts = batch["prompt_kpts"].to(device=X.device)
         if spec.neighbors:
             nk = batch.get("neighbor_prompt_kpts")
+            slots = batch.get("neighbor_prompt_slots")
             return render_spatial_prompt_with_neighbors(
                 kpts,
                 weights("prompt_vis"),
@@ -2814,6 +2839,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 sigma=sigma,
                 edges=spec.edges,
                 symmetrize_pairs=spec.symmetrize_pairs,
+                nbr_slots=slots.to(device=X.device) if slots is not None else None,
             )
         return render_spatial_prompt(
             kpts,

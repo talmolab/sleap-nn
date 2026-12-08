@@ -1,5 +1,8 @@
 """``upload_batches``: the one option that copies frames to the GPU before stage 1.
 
+Unset, it is on when a model runs on a CUDA device and the batch is small next to the
+free GPU memory.
+
 One mechanism, on the ``Predictor``: ``Predictor._upload_images`` uploads what the
 provider (or ``PoseStream.push``) hands over, and the layer and a streamed part stage
 both read the object it returns. ``frames_on_gpu`` is the option's former name for
@@ -23,11 +26,16 @@ import torch
 from click.testing import CliRunner
 from loguru import logger
 
-from sleap_nn.inference.keypoint_crops import StreamingPartStage
+import sleap_nn.inference.predictor as predictor_mod
+from sleap_nn.inference.keypoint_crops import StreamingPartStage, run_part_stage
 from sleap_nn.inference.layers.backends import TorchBackend
 from sleap_nn.inference.layers.topdown import TopDownLayer
 from sleap_nn.inference.outputs import Outputs
-from sleap_nn.inference.predictor import Predictor, _torch_backends
+from sleap_nn.inference.predictor import (
+    Predictor,
+    _resolve_upload_batches,
+    _torch_backends,
+)
 from sleap_nn.inference.providers import NumpyProvider
 from sleap_nn.inference.run import _build_predictor, open_stream, predict
 
@@ -90,17 +98,188 @@ def _uploading(**kwargs):
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# Off by default; one mechanism
+# Automatic by default: on with a CUDA model, off (and silent) without one
 # ─────────────────────────────────────────────────────────────────────────
 
 
-def test_default_off():
+def _cuda(monkeypatch, available=True, free_bytes=2**30):
+    """Pretend a CUDA device is (not) there, with ``free_bytes`` of free memory."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: available)
+    monkeypatch.setattr(predictor_mod, "_free_cuda_bytes", lambda device: free_bytes)
+
+
+def test_default_is_auto():
+    for fn in (predict, open_stream, run_part_stage, Predictor.from_model_paths):
+        assert inspect.signature(fn).parameters["upload_batches"].default is None
     for fn in (predict, open_stream, Predictor.from_model_paths):
-        params = inspect.signature(fn).parameters
-        assert params["upload_batches"].default is False
-        assert params["frames_on_gpu"].default is False
+        assert inspect.signature(fn).parameters["frames_on_gpu"].default is False
+    # Exported model folders stay off unless asked.
+    params = inspect.signature(Predictor.from_export_dir).parameters
+    assert params["upload_batches"].default is False
     predictor = Predictor(layer=_Layer())
-    assert predictor.upload_batches is False and predictor._upload_device is None
+    assert predictor.upload_batches is None and predictor._upload_device is None
+
+
+@pytest.mark.parametrize(
+    "unset", [{}, {"upload_batches": None}, {"upload_batches": "auto"}]
+)
+@pytest.mark.parametrize(
+    "device, available, expected",
+    [
+        ("cuda", True, "cuda"),
+        ("cuda:1", True, "cuda:1"),
+        ("cuda", False, None),  # named, but not there
+        ("cpu", True, None),
+        ("mps", True, None),
+        (None, True, None),
+        ("auto", False, None),
+    ],
+)
+def test_auto_uploads_with_a_cuda_device_only(
+    monkeypatch, unset, device, available, expected
+):
+    """Unset: on with a CUDA device, off without one, never a warning."""
+    _cuda(monkeypatch, available)
+    with _warnings() as messages:
+        predictor = Predictor(layer=_Layer(), device=device, **unset)
+    assert predictor.upload_batches is None
+    assert predictor._upload_device == expected
+    assert messages == []
+
+
+def test_explicit_values_are_kept(monkeypatch):
+    _cuda(monkeypatch)
+    off = Predictor(layer=_Layer(), device="cuda", upload_batches=False)
+    assert off.upload_batches is False and off._upload_device is None
+    on = Predictor(layer=_Layer(), device="cuda", upload_batches=True)
+    assert on.upload_batches is True and on._upload_device == "cuda"
+    # An exported folder loaded for "auto" runs on CUDA when it is there.
+    assert (
+        Predictor(layer=_Layer(), device="auto", upload_batches=True)._upload_device
+        == "cuda"
+    )
+    with pytest.raises(ValueError, match="'auto'"):
+        Predictor(layer=_Layer(), upload_batches="yes")
+
+
+@pytest.mark.parametrize(
+    "upload_batches, alias, expected",
+    [
+        (None, False, None),
+        ("auto", False, "auto"),  # kept apart from unset, for exported folders
+        (None, True, True),
+        ("auto", True, True),
+        (True, True, True),
+        (False, True, False),  # the explicit option wins over the old name
+        (False, False, False),
+    ],
+)
+def test_alias_fills_in_an_unset_option(upload_batches, alias, expected):
+    got = _resolve_upload_batches(upload_batches, alias)
+    assert got == expected and type(got) is type(expected)
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# The automatic upload's memory check
+# ─────────────────────────────────────────────────────────────────────────
+
+
+def _decisions(predictor, *batches):
+    """Whether each batch is let through, and the info lines that came of it."""
+    messages = []
+    sink = logger.add(messages.append, format="{message}", level="INFO")
+    try:
+        return [predictor._auto_upload_fits(b) for b in batches], messages
+    finally:
+        logger.remove(sink)
+
+
+def _frames(n_bytes, dtype=np.uint8):
+    return np.zeros((1, n_bytes // 8, 8, 1), dtype=dtype)
+
+
+def test_auto_upload_takes_up_to_a_32nd_of_the_free_memory(monkeypatch):
+    _cuda(monkeypatch, free_bytes=32 * 1024)
+    predictor = Predictor(layer=_Layer(), device="cuda")
+    fits, messages = _decisions(predictor, _frames(512), _frames(1024))
+    assert fits == [True, True] and messages == []
+    # Too large: turned down with one line, and so is everything at least as large.
+    fits, messages = _decisions(
+        predictor, _frames(2048), _frames(2048), _frames(4096), _frames(1032)
+    )
+    assert fits == [False] * 4
+    assert len(messages) == 1 and "resized on the CPU" in messages[0]
+    assert "1/32" in messages[0] and "upload_batches=True" in messages[0]
+    # Smaller batches are still uploaded.
+    assert _decisions(predictor, _frames(1024))[0] == [True]
+
+
+def test_auto_upload_reads_the_free_memory_once_per_size(monkeypatch):
+    """One check for a run of equal batches, again only for a larger one."""
+    _cuda(monkeypatch)
+    calls = []
+    monkeypatch.setattr(
+        predictor_mod, "_free_cuda_bytes", lambda device: calls.append(device) or 2**20
+    )
+    predictor = Predictor(layer=_Layer(), device="cuda:1")
+    _decisions(predictor, *[_frames(1024)] * 5, _frames(512))
+    assert calls == ["cuda:1"]
+    _decisions(predictor, _frames(2048), _frames(2048))
+    assert calls == ["cuda:1"] * 2
+
+
+def test_auto_upload_checks_every_source_afresh(monkeypatch):
+    """A batch turned down once can go through when memory is free again."""
+    _cuda(monkeypatch, free_bytes=0)
+    predictor = Predictor(layer=_Layer(), device="cuda", pinned_decode=False)
+    provider = NumpyProvider(images=_frames(64), batch_size=1)
+    predictor.predict(provider, make_labels=False)
+    assert isinstance(predictor.layer.seen[-1], np.ndarray)
+    _cuda(monkeypatch)
+    monkeypatch.setattr(predictor, "_upload_device", "meta", raising=False)
+    predictor.predict(provider, make_labels=False)
+    assert predictor.layer.seen[-1].device.type == "meta"
+
+
+def test_auto_upload_is_for_uint8_frames(monkeypatch):
+    """Other frames stay put, and GPU tensors are left to ``_upload_images``."""
+    _cuda(monkeypatch)
+    predictor = Predictor(layer=_Layer(), device="cuda")
+    uint8 = torch.zeros(2, 8, 8, 1, dtype=torch.uint8)
+    on_gpu = torch.zeros(2, 8, 8, 1, device="meta")
+    batches = [uint8, uint8.float(), _frames(64, np.float32), [_frames(64)], on_gpu]
+    assert _decisions(predictor, *batches)[0] == [True, False, False, False, True]
+
+
+@pytest.mark.parametrize("upload_batches, uploaded", [(None, False), (True, True)])
+def test_the_memory_check_is_for_the_automatic_upload_only(
+    monkeypatch, upload_batches, uploaded
+):
+    _cuda(monkeypatch, free_bytes=0)
+    predictor = Predictor(layer=_Layer(), device="cuda", upload_batches=upload_batches)
+    predictor._upload_device = "meta"
+    images = _frames(64)
+    out = predictor._upload_images(images)
+    assert (out is images) is (not uploaded)
+
+
+def test_free_cuda_bytes(monkeypatch):
+    """Free memory counts what torch holds but does not use; 0 if it can't be read."""
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (100, 1000))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 50)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 20)
+    assert predictor_mod._free_cuda_bytes("cuda") == 130
+
+    def unreadable(device):
+        raise RuntimeError("no CUDA")
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", unreadable)
+    assert predictor_mod._free_cuda_bytes("cuda") == 0
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# One mechanism
+# ─────────────────────────────────────────────────────────────────────────
 
 
 def test_the_predictor_is_the_only_place_that_uploads():
@@ -135,7 +314,7 @@ def test_upload_images_moves_arrays_and_tensors():
     "kwargs",
     [
         {},
-        {"device": "cuda"},
+        {"device": "cpu"},
         {"device": "cuda", "upload_batches": False},
         {"device": "cpu", "upload_batches": True},
         {"upload_batches": True},
@@ -173,8 +352,6 @@ def test_other_inputs_pass_through():
 )
 def test_upload_device(monkeypatch, backend_devices, predictor_device, expected):
     import types
-
-    import sleap_nn.inference.predictor as predictor_mod
 
     backends = [types.SimpleNamespace(device=d) for d in backend_devices]
     monkeypatch.setattr(predictor_mod, "_torch_backends", lambda layer: backends)
@@ -219,8 +396,6 @@ def _network_only_export(ckpt_dir, tmp_path, monkeypatch):
     metadata); the graph itself is replaced by a function, so no ONNX runtime and
     no GPU is needed to build the pipeline around it.
     """
-    import sleap_nn.inference.predictor as predictor_mod
-
     export_dir = tmp_path / "network_only"
     export_dir.mkdir()
     shutil.copy(ckpt_dir / "training_config.yaml", export_dir / "training_config.yaml")
@@ -413,9 +588,9 @@ def test_open_stream_reaches_the_predictor(name, minimal_instance_single_instanc
             [str(minimal_instance_single_instance_ckpt)], device="cpu", **kwargs
         ) as stream,
     ):
-        assert stream._predictor.upload_batches is (name is not None)
+        assert stream._predictor.upload_batches is (None if name is None else True)
         assert stream._predictor._upload_device is None  # no CUDA model here
-    assert spy.call_args.kwargs["upload_batches"] is (name is not None)
+    assert spy.call_args.kwargs["upload_batches"] is (None if name is None else True)
     assert "frames_on_gpu" not in spy.call_args.kwargs
     assert _n_alias(messages) == (name == "frames_on_gpu")
     assert sum(NO_EFFECT in m for m in messages) == (name is not None)
@@ -453,18 +628,17 @@ def test_alias_on_predict():
     assert _n_alias(messages) == 1
 
 
-def test_alias_on_predict_with_an_export_dir_is_ignored_with_a_warning():
-    """As ``upload_batches``: an exported model directory ignores it (no error)."""
+def test_alias_on_predict_with_an_export_dir():
+    """As ``upload_batches``: passed on to the exported model folder."""
     predictor = MagicMock()
     with (
         _warnings() as messages,
         patch.object(Predictor, "from_export_dir", return_value=predictor) as factory,
     ):
         predict("video.mp4", export_dir="/exp", device="cpu", frames_on_gpu=True)
-    assert "upload_batches" not in factory.call_args.kwargs
+    assert factory.call_args.kwargs["upload_batches"] is True
     assert "frames_on_gpu" not in factory.call_args.kwargs
     assert _n_alias(messages) == 1
-    assert sum("upload_batches is ignored" in m for m in messages) == 1
 
 
 def _invoke_predict(*args):
@@ -491,6 +665,12 @@ def test_alias_on_the_cli(flag):
     assert mock_predict.call_args.kwargs["upload_batches"] is True
     assert "frames_on_gpu" not in mock_predict.call_args.kwargs
     assert _n_alias(messages) == 1
+    # The explicit option wins over the old name.
+    with patch(
+        "sleap_nn.inference.run.predict", return_value=MagicMock()
+    ) as mock_predict:
+        assert _invoke_predict(flag, "--no-upload_batches").exit_code == 0
+    assert mock_predict.call_args.kwargs["upload_batches"] is False
 
 
 def test_alias_on_the_cli_stream_to_file_route(tmp_path):
@@ -524,5 +704,5 @@ def test_cli_old_flag_is_hidden():
     for covered in ("network-only", "--part_streaming", "not bit-identical"):
         assert covered in new.help
     help_text = CliRunner().invoke(cli, ["predict", "--help"]).output
-    assert "--upload_batches" in help_text
+    assert "--upload_batches" in help_text and "--pinned_decode" in help_text
     assert "frames_on_gpu" not in help_text and "frames-on-gpu" not in help_text

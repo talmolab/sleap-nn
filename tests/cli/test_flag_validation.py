@@ -14,6 +14,7 @@ from __future__ import annotations
 import warnings
 from unittest.mock import MagicMock, patch
 
+import pytest
 from click.testing import CliRunner
 
 from sleap_nn.cli import cli
@@ -319,9 +320,14 @@ def test_unknown_flag_rejected_cleanly():
 
 
 def test_upload_batches_flag_reaches_predict():
-    """``--upload_batches`` is passed on to ``run.predict`` (off unless given)."""
+    """``--upload_batches`` / ``--no-upload_batches`` reach ``run.predict``; unset is
+    passed on as unset, for it to decide."""
     runner = CliRunner()
-    for args, expected in (([], False), (["--upload_batches"], True)):
+    for args, expected in (
+        ([], None),
+        (["--upload_batches"], True),
+        (["--no-upload_batches"], False),
+    ):
         with patch(
             "sleap_nn.inference.run.predict",
             return_value=MagicMock(),
@@ -339,6 +345,26 @@ def test_upload_batches_flag_reaches_predict():
             )
         assert result.exit_code == 0, result.output
         assert mock_predict.call_args.kwargs["upload_batches"] is expected
+        assert mock_predict.call_args.kwargs["pinned_decode"] is True
+
+
+@pytest.mark.parametrize("route", ["predict", "stream_to_file"])
+def test_upload_options_reach_both_routes(route, tmp_path):
+    """Both upload options reach ``predict`` and the ``--stream-to-file`` predictor."""
+    args = ["predict", "--data_path", "/fake/path.mp4", "--model_paths", "/fake/model"]
+    target = "sleap_nn.inference.run.predict"
+    if route == "stream_to_file":
+        args += ["--stream-to-file", str(tmp_path / "out.slp")]
+        target = "sleap_nn.inference.predictor.Predictor.from_model_paths"
+    for given, upload, pinned in (
+        ([], None, True),
+        (["--no-upload_batches", "--no-pinned_decode"], False, False),
+        (["--upload_batches", "--pinned_decode"], True, True),
+    ):
+        with patch(target, side_effect=RuntimeError("stop here")) as mock:
+            CliRunner().invoke(cli, args + given)
+        assert mock.call_args.kwargs["upload_batches"] is upload
+        assert mock.call_args.kwargs["pinned_decode"] is pinned
 
 
 def test_track_rejects_upload_batches():
