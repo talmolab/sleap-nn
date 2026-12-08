@@ -21,6 +21,7 @@ import torch
 import yaml
 from omegaconf import OmegaConf
 from sleap_io.io.skeleton import SkeletonYAMLEncoder
+from torchvision.ops import box_iou
 
 from sleap_nn.architectures.prompt_adapter import (
     PromptSpec,
@@ -323,12 +324,21 @@ def test_frame_prompts_match_dense_in_deterministic_mode():
 def test_crowded_case_has_more_than_eight_neighbours():
     """The (30, 1, 30) case above reaches the neighbour cap, and the cap matters."""
     boxes, k, v, M, _ = _detections(0, 30, 1, 30)
-    got = render_frame_neighbor_prompts(boxes, k, v, M, HW, sigma=5.0)
-    more = render_frame_neighbor_prompts(
-        boxes, k, v, M, HW, sigma=5.0, max_neighbors=29
-    )
-    assert not torch.equal(got, more)
-    assert (more >= got).all()
+    neighbours = (box_iou(boxes, boxes) > 0.05).sum(dim=1) - 1
+    assert neighbours.max() > 8
+
+    def draw(cap, sparse=True):
+        return render_frame_neighbor_prompts(
+            boxes, k, v, M, HW, sigma=5.0, max_neighbors=cap, sparse=sparse
+        )
+
+    got, more = draw(8), draw(29)
+    # Exact for one cap. Across caps, points are mapped in matrix products of
+    # different sizes, which can round differently in the last bit.
+    assert torch.equal(got, draw(8, sparse=False))
+    assert torch.equal(more, draw(29, sparse=False))
+    assert (more - got).max() > 0.1
+    assert (more - got).min() > -1e-4
 
 
 def test_empty_batch():
