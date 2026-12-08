@@ -247,6 +247,9 @@ class ExportedNetwork(nn.Module):
         if self.chirality_view_factored and self.chirality_flip_idx is None:
             self.chirality_flip_idx = self._read_chirality_flip_idx_from_config()
 
+        # A plain attribute, not a buffer: the outputs stay on ``out_device``.
+        self._flip_idx_t: Optional[torch.Tensor] = None
+
         if self.runtime == "tensorrt":
             # The engine's own device ("cuda" / "auto": the current one).
             self.out_device = self.backend._cuda_device
@@ -359,6 +362,17 @@ class ExportedNetwork(nn.Module):
         if not part_names or not pairs:
             return None
         return Model._build_chirality_flip_idx(list(part_names), pairs)
+
+    def _chirality_flip_idx_tensor(self) -> torch.Tensor:
+        """``chirality_flip_idx`` on the outputs' device, moved there once and kept.
+
+        Moving it for every batch would wait for all queued GPU work each time.
+        """
+        if self._flip_idx_t is None:
+            self._flip_idx_t = torch.as_tensor(
+                self.chirality_flip_idx, dtype=torch.long, device=self.out_device
+            )
+        return self._flip_idx_t
 
     def _prompt_grid(self, image_hw) -> Tuple[int, int]:
         """Height and width of the graph's prompt input for images of ``image_hw``.
@@ -476,12 +490,9 @@ class ExportedNetwork(nn.Module):
                     )
 
                     effective_prior = getattr(_CHIRALITY_PRIOR_LOCAL, "prior", None)
-                    flip_idx_t = torch.as_tensor(
-                        self.chirality_flip_idx, dtype=torch.long
-                    )
                     out = apply_view_factored_chirality_swap(
                         out,
-                        flip_idx_t,
+                        self._chirality_flip_idx_tensor(),
                         chirality_prior=effective_prior,
                         chirality_probs=out.get("chirality"),
                         keys=(
@@ -510,12 +521,9 @@ class ExportedNetwork(nn.Module):
                     )
 
                     effective_prior = getattr(_CHIRALITY_PRIOR_LOCAL, "prior", None)
-                    flip_idx_t = torch.as_tensor(
-                        self.chirality_flip_idx, dtype=torch.long
-                    )
                     res = apply_view_factored_chirality_swap(
                         res,
-                        flip_idx_t,
+                        self._chirality_flip_idx_tensor(),
                         chirality_prior=effective_prior,
                     )
                 return res

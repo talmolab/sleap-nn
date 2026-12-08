@@ -3565,6 +3565,7 @@ def _run_in_memory_new_flow(
         "paf_workers": paf_workers,
         "upload_batches": kwargs.get("upload_batches"),
         "pinned_decode": kwargs.get("pinned_decode", True),
+        "tensorrt_wait": bool(kwargs.get("tensorrt_wait")),
         "memory_format": kwargs.get("memory_format") or "contiguous",
         "precision": kwargs.get("precision") or "32",
         "peak_threshold": peak_thresh,
@@ -4155,6 +4156,7 @@ def _run_stream_to_file(
         "paf_workers": paf_workers,
         "upload_batches": kwargs.get("upload_batches"),
         "pinned_decode": kwargs.get("pinned_decode", True),
+        "tensorrt_wait": bool(kwargs.get("tensorrt_wait")),
         "memory_format": kwargs.get("memory_format") or "contiguous",
         "precision": kwargs.get("precision") or "32",
         # Bottom-up PAF grouping knobs (inert for non-bottom-up models). #583.
@@ -4439,6 +4441,14 @@ def _common_inference_options(f):
             "which saves a copy. Same results either way. It holds up to 4 "
             "batches of memory that can't be swapped out; turn it off on a "
             "machine short of memory. `predict` only. Default: on.",
+        ),
+        click.option(
+            "--tensorrt_wait",
+            is_flag=True,
+            default=False,
+            help="Wait for each TensorRT engine to finish before going on, instead "
+            "of going on while the GPU computes. Same results, a little slower; "
+            "for timing or debugging. `predict` only; no effect on other models.",
         ),
         click.option(
             "--video_plugin",

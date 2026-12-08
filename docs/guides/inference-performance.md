@@ -337,6 +337,24 @@ the system can't swap out: about 130 MB for batches of 16 grayscale 1280×1024 f
 2 GB for 16 4K color frames. On a machine short of memory, turn it off with
 `--no-pinned_decode` (Python: `pinned_decode=False`) or lower the batch size.
 
+### Waiting for TensorRT engines (`tensorrt_wait`)
+
+`sleap-nn predict` starts a TensorRT engine and goes on preparing the next step while
+the GPU computes, as it does with PyTorch models. The engine runs in order with the
+PyTorch operations around it, so predictions are the same as when waiting for it.
+
+`--tensorrt_wait` (Python: `tensorrt_wait=True` on `Predictor.from_model_paths`,
+`Predictor.from_export_dir`, `sleap_nn.inference.predict` and
+`sleap_nn.inference.open_stream`) waits for every engine to finish instead. Use it to
+time the steps of a pipeline, or to see a GPU error at the engine that caused it.
+
+Not waiting made a top-down pair of fp16 engines 6% faster on an RTX PRO 6000
+(1280×1024 grayscale video, 3 animals, batch 16).
+
+Code that calls `TensorRTBackend` itself gets its outputs while the engine may still be
+running. Using them in PyTorch or reading them (`.cpu()`) needs no change; to time the
+call, pass `wait=True` or call `torch.cuda.synchronize()` first.
+
 ### Video decoding (`video_plugin`)
 
 `sleap-nn predict --video_plugin pyav` makes PyAV sleap-io's default video plugin

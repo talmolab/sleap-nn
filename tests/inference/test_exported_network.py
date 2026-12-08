@@ -199,3 +199,91 @@ def test_export_config_interpolations_are_refused_not_resolved(
     d = _prompt_export(tmp_path, monkeypatch, pretrained=pretrained)
     with pytest.raises(ValueError, match="disallowed OmegaConf interpolation"):
         ExportedNetwork(d, runtime="onnx", device="cpu")
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# View-factored chirality: the swap's index is moved to the outputs' device once
+# ─────────────────────────────────────────────────────────────────────────
+
+FLIP_IDX = [1, 0, 2]
+
+
+def _chirality_export(tmp_path, refined, device="cpu"):
+    """A view-factored export on a stand-in graph; ``(network, its raw outputs)``."""
+    import torch
+
+    from sleap_nn.inference.exported_network import ExportedNetwork
+
+    d = _folder(
+        tmp_path,
+        "refined" if refined else "plain",
+        {
+            **NETWORK_ONLY,
+            "n_nodes": len(FLIP_IDX),
+            "input_dtype": "float32",
+            "chirality_flip_idx": FLIP_IDX,
+            "peak_graph": {"chirality_view_factored": True} if refined else None,
+        },
+    )
+    g = torch.Generator().manual_seed(0)
+    side = torch.tensor([[0.9], [0.1], [0.8], [0.2]])  # swap rows 0 and 2
+    if refined:
+        raw = {
+            "peaks_px": torch.rand(4, 3, 2, generator=g),
+            "peak_vals": torch.rand(4, 3, generator=g),
+            "chirality": side,
+        }
+    else:
+        raw = {
+            "CenteredInstanceConfmapsHead": torch.rand(4, 3, 5, 5, generator=g),
+            "ChiralityHead": side - 0.5,  # a logit
+        }
+    raw = {k: v.to(device) for k, v in raw.items()}
+    net = ExportedNetwork(d, runtime="onnx", device=device, backend=lambda x: dict(raw))
+    net.chirality_view_factored = True
+    return net, raw
+
+
+@pytest.mark.parametrize("refined", [False, True])
+def test_chirality_swap(tmp_path, refined, monkeypatch):
+    import torch
+
+    import sleap_nn.architectures.probpose as probpose
+
+    net, raw = _chirality_export(tmp_path, refined)
+    indices = []
+    swap = probpose.apply_view_factored_chirality_swap
+
+    def spy(outputs, flip_idx, **kwargs):
+        indices.append(flip_idx)
+        return swap(outputs, flip_idx, **kwargs)
+
+    monkeypatch.setattr(probpose, "apply_view_factored_chirality_swap", spy)
+    image = torch.rand(4, 1, 8, 8)
+    for _ in range(2):
+        out = net(image)
+        for key in ("peaks_px", "peak_vals", "CenteredInstanceConfmapsHead"):
+            if key in raw:
+                for row in range(4):
+                    got = raw[key][row]
+                    got = got[FLIP_IDX] if row in (0, 2) else got
+                    assert torch.equal(out[key][row], got)
+    assert indices[0] is indices[1] and indices[0].tolist() == FLIP_IDX
+    assert not net.state_dict()
+
+
+@pytest.mark.parametrize("refined", [False, True])
+def test_chirality_swap_does_not_wait_for_the_gpu(tmp_path, refined):
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    net, _ = _chirality_export(tmp_path, refined, device="cuda")
+    image = torch.rand(4, 1, 8, 8, device="cuda")
+    net(image)
+    assert net._flip_idx_t.is_cuda
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        net(image)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")

@@ -597,6 +597,7 @@ def _build_predictor(
     upload_batches=None,
     memory_format="contiguous",
     pinned_decode=True,
+    tensorrt_wait=False,
 ):
     """Build the predictor (and the streaming part stage) the way :func:`predict` does.
 
@@ -722,6 +723,8 @@ def _build_predictor(
             build_kwargs["strip_prefix"] = strip_prefix
         build_kwargs["upload_batches"] = upload_batches
         build_kwargs["pinned_decode"] = pinned_decode
+        if tensorrt_wait:
+            build_kwargs["tensorrt_wait"] = True
         build_kwargs["memory_format"] = memory_format
         predictor = Predictor.from_model_paths(model_paths, **build_kwargs)
     else:
@@ -754,6 +757,8 @@ def _build_predictor(
             False if upload_batches is None else upload_batches
         )
         build_kwargs["pinned_decode"] = pinned_decode
+        if tensorrt_wait:
+            build_kwargs["tensorrt_wait"] = True
         if memory_format != "contiguous":
             logger.warning(
                 f"memory_format={memory_format!r} is ignored for an exported "
@@ -808,6 +813,7 @@ def _build_predictor(
             part_prefix=part_prefix,
             export_runtime=runtime,
             memory_format=memory_format,
+            tensorrt_wait=tensorrt_wait,
         )
         predictor.part_stage = part_stream
         predictor.skeleton = merged
@@ -867,6 +873,8 @@ def predict(
     upload_batches: Optional[Union[bool, str]] = None,
     # Decode videos into pinned host memory while batches are uploaded
     pinned_decode: bool = True,
+    # Wait for each TensorRT engine to finish before going on
+    tensorrt_wait: bool = False,
     # Weight layout of every model ("channels_last": faster convs on NVIDIA GPUs)
     memory_format: str = "contiguous",
     # Flip-test (construction-time; centered_instance top-down models only)
@@ -1054,6 +1062,10 @@ def predict(
             a staging copy (default ``True``). Same results; it holds up to 4
             batches of memory that can't be swapped out. ``False`` decodes into
             ordinary memory.
+        tensorrt_wait: Wait for each TensorRT engine (the part model's included) to
+            finish before going on, instead of going on while the GPU computes
+            (default ``False``). Same results, a little slower; for timing or
+            debugging. No effect on other models.
         flip_test: Top-down ``centered_instance`` models only: also run the
             centered-instance model on the mirrored crops and average the
             confmaps (symmetric nodes swapped) before peak finding. Not
@@ -1342,6 +1354,7 @@ def predict(
         upload_batches=upload_batches,
         memory_format=memory_format,
         pinned_decode=pinned_decode,
+        tensorrt_wait=tensorrt_wait,
     )
 
     # Run inference with prediction-time overrides
@@ -1406,6 +1419,7 @@ def predict(
             export_runtime=runtime,
             memory_format=memory_format,
             upload_batches=upload_batches,
+            tensorrt_wait=tensorrt_wait,
         )
 
     if output_path is not None:
@@ -1449,6 +1463,7 @@ def open_stream(
     return_features: bool = False,
     flip_test: bool = False,
     upload_batches: Optional[Union[bool, str]] = None,
+    tensorrt_wait: bool = False,
     frames_on_gpu: bool = False,
     node_filter: Optional[Union[str, List[str]]] = None,
     strip_prefix: Optional[Union[bool, str]] = None,
@@ -1503,6 +1518,7 @@ def open_stream(
         upload_batches: As for :func:`predict`: each pushed frame is copied to the
             GPU before the first stage (a tensor frame is moved there); the pose
             and part models read that one copy.
+        tensorrt_wait: As for :func:`predict`.
         frames_on_gpu: Deprecated alias of ``upload_batches`` (``True`` turns it
             on, with a warning); will be removed in a later release.
         node_filter: As for :func:`predict`.
@@ -1585,6 +1601,7 @@ def open_stream(
         return_features=return_features,
         flip_test=flip_test,
         upload_batches=_resolve_upload_batches(upload_batches, frames_on_gpu),
+        tensorrt_wait=tensorrt_wait,
         runtime=runtime,
         box_mode=None,
         node_filter=node_filter,

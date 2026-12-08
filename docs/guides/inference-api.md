@@ -114,6 +114,7 @@ Selected keyword arguments (all keyword-only):
 | `paf_workers` | CPU worker processes for bottom-up PAF grouping | `0` |
 | `upload_batches` | Copy each `uint8` batch to the model's GPU before preprocessing (every pipeline, and a streamed part stage reads the same copy). `None` or `"auto"`: with a CUDA model, unless a batch takes more than 1/32 of the free GPU memory; `True`: whatever its size; `False`: never. Not bit-identical to the CPU resize | `None` |
 | `pinned_decode` | While batches are uploaded, decode video files straight into page-locked host memory (same results; up to 4 batches of memory that can't be swapped out) | `True` |
+| `tensorrt_wait` | Wait for each TensorRT engine to finish before going on (same results, a little slower; for timing or debugging) | `False` |
 | `memory_format` | Weight layout of every model: `"contiguous"` or `"channels_last"` (NVIDIA) | `"contiguous"` |
 | `precision` | `"32"` (strict fp32), `"bf16"` or `"fp16"`: every model's forward under `torch.autocast` (CUDA; no effect elsewhere, with a warning) | `"32"` |
 | `centroid_only` | Force centroid-only output | `False` |

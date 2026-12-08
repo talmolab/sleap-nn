@@ -501,6 +501,7 @@ def run_part_stage(
     export_runtime: str = "auto",
     memory_format: str = "contiguous",
     upload_batches: Optional[Union[bool, str]] = None,
+    tensorrt_wait: bool = False,
 ) -> sio.Labels:
     """Run a part model on crops built from ``base``'s predicted keypoints.
 
@@ -520,6 +521,8 @@ def run_part_stage(
         memory_format: Weight layout of the part model (as for the body run).
         upload_batches: Copy each batch of frames to the part model's GPU before
             cropping (as for the body run; default: with a CUDA device).
+        tensorrt_wait: Wait for the part model's TensorRT engine to finish before
+            going on (as for the body run).
 
     Returns:
         Merged labels: one instance per body instance, body nodes then part nodes.
@@ -544,6 +547,8 @@ def run_part_stage(
         kwargs["memory_format"] = memory_format
     if upload_batches is not None:
         kwargs["upload_batches"] = upload_batches
+    if tensorrt_wait:
+        kwargs["tensorrt_wait"] = True
     predictor = Predictor.from_model_paths(list(part_model_paths), **kwargs)
     floors = session_floors(base, rule)
     if floors:
@@ -1044,12 +1049,14 @@ def build_streaming_part_stage(
     part_prefix: Optional[str] = None,
     export_runtime: str = "auto",
     memory_format: str = "contiguous",
+    tensorrt_wait: bool = False,
 ) -> Tuple[StreamingPartStage, sio.Skeleton]:
     """``(StreamingPartStage, merged skeleton)`` for a pose predictor's skeleton.
 
     The part model is loaded as :func:`run_part_stage` loads it (``export_runtime``:
     the runtime when the part model is a network-only export directory;
-    ``memory_format``: the part model's weight layout, as for the body run). The
+    ``memory_format``: the part model's weight layout; ``tensorrt_wait``: wait for
+    its TensorRT engine; both as for the body run). The
     part model cuts its crops from the frames the body predictor hands it, so
     ``upload_batches`` reaches it through the body run. The merged
     skeleton (pose nodes, then the part nodes with ``part_prefix``) is the one
@@ -1074,6 +1081,8 @@ def build_streaming_part_stage(
         kwargs["export_runtime"] = export_runtime
     if memory_format != "contiguous":
         kwargs["memory_format"] = memory_format
+    if tensorrt_wait:
+        kwargs["tensorrt_wait"] = True
     part = Predictor.from_model_paths(list(part_model_paths), **kwargs)
     merged, _ = _merged_skeleton(base_skeleton, part.skeleton, part_prefix)
     layer = part._scoped_postprocess_layer(peak_threshold=peak_threshold)

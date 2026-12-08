@@ -360,23 +360,20 @@ def merge_provenance(
     return result
 
 
-def _describe_exported_runtimes(root: Any, max_depth: int = 6) -> list:
-    """List the exported graphs a predictor runs, with runtime and precision.
+def _find_exported_backends(root: Any, max_depth: int = 6) -> list:
+    """The ONNX Runtime / TensorRT backends reachable from ``root``.
 
-    Private: the result is written as ``provenance["exported_models"]``. Walks
-    ``root`` (a predictor's layer) for ONNX Runtime / TensorRT backends:
-    exported models loaded directly and network-only exports standing in for
-    checkpoints. Each entry: ``file``, ``runtime`` and, for a TensorRT engine, the
-    ``precision``, ``typing`` and ``tensorrt_version`` its metadata records.
+    Those are the exported models loaded directly and the network-only exports
+    standing in for checkpoints.
 
     Args:
         root: The object to search (e.g. ``Predictor.layer``).
         max_depth: How deep to follow attributes.
 
     Returns:
-        One dict per backend found (empty when everything runs in PyTorch).
+        The backends, in the order they are met (empty when everything runs in
+        PyTorch).
     """
-    import json
     from pathlib import Path
 
     import torch
@@ -393,21 +390,8 @@ def _describe_exported_runtimes(root: Any, max_depth: int = 6) -> list:
         if isinstance(o, (str, bytes, int, float, bool, torch.Tensor, Path)):
             return
         seen.add(id(o))
-        if isinstance(o, TensorRTBackend):
-            entry = {"file": str(o.engine_path), "runtime": "tensorrt"}
-            meta = Path(str(o.engine_path) + ".metadata.json")
-            if meta.exists():
-                try:
-                    data = json.loads(meta.read_text())
-                except (OSError, ValueError):
-                    data = {}
-                for k in ("precision", "typing", "tensorrt_version", "bf16_scope"):
-                    if data.get(k) is not None:
-                        entry[k] = data[k]
-            found.append(entry)
-            return
-        if isinstance(o, ONNXBackend):
-            found.append({"file": str(o.model_path), "runtime": "onnx"})
+        if isinstance(o, (TensorRTBackend, ONNXBackend)):
+            found.append(o)
             return
         if isinstance(o, dict):
             children = list(o.values())
@@ -425,6 +409,44 @@ def _describe_exported_runtimes(root: Any, max_depth: int = 6) -> list:
             visit(c, depth + 1)
 
     visit(root, 0)
+    return found
+
+
+def _describe_exported_runtimes(root: Any, max_depth: int = 6) -> list:
+    """List the exported graphs a predictor runs, with runtime and precision.
+
+    Private: the result is written as ``provenance["exported_models"]``. Each entry:
+    ``file``, ``runtime`` and, for a TensorRT engine, the ``precision``, ``typing``
+    and ``tensorrt_version`` its metadata records.
+
+    Args:
+        root: The object to search (e.g. ``Predictor.layer``).
+        max_depth: How deep to follow attributes.
+
+    Returns:
+        One dict per backend found (empty when everything runs in PyTorch).
+    """
+    import json
+    from pathlib import Path
+
+    from sleap_nn.inference.layers.backends.tensorrt_backend import TensorRTBackend
+
+    found: list = []
+    for o in _find_exported_backends(root, max_depth):
+        if not isinstance(o, TensorRTBackend):
+            found.append({"file": str(o.model_path), "runtime": "onnx"})
+            continue
+        entry = {"file": str(o.engine_path), "runtime": "tensorrt"}
+        meta = Path(str(o.engine_path) + ".metadata.json")
+        if meta.exists():
+            try:
+                data = json.loads(meta.read_text())
+            except (OSError, ValueError):
+                data = {}
+            for k in ("precision", "typing", "tensorrt_version", "bf16_scope"):
+                if data.get(k) is not None:
+                    entry[k] = data[k]
+        found.append(entry)
     return found
 
 
