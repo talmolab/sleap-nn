@@ -7,7 +7,11 @@ CUDA cases are skipped without a GPU.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import warnings
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -63,9 +67,12 @@ def _spec(edges="midpoints", **kwargs):
 
 
 @pytest.fixture
-def deterministic(monkeypatch):
-    """`torch.use_deterministic_algorithms(True)` for one test."""
-    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+def deterministic():
+    """`torch.use_deterministic_algorithms(True)` for one test.
+
+    Not for CUDA matrix products, which also need ``CUBLAS_WORKSPACE_CONFIG`` set
+    before the first one of the process.
+    """
     torch.use_deterministic_algorithms(True)
     yield
     torch.use_deterministic_algorithms(False)
@@ -249,13 +256,18 @@ def test_batch_composition_does_not_change_a_sample():
         )
 
 
-@pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("edges", list(EDGE_SETS))
-@pytest.mark.parametrize(
-    "n, frames, spread",
-    [(1, 1, 100), (2, 1, 20), (5, 5, 4000), (24, 16, 80), (40, 4, 150), (30, 1, 30)],
-)
-def test_frame_prompts_match_dense(device, edges, n, frames, spread, deterministic):
+#: Detections, frames and spread: no, some, and more than 8 neighbours.
+FRAME_CASES = [
+    (1, 1, 100),
+    (2, 1, 20),
+    (5, 5, 4000),
+    (24, 16, 80),
+    (40, 4, 150),
+    (30, 1, 30),
+]
+
+
+def _check_frame_prompts(device, edges, n, frames, spread):
     spec = _spec(edges)
     kw = dict(sigma=5.0, edges=spec.edges)
     for seed in range(3):
@@ -280,6 +292,32 @@ def test_frame_prompts_match_dense(device, edges, n, frames, spread, determinist
                     **kw,
                 )
                 assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("edges", list(EDGE_SETS))
+@pytest.mark.parametrize("n, frames, spread", FRAME_CASES)
+def test_frame_prompts_match_dense(device, edges, n, frames, spread):
+    _check_frame_prompts(device, edges, n, frames, spread)
+
+
+@needs_cuda
+def test_frame_prompts_match_dense_in_deterministic_mode():
+    """In a new process, since cuBLAS reads its setting once per process."""
+    code = (
+        "import torch; torch.use_deterministic_algorithms(True)\n"
+        "from tests.architectures import test_sparse_neighbor_prompts as t\n"
+        "for edges in t.EDGE_SETS:\n"
+        "    for case in t.FRAME_CASES:\n"
+        "        t._check_frame_prompts('cuda', edges, *case)\n"
+    )
+    root = str(Path(__file__).resolve().parents[2])
+    path = os.pathsep.join(filter(None, [root, os.environ.get("PYTHONPATH")]))
+    env = {**os.environ, "CUBLAS_WORKSPACE_CONFIG": ":4096:8", "PYTHONPATH": path}
+    done = subprocess.run(
+        [sys.executable, "-c", code], cwd=root, env=env, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
 
 
 def test_crowded_case_has_more_than_eight_neighbours():
