@@ -33,6 +33,7 @@ from sleap_nn.share import (
     folder_names,
     load_model_metrics,
     scrub_local_paths,
+    share_models,
 )
 
 ASSETS = Path(__file__).parent / "assets" / "model_ckpts"
@@ -95,12 +96,12 @@ def test_folder_names():
     assert len({n.lower() for n in names}) == len(names)
 
 
-@pytest.mark.parametrize("name", ["mouse-topdown", "a", "0.1_x", "x" * 64])
+@pytest.mark.parametrize("name", ["animal-topdown", "a", "0.1_x", "x" * 64])
 def test_upload_name_allowed(name):
     check_upload_name(name)
 
 
-@pytest.mark.parametrize("name", ["", "Mouse", "-a", "a b", "me/a", "x" * 65, "a\n"])
+@pytest.mark.parametrize("name", ["", "Animal", "-a", "a b", "me/a", "x" * 65, "a\n"])
 def test_upload_name_refused(name):
     with pytest.raises(ShareError, match="cannot be used as a name"):
         check_upload_name(name)
@@ -186,8 +187,10 @@ def test_archive_leaves_private_things_out(exported, tmp_path):
         )
     )
     (model / "metrics.test.0.json").write_text('{"mOKS": {"mOKS": 0.5}}')
-    (model / "README.md").write_text("Mice.")
+    (model / "README.md").write_text("PRIVATE")
     for name in ("preview.jpg", "preview.gt.json", "preview.pred.json", "best.ckpt"):
+        (model / name).write_text("PRIVATE")
+    for name in ("notes.txt", "metrics.csv"):
         (model / name).write_text("PRIVATE")
     for name in ("initial_config.yaml", ".hidden.json", "bad.json", "labels.slp"):
         (model / name).write_text("PRIVATE")
@@ -199,7 +202,6 @@ def test_archive_leaves_private_things_out(exported, tmp_path):
     assert set(contents) == {"manifest.json"} | {
         f"model/{name}"
         for name in (
-            "README.md",
             "metrics.test.0.json",
             "metrics.val.0.json",
             "model.safetensors",
@@ -418,6 +420,7 @@ class _Server:
 
     def __init__(self):
         self.authenticated = True
+        self.login_error = None
         self.uploads = []
         self.previews = []
         self.upload_error = None
@@ -441,6 +444,10 @@ def server(monkeypatch):
         @property
         def is_authenticated(self):
             return server.authenticated
+
+        def whoami(self):
+            if server.login_error is not None:
+                raise server.login_error
 
         def __enter__(self):
             return self
@@ -484,14 +491,16 @@ def server(monkeypatch):
 @pytest.fixture
 def model(exported, tmp_path):
     """A model folder with two of the three parts of a preview."""
-    model = shutil.copytree(exported, tmp_path / "mouse")
+    model = shutil.copytree(exported, tmp_path / "animal")
     (model / "preview.jpg").write_text("image")
     (model / "preview.pred.json").write_text('"pred"')
     return model
 
 
-def _share(*args):
-    return CliRunner().invoke(cli, ["share", *map(str, args)])
+def _share(*args, ask=False, **kwargs):
+    """Run the command, with --yes unless it should ``ask``."""
+    yes = [] if ask else ["--yes"]
+    return CliRunner().invoke(cli, ["share", *map(str, args), *yes], **kwargs)
 
 
 def _message(result):
@@ -505,18 +514,22 @@ def _message(result):
 
 
 def test_share(server, model):
-    result = _share(model, CENTERED, "--name", "mouse-topdown")
+    result = _share(model, CENTERED, "--name", "animal-topdown")
     assert result.exit_code == 0, result.output
 
     ((name, sha256, files),) = server.uploads
-    assert name == "mouse-topdown"
-    assert {f.split("/")[0] for f in files} == {"manifest.json", "mouse", CENTERED.name}
+    assert name == "animal-topdown"
+    assert {f.split("/")[0] for f in files} == {
+        "manifest.json",
+        "animal",
+        CENTERED.name,
+    }
     assert not any("preview" in f for f in files)
     assert server.previews == [
-        ("aB3xYz", "mouse", {"image": "image", "pred": '"pred"'})
+        ("aB3xYz", "animal", {"image": "image", "pred": '"pred"'})
     ]
-    assert "preview of mouse (preview.jpg, preview.pred.json)" in result.output
-    assert "me/mouse-topdown: https://share.invalid/aB3xYz\n" in result.output
+    assert "preview of animal (preview.jpg, preview.pred.json)" in result.output
+    assert "me/animal-topdown: https://share.invalid/aB3xYz\n" in result.output
     # stdout only: an earlier test may have sent the log lines to stderr, which
     # the runner appends after the command's own output.
     assert result.stdout.rstrip().splitlines()[-1] == (
@@ -532,11 +545,23 @@ def test_share_no_preview(server, model):
     assert server.previews == []
 
 
+def test_share_from_python_leaves_out_the_preview(server, model):
+    """It uploads without asking, so an image of the data must be asked for."""
+    lines = []
+    share_models([model], echo=lines.append)
+    assert len(server.uploads) == 1
+    assert server.previews == []
+    assert not any("preview" in line for line in lines)
+
+    share_models([model], preview=True, echo=lines.append)
+    assert len(server.previews) == 1
+
+
 def test_share_failed_preview_is_a_warning(server, model):
     server.preview_error = RuntimeError("preview too large")
     result = _share(model)
     assert result.exit_code == 0, result.output
-    assert "Warning: could not upload the preview of mouse: preview too large" in (
+    assert "Warning: could not upload the preview of animal: preview too large" in (
         result.output
     )
     assert "sleap-nn predict" in result.output
@@ -561,7 +586,7 @@ def test_share_with_an_old_package(server, model):
     result = _share(model)
     assert result.exit_code == 1
     assert "too old" in _message(result)
-    assert "pip install -U sleap-share" in _message(result)
+    assert 'pip install -U "sleap-share>=0.2.0"' in _message(result)
 
 
 def test_share_not_logged_in(server, model):
@@ -600,3 +625,73 @@ def test_share_not_a_model(server, tmp_path):
     assert result.exit_code == 1
     assert "is not a trained model" in _message(result)
     assert server.uploads == []
+
+
+@pytest.mark.parametrize(
+    "error, message",
+    [
+        ("AuthenticationError", "your login has expired. Run `sleap-share login`"),
+        ("SleapShareError", "Could not check your SLEAP Share login: why"),
+    ],
+)
+def test_share_checks_the_login_before_anything_else(server, tmp_path, error, message):
+    """Not after all models are exported (this folder does not even hold one)."""
+    server.login_error = getattr(server.module, error)("why")
+    result = _share(tmp_path)
+    assert result.exit_code == 1
+    assert message in _message(result)
+
+
+PREVIEW_LINES = (
+    "animal, preview: preview.jpg, preview.pred.json",
+    "A preview is an image from the training data",
+)
+
+
+@pytest.mark.parametrize("answer", ["y", "n", ""])
+def test_share_asks_first(server, model, monkeypatch, answer):
+    monkeypatch.setattr("sleap_nn.cli._stdin_is_terminal", lambda: True)
+    result = _share(model, ask=True, input=f"{answer}\n")
+
+    # Everything is listed, with the preview, before the question.
+    listing, question, _ = result.output.partition("Upload? [y/N]")
+    assert question
+    files = "model.safetensors, training_config.yaml, training_log.csv"
+    for line in (f"  animal: {files}", "manifest.json", *PREVIEW_LINES):
+        assert line in listing
+    uploads = 1 if answer == "y" else 0
+    assert len(server.uploads) == len(server.previews) == uploads
+    assert (result.exit_code == 0) == (answer == "y")
+
+
+def test_share_without_a_terminal_needs_yes(server, model, tmp_path):
+    result = _share(model, ask=True, input="y\n")
+    assert result.exit_code == 2
+    assert "Pass --yes" in _message(result)
+    assert server.uploads == []
+
+
+def test_share_dry_run(monkeypatch, model):
+    """Lists the files, without a login and without the package."""
+    monkeypatch.setitem(sys.modules, "sleap_share", None)
+    result = _share(model, "--dry-run", ask=True)
+    assert result.exit_code == 0, result.output
+    assert all(line in result.output for line in PREVIEW_LINES)
+    assert "nothing was uploaded" in result.output
+
+    result = _share(model, "--dry-run", "--no-preview", ask=True)
+    assert "model.safetensors" in result.output
+    assert "preview" not in result.output
+
+
+def test_share_leaves_out_a_preview_that_was_turned_off(server, model):
+    """The files are from an earlier run in the same folder."""
+    config = OmegaConf.load(model / "training_config.yaml")
+    config.trainer_config.save_preview = False
+    OmegaConf.save(config, model / "training_config.yaml")
+
+    result = _share(model)
+    assert result.exit_code == 0, result.output
+    assert len(server.uploads) == 1
+    assert server.previews == []
+    assert not any(line in result.stdout for line in PREVIEW_LINES)

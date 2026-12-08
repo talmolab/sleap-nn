@@ -142,6 +142,7 @@ pip install "sleap-nn[backbones]"                             # pip
 | `tensorrt` | TensorRT engines (Linux and Windows) |
 | `coco` | `pycocotools`, only to cross-check the built-in COCO evaluator |
 | `sam` / `sam3` | SAM-prompted segmentation |
+| `share` | Uploading models to SLEAP Share with [`sleap-nn share`](reference/cli.md#sleap-nn-share) |
 
 ## Which PyTorch Build You Get
 

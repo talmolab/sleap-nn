@@ -417,7 +417,7 @@ def test_hugging_face_source(tmp_path, bundles, monkeypatch):
 
     def snapshot_download(repo_id, revision, allow_patterns, local_dir):
         calls.append((repo_id, revision, allow_patterns))
-        shutil.copytree(bundles, Path(local_dir) / "sets" / "mice")
+        shutil.copytree(bundles, Path(local_dir) / "sets" / "animals")
         (Path(local_dir) / ".cache").mkdir()
 
     hub = types.ModuleType("huggingface_hub")
@@ -425,18 +425,19 @@ def test_hugging_face_source(tmp_path, bundles, monkeypatch):
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
     cache = tmp_path / "cache"
 
-    dirs = resolve_model_source("hf://lab/models/sets/mice@v1", cache_dir=cache)
+    dirs = resolve_model_source("hf://lab/models/sets/animals@v1", cache_dir=cache)
 
     assert [Path(d).name for d in dirs] == ["centered_instance", "centroid"]
     repo_id, revision, patterns = calls[0]
     assert (repo_id, revision) == ("lab/models", "v1")
-    assert "sets/mice/*.safetensors" in patterns
+    assert "sets/animals/*.safetensors" in patterns
     assert not any(pattern.endswith(".ckpt") for pattern in patterns)
     assert not list(cache.rglob(".cache"))
 
     # Cached: the Hub is not asked again. Without a revision or a subfolder,
     # the whole default branch is searched.
-    assert resolve_model_source("hf://lab/models/sets/mice@v1", cache_dir=cache) == dirs
+    again = resolve_model_source("hf://lab/models/sets/animals@v1", cache_dir=cache)
+    assert again == dirs
     assert len(calls) == 1
     resolve_model_source("hf://lab/models", cache_dir=cache, allow_pickle=True)
     repo_id, revision, patterns = calls[1]
@@ -515,3 +516,256 @@ def test_cli_predict_refuses_remote_ckpt(
     assert result.exit_code != 0
     assert "--allow_remote_pickle" in " ".join(result.output.split())
     assert not (tmp_path / "preds.slp").exists()
+
+
+# -- What the loader opens ---------------------------------------------------------
+
+
+def _ckpt_model_with_export(dest: Path, ckpt_model: Path) -> Path:
+    """A model folder as training and `sleap-nn export` leave it: no safetensors."""
+    model = dest / "m"
+    (model / "exported").mkdir(parents=True)
+    for name in ("training_config.yaml", "best.ckpt"):
+        shutil.copy(ckpt_model / name, model / name)
+    (model / "exported" / "export_metadata.json").write_text("{}")
+    (model / "exported" / "model.onnx").write_bytes(b"onnx")
+    return model
+
+
+def test_nested_export_does_not_let_a_pickle_through(
+    tmp_path, served, minimal_instance_centroid_ckpt
+):
+    """The loader opens `best.ckpt`, whatever graph is in a folder next to it."""
+    root, base, _ = served
+    model = _ckpt_model_with_export(tmp_path, minimal_instance_centroid_ckpt)
+    _zip_dir(model, root / "m.zip", prefix="m/")
+    cache = tmp_path / "cache"
+    url = f"{base}/m.zip"
+
+    with pytest.raises(RemoteModelError, match="pickle"):
+        resolve_model_source(url, cache_dir=cache, progress=False)
+    resolve_model_source(url, cache_dir=cache, progress=False, allow_pickle=True)
+    # Nor a copy cached with the checkpoint in it.
+    with pytest.raises(RemoteModelError, match="pickle"):
+        resolve_model_source(url, cache_dir=cache, progress=False)
+
+
+def test_export_folder(tmp_path, served, minimal_instance_centroid_ckpt):
+    """A folder that is an export needs no weights, unless it holds a checkpoint."""
+    root, base, _ = served
+    model = _ckpt_model_with_export(tmp_path, minimal_instance_centroid_ckpt)
+    for path in (model / "exported").iterdir():
+        shutil.copy(path, model)
+    _zip_dir(model, root / "m.zip")
+    cache = tmp_path / "cache"
+    url = f"{base}/m.zip"
+
+    (model_dir,) = resolve_model_source(url, cache_dir=cache, progress=False)
+    assert not (Path(model_dir) / "best.ckpt").exists()
+    resolve_model_source(url, cache_dir=cache, progress=False, allow_pickle=True)
+    with pytest.raises(RemoteModelError, match="pickle"):
+        resolve_model_source(url, cache_dir=cache, progress=False)
+
+
+@pytest.mark.parametrize("change", ["edit", "add", "remove"])
+def test_pin_fails_on_a_changed_cache_entry(tmp_path, served, bundles, change):
+    root, base, requests = served
+    archive = _zip_dir(bundles, root / "models.zip")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    cache = tmp_path / "cache"
+    url = f"{base}/models.zip#sha256={digest}&models=centroid"
+
+    (model_dir,) = resolve_model_source(url, cache_dir=cache, progress=False)
+    assert resolve_model_source(url, cache_dir=cache) == [model_dir]
+    weights = Path(model_dir) / "model.safetensors"
+    if change == "edit":
+        data = bytearray(weights.read_bytes())
+        data[-1] ^= 1
+        weights.write_bytes(data)
+    elif change == "add":
+        (Path(model_dir) / "best.ckpt").write_bytes(b"pickle")
+    else:
+        weights.unlink()
+
+    with pytest.raises(RemoteModelError, match="does not match the sha256 pin"):
+        resolve_model_source(url, cache_dir=cache)
+    # The other model was not touched, and fetching again repairs this one.
+    resolve_model_source(
+        url.replace("=centroid", "=centered_instance"), cache_dir=cache
+    )
+    assert resolve_model_source(url, cache_dir=cache, progress=False, refresh=True) == [
+        model_dir
+    ]
+
+
+def test_pin_fetches_an_entry_without_file_hashes_again(tmp_path, served, bundles):
+    """An entry of an older version has nothing to check the pin against."""
+    root, base, requests = served
+    archive = _zip_dir(bundles / "centroid", root / "m.zip")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    cache = tmp_path / "cache"
+    resolve_model_source(f"{base}/m.zip", cache_dir=cache, progress=False)
+    (record_path,) = cache.glob("*/source.json")
+    record = json.loads(record_path.read_text())
+    del record["files"]
+    record_path.write_text(json.dumps(record))
+
+    n_requests = len(requests)
+    resolve_model_source(f"{base}/m.zip", cache_dir=cache, progress=False)
+    assert len(requests) == n_requests
+    resolve_model_source(
+        f"{base}/m.zip#sha256={digest}", cache_dir=cache, progress=False
+    )
+    assert len(requests) > n_requests
+    assert json.loads(record_path.read_text())["files"]
+
+
+# -- Errors with something to do about them ----------------------------------------
+
+_PAGE = b"<!DOCTYPE html>\n<html><head><title>a: b</title></head></html>\n"
+
+
+@pytest.mark.parametrize("name", ["training_config.yaml", "model.safetensors"])
+def test_web_page_instead_of_a_model_file(tmp_path, served, bundles, name):
+    root, base, _ = served
+    shutil.copytree(bundles / "centroid", root / "centroid")
+    good = (root / "centroid" / name).read_bytes()
+    (root / "centroid" / name).write_bytes(_PAGE)
+    cache = tmp_path / "cache"
+
+    with pytest.raises(RemoteModelError, match="web page(.|\n)*Pass an archive"):
+        resolve_model_source(f"{base}/centroid/", cache_dir=cache, progress=False)
+    # Nothing is cached, so it works once the right file is there.
+    assert not any(cache.iterdir())
+    (root / "centroid" / name).write_bytes(good)
+    resolve_model_source(f"{base}/centroid/", cache_dir=cache, progress=False)
+
+
+def test_web_page_instead_of_an_optional_file(tmp_path, served, bundles):
+    root, base, _ = served
+    shutil.copytree(bundles / "centroid", root / "centroid")
+    (root / "centroid" / "backbone_config.json").write_bytes(_PAGE)
+
+    (model_dir,) = resolve_model_source(
+        f"{base}/centroid/", cache_dir=tmp_path / "cache", progress=False
+    )
+    assert not (Path(model_dir) / "backbone_config.json").exists()
+
+
+def test_damaged_archives(tmp_path, served, bundles):
+    root, base, _ = served
+    archive = _zip_dir(bundles / "centroid", root / "corrupt.zip")
+    data = archive.read_bytes()
+    middle = len(data) // 2
+    archive.write_bytes(data[:middle] + b"\0" * 64 + data[middle + 64 :])
+    # Every member marked as encrypted, in the local and the central headers.
+    encrypted = bytearray(data)
+    for signature, offset in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        at = encrypted.find(signature)
+        while at >= 0:
+            encrypted[at + offset] |= 1
+            at = encrypted.find(signature, at + 4)
+    (root / "locked.zip").write_bytes(encrypted)
+    with tarfile.open(root / "full.tar.gz", "w:gz") as tf:
+        tf.add(bundles / "centroid", arcname="centroid")
+    full = (root / "full.tar.gz").read_bytes()
+    (root / "cut.tar.gz").write_bytes(full[: len(full) // 2])
+    cache = tmp_path / "cache"
+
+    for name in ("corrupt.zip", "cut.tar.gz"):
+        with pytest.raises(RemoteModelError, match="damaged or incomplete"):
+            resolve_model_source(f"{base}/{name}", cache_dir=cache, progress=False)
+    with pytest.raises(RemoteModelError, match="password"):
+        resolve_model_source(f"{base}/locked.zip", cache_dir=cache, progress=False)
+    assert not any(cache.iterdir())
+
+
+@pytest.mark.parametrize("record", ["{", "[]", ""])
+def test_damaged_cache_record(tmp_path, served, bundles, record):
+    root, base, _ = served
+    _zip_dir(bundles / "centroid", root / "m.zip")
+    cache = tmp_path / "cache"
+    dirs = resolve_model_source(f"{base}/m.zip", cache_dir=cache, progress=False)
+    (record_path,) = cache.glob("*/source.json")
+    record_path.write_text(record)
+
+    for allow_pickle in (False, True):
+        with pytest.raises(RemoteModelError, match="--refresh_models"):
+            resolve_model_source(
+                f"{base}/m.zip", cache_dir=cache, allow_pickle=allow_pickle
+            )
+    assert dirs == resolve_model_source(
+        f"{base}/m.zip", cache_dir=cache, progress=False, refresh=True
+    )
+
+
+def test_refresh_of_a_copy_in_use(tmp_path, served, bundles, monkeypatch):
+    """Windows does not let go of files another process has open."""
+    root, base, _ = served
+    _zip_dir(bundles / "centroid", root / "m.zip")
+    cache = tmp_path / "cache"
+    dirs = resolve_model_source(f"{base}/m.zip", cache_dir=cache, progress=False)
+
+    def in_use(*args, **kwargs):
+        raise PermissionError(13, "Access is denied")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "rename", in_use)
+        m.setattr(shutil, "rmtree", in_use)
+        with pytest.raises(RemoteModelError, match="Another process may be using it"):
+            resolve_model_source(f"{base}/m.zip", cache_dir=cache, refresh=True)
+    # The copy is still whole.
+    assert resolve_model_source(f"{base}/m.zip", cache_dir=cache) == dirs
+
+
+def test_cache_that_cannot_be_written(tmp_path, served, bundles):
+    root, base, _ = served
+    _zip_dir(bundles / "centroid", root / "m.zip")
+    (tmp_path / "cache").write_text("a file")
+    with pytest.raises(RemoteModelError, match="SLEAP_NN_MODEL_CACHE"):
+        resolve_model_source(
+            f"{base}/m.zip", cache_dir=tmp_path / "cache", progress=False
+        )
+
+
+@pytest.mark.parametrize("path", ["m.zip", "m/"])
+def test_cloud_source_without_the_extra(tmp_path, monkeypatch, path):
+    def download(*args, **kwargs):
+        raise ImportError("Install with: pip install 'sleap-io[cloud]'")
+
+    monkeypatch.setattr(sio, "download", download)
+    with pytest.raises(RemoteModelError, match=r"sleap-io\[cloud\]"):
+        resolve_model_source(f"s3://bucket/{path}", cache_dir=tmp_path / "cache")
+
+
+def test_hugging_face_errors(tmp_path, monkeypatch):
+    def snapshot_download(**kwargs):
+        raise RuntimeError("401 Client Error: gated repo")
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.snapshot_download = snapshot_download
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    with pytest.raises(RemoteModelError, match="gated repo(.|\n)*hf auth login"):
+        resolve_model_source("hf://lab/models", cache_dir=tmp_path / "cache")
+
+
+def test_cli_info_on_a_remote_ckpt(
+    tmp_path, served, minimal_instance_centroid_ckpt, monkeypatch
+):
+    """`info` has the flags its errors tell to pass."""
+    root, base, requests = served
+    _zip_dir(minimal_instance_centroid_ckpt, root / "ckpt.zip", prefix="centroid/")
+    monkeypatch.setenv("SLEAP_NN_MODEL_CACHE", str(tmp_path / "cache"))
+    args = ["info", f"{base}/ckpt.zip"]
+
+    refused = CliRunner().invoke(cli, args)
+    assert refused.exit_code != 0
+    assert "--allow_remote_pickle" in " ".join(refused.output.split())
+    allowed = CliRunner().invoke(cli, [*args, "--allow_remote_pickle"])
+    assert allowed.exit_code == 0, allowed.output
+    n_requests = len(requests)
+    again = CliRunner().invoke(
+        cli, [*args, "--allow_remote_pickle", "--refresh_models"]
+    )
+    assert again.exit_code == 0, again.output
+    assert len(requests) > n_requests

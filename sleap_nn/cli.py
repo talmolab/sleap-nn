@@ -4428,10 +4428,12 @@ def _common_inference_options(f):
             "--video_plugin",
             type=click.Choice(["opencv", "pyav"], case_sensitive=False),
             default=None,
-            help="Plugin that decodes the videos of this run (sleap-io's default "
-            "video plugin): `opencv` or `pyav`. PyAV usually decodes faster. The "
-            "two can decode some pixels differently, so predictions can differ "
-            "slightly. Default: sleap-io's default (OpenCV).",
+            help="sleap-io's default video plugin for this run: `opencv` or "
+            "`pyav`. It decodes the videos that do not name a plugin of their own, "
+            "as a video saved in a .slp may. PyAV usually decodes faster. The two "
+            "can decode some pixels differently, so predictions can differ "
+            "slightly. Default: sleap-io's choice (OpenCV, but PyAV for AV1 video "
+            "when PyAV is installed).",
         ),
         click.option(
             "--memory_format",
@@ -4689,8 +4691,8 @@ def _common_inference_options(f):
             help="Adaptive distance-gate strength: drop foreground pixels whose "
             "offset-predicted center exceeds alpha*sqrt(area/pi) from their "
             "assigned center (a scale-free stray-pixel/phantom filter). Unset "
-            "(default) keeps the byte-for-byte argmin grouping. Recommended "
-            "dense-mice value ~0.5; opt-in, validate before relying on it "
+            "(default) keeps the byte-for-byte argmin grouping. Recommended value "
+            "for crowded animals: ~0.5; opt-in, validate before relying on it "
             "(bottom-up segmentation models only).",
         ),
         click.option(
@@ -5370,8 +5372,9 @@ def predict(**kwargs):
 def _default_video_plugin(plugin: Optional[str]):
     """sleap-io's default video plugin set to ``plugin`` for the block.
 
-    ``--video_plugin``: every video the run opens (a video file, or the videos of
-    a ``.slp``) is read with it. ``None`` leaves sleap-io's default.
+    ``--video_plugin``: the videos the run opens (a video file, or the videos of a
+    ``.slp``) are read with it, except those whose saved ``backend_metadata`` names a
+    plugin, which wins. ``None`` leaves sleap-io's default.
     """
     if not plugin:
         yield
@@ -5587,7 +5590,22 @@ def system():
         "present. Only enable for trusted model directories."
     ),
 )
-def info(path, allow_pickle):
+@click.option(
+    "--allow_remote_pickle",
+    is_flag=True,
+    default=False,
+    help=(
+        "Also fetch .ckpt checkpoints from a remote source, as for "
+        "`sleap-nn predict`. Nothing in them is run to show the model."
+    ),
+)
+@click.option(
+    "--refresh_models",
+    is_flag=True,
+    default=False,
+    help="Download a remote source again instead of using the cached copy.",
+)
+def info(path, allow_pickle, allow_remote_pickle, refresh_models):
     """Display model configuration and evaluation metrics.
 
     PATH can be a trained model directory, a training config YAML file, or a
@@ -5606,8 +5624,16 @@ def info(path, allow_pickle):
     from sleap_nn.model_info import print_model_info
 
     # A remote source may hold several models: show each.
-    for model_path in _resolve_remote_model_paths([path]):
+    model_paths = _resolve_remote_model_paths(
+        [path], allow_pickle=allow_remote_pickle, refresh=refresh_models
+    )
+    for model_path in model_paths:
         print_model_info(model_path, allow_pickle=allow_pickle)
+
+
+def _stdin_is_terminal() -> bool:
+    """Whether the user can be asked something."""
+    return sys.stdin is not None and sys.stdin.isatty()
 
 
 @cli.command(context_settings=CONTEXT_SETTINGS)
@@ -5627,27 +5653,57 @@ def info(path, allow_pickle):
     default=False,
     help=(
         "Do not upload the preview (preview.jpg, preview.gt.json, "
-        "preview.pred.json) a model directory may have."
+        "preview.pred.json) a model directory may have: an image from the training "
+        "data, with its labels and the model's predictions."
     ),
 )
-def share(model_dirs, name, no_preview):
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    default=False,
+    help=(
+        "Upload without asking. Needed where there is no terminal to ask in, such "
+        "as in a script."
+    ),
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="List the files that would be uploaded and stop. Needs no login.",
+)
+def share(model_dirs, name, no_preview, yes, dry_run):
     """Upload trained models to SLEAP Share (slp.sh).
 
     **[Experimental]** This feature is experimental and may change in future releases.
 
     The models given become one upload with one URL, which goes straight into
-    `sleap-nn predict -m`. Anyone with the link can download them. Needs the
-    sleap-share package (the `share` extra) and `sleap-share login`.
+    `sleap-nn predict -m`. Anyone with the link can download them. The files are
+    listed, and you are asked, before anything is uploaded. Needs the sleap-share
+    package (the `share` extra) and `sleap-share login`.
 
     Examples:
-        sleap-nn share models/centroid models/centered_instance --name mouse-topdown
+        sleap-nn share models/centroid models/centered_instance --name animal-topdown
 
         sleap-nn share models/detector
     """
     from sleap_nn.share import ShareError, share_models
 
+    if not (yes or dry_run or _stdin_is_terminal()):
+        raise click.UsageError(
+            "`sleap-nn share` asks before it uploads, but there is no terminal to ask "
+            "in. Pass --yes to upload without asking, or --dry-run to list the files."
+        )
     try:
-        share_models(model_dirs, name=name, preview=not no_preview, echo=click.echo)
+        share_models(
+            model_dirs,
+            name=name,
+            preview=not no_preview,
+            dry_run=dry_run,
+            confirm=None if yes else lambda: click.confirm("Upload?", abort=True),
+            echo=click.echo,
+        )
     except ShareError as e:
         raise click.ClickException(str(e)) from e
 

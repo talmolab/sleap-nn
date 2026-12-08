@@ -131,7 +131,7 @@ local cache and the URL is replaced by the model directories found there, so one
 URL can stand for a whole model set (e.g. a centroid + centered-instance pair):
 
 ```bash
-uvx sleap-nn predict -i video.mp4 -m https://example.com/mouse_topdown.zip
+uvx sleap-nn predict -i video.mp4 -m https://example.com/animal_topdown.zip
 ```
 
 | Source | Form |
@@ -156,13 +156,14 @@ When a source holds more models than one run needs (say a detector and two pose
 variants), pick them by directory name with `#models=`, in the order to load:
 
 ```bash
-uvx sleap-nn predict -i video.mp4 -m "https://example.com/mouse_models.zip#models=detector,pose_fast"
+uvx sleap-nn predict -i video.mp4 -m "https://example.com/animal_models.zip#models=detector,pose_fast"
 ```
 
 Append `#sha256=<hex>` to an archive URL to pin its checksum (join options with
-`&`: `#sha256=<hex>&models=detector,pose_fast`). The cache is
-`~/.sleap/models`. Set `SLEAP_NN_MODEL_CACHE` to move it, or `SLEAP_HOME` to
-move the whole per-user SLEAP folder (the cache is then `$SLEAP_HOME/models`).
+`&`: `#sha256=<hex>&models=detector,pose_fast`). A cached copy with a file changed
+since it was downloaded fails the pin too. The cache is `~/.sleap/models`. Set
+`SLEAP_NN_MODEL_CACHE` to move it, or `SLEAP_HOME` to move the whole per-user SLEAP
+folder (the cache is then `$SLEAP_HOME/models`).
 `sleap-nn info` accepts the same URLs.
 
 The default output replaces the input's extension with `.predictions.slp`, next
@@ -414,7 +415,7 @@ precision it was exported with. See [Running exported models](../guides/inferenc
 |--------|-------------|--------|---------|
 | `--runtime` | Exported-model runtime; `auto` prefers TensorRT on a CUDA device and takes ONNX otherwise (ignored for checkpoints) | `auto`, `onnx`, `tensorrt` | `auto` |
 | `--upload_batches` | CUDA: copy each batch of frames to the GPU before preprocessing, so the resize / letterbox, the crops' frame-size match and the cropping run there instead of on the CPU. Every pipeline built from `--model_paths` (checkpoints and network-only export folders); with `--part_streaming` the part model cuts its crops from the same GPU copy. Results are not bit-identical to the CPU resize. Ignored, with a warning, for a single exported model directory. See [Performance](../guides/inference-performance.md#batches-on-the-gpu-upload_batches) | Flag | `false` |
-| `--video_plugin` | Plugin that decodes the videos of the run (sleap-io's default video plugin, for every video the run opens). PyAV usually decodes faster than OpenCV; the two can decode some pixels differently, so predictions can differ slightly. From Python: `sio.set_default_video_plugin("pyav")`. See [Performance](../guides/inference-performance.md#video-decoding-video_plugin) | `opencv`, `pyav` | sleap-io's default (OpenCV) |
+| `--video_plugin` | sleap-io's default video plugin for the run: decodes the videos that do not name a plugin of their own, as a video saved in a `.slp` may. PyAV usually decodes faster than OpenCV; the two can decode some pixels differently, so predictions can differ slightly. From Python: `sio.set_default_video_plugin("pyav")`. See [Performance](../guides/inference-performance.md#video-decoding-video_plugin) | `opencv`, `pyav` | sleap-io's choice (OpenCV, but PyAV for AV1 video when PyAV is installed) |
 | `--memory_format` | Model weight layout of every checkpoint model, the part model included; `channels_last` is faster on NVIDIA GPUs (ignored, with a warning, for an exported model directory) | `contiguous`, `channels_last` | `contiguous` |
 | `--precision` | CUDA: `bf16` / `fp16` run every model's forward pass under `torch.autocast` (weights and outputs stay fp32); `32` is strict fp32. Results differ slightly from fp32. No effect on CPU / MPS, with a warning. Checkpoints only: refused when every model is exported (an exported model keeps the precision it was exported with). Experimental: `bf16-encoder` / `fp16-encoder` run only each model's encoder under autocast and the decoder and heads in fp32. See [Performance](../guides/inference-performance.md#reduced-precision-precision) | `32`, `bf16`, `fp16`, `bf16-encoder`, `fp16-encoder` | `32` |
 | `--paf-workers` | CPU worker processes for bottom-up PAF grouping (`0` = in-process). `--cpu-workers` is a deprecated alias | `INT` | `0` |
@@ -635,7 +636,7 @@ upload with one URL, which goes straight into
 [`sleap-nn predict -m`](#models-from-a-url).
 
 ```bash
-sleap-nn share MODEL_DIR [MODEL_DIR ...] [--name NAME] [--no-preview]
+sleap-nn share MODEL_DIR [MODEL_DIR ...] [--name NAME] [--no-preview] [--yes] [--dry-run]
 ```
 
 It needs the `sleap-share` package and a login:
@@ -650,11 +651,25 @@ sleap-share login
 | Option | Description | Values | Default |
 |--------|-------------|--------|---------|
 | `--name` | Name for the upload, shown as `<your GitHub login>/<name>`: up to 64 lowercase letters, digits, `.`, `_` and `-` | `STR` | No name |
-| `--no-preview` | Do not upload the preview (`preview.jpg`, `preview.gt.json`, `preview.pred.json`) a model directory may have | Flag | `false` |
+| `--no-preview` | Do not upload the preview (`preview.jpg`, `preview.gt.json`, `preview.pred.json`) a model directory may have: an image from the training data, with its labels and the model's predictions | Flag | `false` |
+| `--yes`, `-y` | Upload without asking. Needed where there is no terminal to ask in, such as in a script | Flag | `false` |
+| `--dry-run` | List the files that would be uploaded and stop. Needs no login | Flag | `false` |
 
 Each `MODEL_DIR` is a trained model directory, or its
 [safetensors export](#sleap-nn-export). The weights, training config, metrics and
-training log are uploaded; checkpoints, training labels and subfolders are not.
+training log are uploaded; checkpoints, training labels files, other text files and
+subfolders are not. All files are listed, and you are asked, before anything is
+uploaded.
+
+!!! warning "The preview is an image from your data"
+    Training saves a [dataset preview](../configuration/trainer.md#dataset-preview) in
+    the model directory: one frame of the validation or training data, with its labels
+    and the model's predictions. It is uploaded with the model and shown on the model
+    page. Use `--no-preview` to leave it out. It is also left out if the model was
+    trained with `trainer_config.save_preview: false`.
+
+    From Python, `sleap_nn.share.share_models` uploads without asking, and leaves the
+    preview out unless called with `preview=True`.
 
 !!! warning "Anyone with the link can download the models"
     Local paths and private W&B identifiers are removed from the training config, and
@@ -664,7 +679,7 @@ training log are uploaded; checkpoints, training labels and subfolders are not.
 ### Example
 
 ```bash
-sleap-nn share models/centroid models/centered_instance --name mouse-topdown
+sleap-nn share models/centroid models/centered_instance --name animal-topdown
 ```
 
 The last line it prints runs the models. They are pinned to this exact upload:
@@ -860,7 +875,7 @@ sleap-nn detect-boxes -i jrdb_train.slp -m models/person --tile_width 640
 Inspect a trained model directory or training config file. Shows model architecture, data settings, training configuration, training results, evaluation metrics, and files.
 
 ```bash
-sleap-nn info PATH [--allow-pickle]
+sleap-nn info PATH [--allow-pickle] [--allow_remote_pickle] [--refresh_models]
 ```
 
 `PATH` can be either:
@@ -873,6 +888,8 @@ sleap-nn info PATH [--allow-pickle]
 | Option | Description | Values | Default |
 |--------|-------------|--------|---------|
 | `--allow-pickle` | Allow unpickling legacy `metrics.*.npz` files when no pure-JSON `metrics.*.json` sibling exists (only use on trusted checkpoints) | Flag | `false` |
+| `--allow_remote_pickle` | For a [URL](#models-from-a-url): also fetch `.ckpt` checkpoints. Nothing in them is run to show the model | Flag | `false` |
+| `--refresh_models` | For a [URL](#models-from-a-url): download it again instead of using the cached copy | Flag | `false` |
 
 ### Output Sections
 
