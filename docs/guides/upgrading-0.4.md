@@ -57,6 +57,19 @@ otherwise.
   CUDA. Fixed-size crops are identical; crops that are resized (box-scaled crops) can
   differ by one grey level on about 0.1% of pixels. Who: top-down users on a GPU. No
   switch.
+- **Frames are resized on the GPU by default with a CUDA device**, so predictions
+  change slightly. Each batch of frames is copied to the GPU before it is resized
+  (0.3.5 resized on the CPU), which makes top-down prediction 2-3 times faster. The GPU
+  rounds some pixels one grey level differently, so keypoints move by a fraction of a
+  pixel and a detection near the score threshold can appear or disappear. Who: everyone
+  predicting on an NVIDIA GPU, whatever the model. A batch that takes more than 1/32 of
+  the free GPU memory is still resized on the CPU. Old behaviour: `--no-upload_batches`
+  (Python: `upload_batches=False`). Predictions on the CPU and on Apple GPUs, by a
+  single exported model folder, and by `sleap-nn track` are unchanged. See [Batches on the
+  GPU](inference-performance.md#batches-on-the-gpu-upload_batches).
+- **Videos are decoded into pinned memory** while frames are uploaded to the GPU. Same
+  predictions, faster; up to 4 batches of host memory can't be swapped out meanwhile.
+  Old behaviour: `--no-pinned_decode` (Python: `pinned_decode=False`).
 - **Box detectors with a fixed input size** (`max_height` and `max_width` set) read
   `.slp` frames already fitted to that size on the CPU, decoding large JPEGs at reduced
   size. Box coordinates can differ very slightly from 0.3.5. Who: `bbox_centernet` /
@@ -93,8 +106,8 @@ otherwise.
 - **`--frames_on_gpu` is a deprecated alias of `--upload_batches`** (Python:
   `frames_on_gpu=`), which moves each batch of frames to the GPU for every pipeline,
   one-stage models included (the GPU resize is not bit-identical to the CPU one). Who:
-  users of development builds of 0.4 that had `--frames_on_gpu`. Use
-  `--upload_batches` instead.
+  users of development builds of 0.4 that had `--frames_on_gpu`. It is now on by
+  default with a CUDA device (above); use `--upload_batches` to force it.
 - **`torch.compile` compiles each model once** (Python only: `TorchBackend.use_compile`).
   While a backend is compiled, every batch is padded with zeros to the largest batch it
   has seen and the outputs are cut back, so a smaller batch (a video's last one, or

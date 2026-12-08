@@ -671,8 +671,15 @@ def test_upload_images_moves_tensors_and_keeps_gpu_tensors():
         assert on_gpu.shape == frames.shape  # layout kept
         torch.testing.assert_close(on_gpu.cpu(), frames)
         assert predictor._upload_images(on_gpu) is on_gpu
-    off = Predictor(layer=_Unused(), device="cuda")
+    off = Predictor(layer=_Unused(), device="cuda", upload_batches=False)
     assert off._upload_images(frames) is frames
+    auto = Predictor(layer=_Unused(), device="cuda")
+    assert auto._upload_images(frames).device.type == "cuda"
+    # Frames already in pinned memory skip the staging ring.
+    pinned = frames.pin_memory().numpy()
+    auto._pinned_upload_ring = []
+    torch.testing.assert_close(auto._upload_images(pinned).cpu(), frames)
+    assert auto._pinned_upload_ring == []
 
 
 @pytest.mark.skipif(not SINGLE_CKPT.exists(), reason="single-instance ckpt missing")
@@ -782,3 +789,117 @@ def test_stream_uploads_each_frame_once(option, minimal_instance, monkeypatch):
             assert len(for_part) == 1 and on_card(for_part[0])
             assert for_layers and all(image is for_part[0] for image in for_layers)
             assert poses.points.shape[1:] == (4, 2)
+
+
+def test_auto_upload_checks_the_real_free_memory(monkeypatch):
+    """The automatic upload reads the GPU's free memory, torch's unused part included."""
+    import sleap_nn.inference.predictor as predictor_mod
+    from sleap_nn.inference.predictor import Predictor
+
+    total = torch.cuda.get_device_properties("cuda").total_memory
+    free = predictor_mod._free_cuda_bytes("cuda")
+    assert 0 < free <= total
+    # Memory torch holds on to but does not use still counts as free.
+    block = torch.empty(2**28, dtype=torch.uint8, device="cuda")
+    assert predictor_mod._free_cuda_bytes("cuda") < free
+    del block
+    assert predictor_mod._free_cuda_bytes("cuda") > free - 2**27
+
+    class _Unused:
+        def predict(self, image, **kwargs):
+            raise AssertionError("not called")
+
+    frames = np.zeros((2, 8, 8, 1), dtype=np.uint8)
+    predictor = Predictor(layer=_Unused(), device="cuda")
+    assert predictor._upload_images(frames).device.type == "cuda"
+    monkeypatch.setattr(predictor_mod, "_AUTO_UPLOAD_FREE_FRACTION", 1e-12)
+    predictor = Predictor(layer=_Unused(), device="cuda")
+    assert predictor._upload_images(frames) is frames
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# 8. pinned_decode: videos decoded straight into pinned memory
+# ─────────────────────────────────────────────────────────────────────────
+
+
+def _needs_read_batch_into():
+    import sleap_io as sio
+
+    if not hasattr(sio.Video, "read_batch_into"):
+        pytest.skip("sleap-io is too old to decode into a given buffer")
+
+
+@pytest.mark.skipif(not VIDEO.exists(), reason="small_robot.mp4 not present")
+def test_pinned_batches_survive_asynchronous_uploads():
+    """No frame is overwritten before its copy to the GPU is done.
+
+    Uploads are queued behind slow GPU work, so a buffer reused without waiting
+    would show up as a frame that differs.
+    """
+    import sleap_io as sio
+
+    from sleap_nn.inference.predictor import Predictor
+    from sleap_nn.inference.providers import VideoProvider
+
+    _needs_read_batch_into()
+
+    class _Unused:
+        def predict(self, image, **kwargs):
+            raise AssertionError("not called")
+
+    video = sio.load_video(str(VIDEO))
+    frames = [i % 160 for i in range(320)]
+    expected = torch.from_numpy(np.stack([video[i] for i in range(160)]))
+    predictor = Predictor(layer=_Unused(), device="cuda")
+    provider = VideoProvider(video=video, batch_size=4, frames=frames)
+    work = torch.rand(3000, 3000, device="cuda")
+    uploaded, pinned = [], []
+    for batch in predictor._provider_batches(provider):
+        pinned.append(torch.from_numpy(batch.images).is_pinned())
+        work = work @ work
+        work = work / work.max()
+        uploaded.append(predictor._upload_images(batch.images))
+        assert uploaded[-1].device.type == "cuda"
+    assert pinned == [False] + [True] * (len(pinned) - 1)
+    got = torch.cat(uploaded).cpu()
+    assert torch.equal(got, expected[torch.tensor(frames)])
+
+
+@pytest.mark.skipif(
+    not (VIDEO.exists() and all(p.exists() for p in TOPDOWN_CKPTS)),
+    reason="top-down checkpoints or small_robot.mp4 not present",
+)
+def test_pinned_decode_does_not_change_predictions():
+    """By default the frames are uploaded; pinned decode on or off, same outputs."""
+    from sleap_nn.inference.predictor import Predictor
+
+    def run(**kwargs):
+        predictor = Predictor.from_model_paths(
+            [str(p) for p in TOPDOWN_CKPTS],
+            device="cuda",
+            batch_size=4,
+            peak_threshold=0.0,
+            max_instances=2,
+            **kwargs,
+        )
+        outputs = predictor.predict(
+            str(VIDEO), frames=list(range(18)), make_labels=False
+        )
+        return predictor, outputs
+
+    predictor, default = run()
+    assert predictor._upload_device == "cuda" and predictor.upload_batches is None
+    for kwargs in (
+        {"pinned_decode": False},
+        {"upload_batches": True},
+        {"upload_batches": "auto", "pinned_decode": False},
+    ):
+        for got, expected in zip(run(**kwargs)[1], default, strict=True):
+            for name in ("pred_keypoints", "pred_peak_values", "pred_centroids"):
+                torch.testing.assert_close(
+                    getattr(got, name),
+                    getattr(expected, name),
+                    atol=0.05,  # the networks themselves vary by about 0.01 px
+                    rtol=0,
+                    equal_nan=True,
+                )

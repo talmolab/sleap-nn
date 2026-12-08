@@ -391,6 +391,7 @@ def load_bbox_layer(
         device=device,
         peak_threshold=min_score,
         max_instances=max_detections,
+        upload_batches=False,  # only the layer is used; it gets mixed-size images
     )
     layer = predictor.layer
     if not isinstance(layer, BBoxLayer) or isinstance(layer, BBoxStageLayer):

@@ -311,7 +311,9 @@ class InferenceLayer(ABC):
 
         Stages applied in order:
 
-        1. ``ensure_rgb`` / ``ensure_grayscale`` -- channel coercion.
+        1. ``ensure_rgb`` / ``ensure_grayscale`` -- channel coercion. Gray frames
+           are expanded to RGB only after step 4: the steps between work on each
+           channel alone, so the result is the same for a third of the work.
         2. Per-sample ``apply_sizematcher`` to
            ``(preprocess_config.max_height, preprocess_config.max_width)``,
            returning a per-sample ``eff_scale`` for the coord-undo ladder.
@@ -367,7 +369,9 @@ class InferenceLayer(ABC):
 
         # 1. Channel coercion. Check ensure_rgb first to match legacy precedence
         # when both are set (a misconfiguration PreprocessConfig now rejects). #584.
-        if cfg.ensure_rgb and x.shape[-3] != 3:
+        # Gray to RGB waits until after the resize and padding.
+        expand_gray = cfg.ensure_rgb and x.shape[-3] == 1
+        if cfg.ensure_rgb and x.shape[-3] not in (1, 3):
             x = convert_to_rgb(x)
         elif cfg.ensure_grayscale and x.shape[-3] != 1:
             x = convert_to_grayscale(x)
@@ -435,6 +439,9 @@ class InferenceLayer(ABC):
         # 4. Pad to stride.
         if max_stride != 1:
             x = apply_pad_to_stride(x, max_stride)
+
+        if expand_gray:
+            x = convert_to_rgb(x)
 
         # 5. n_samples wrap.
         if unsqueeze_n_samples:

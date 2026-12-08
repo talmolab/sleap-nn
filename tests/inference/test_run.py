@@ -137,24 +137,64 @@ def test_predict_export_dir_branch():
     assert not mock_model.called
 
 
-def test_predict_export_dir_ignores_upload_batches_with_warning(caplog):
-    """upload_batches applies to trained checkpoints: an export dir warns, drops it."""
-    pred = _mock_predictor()
+@pytest.mark.parametrize(
+    "given, expected",
+    [({}, False), (None, False), ("auto", "auto"), (False, False), (True, True)],
+)
+def test_predict_export_dir_uploads_only_when_asked(given, expected):
+    """An exported model folder: off when unset, else what was given, as given."""
+    kwargs = {} if given == {} else {"upload_batches": given, "pinned_decode": False}
     with patch(
         "sleap_nn.inference.predictor.Predictor.from_export_dir",
-        return_value=pred,
+        return_value=_mock_predictor(),
     ) as mock_export:
-        predict("video.mp4", export_dir="/exp", device="cpu", upload_batches=True)
-    assert "upload_batches" not in mock_export.call_args.kwargs
-    assert "upload_batches is ignored for the exported model directory" in caplog.text
+        predict("video.mp4", export_dir="/exp", device="cpu", **kwargs)
+    got = mock_export.call_args.kwargs["upload_batches"]
+    assert got == expected and type(got) is type(expected)
+    assert mock_export.call_args.kwargs["pinned_decode"] is (given == {})
+
+
+@pytest.mark.parametrize(
+    "upload_batches, expected",
+    [(None, False), ("auto", "auto"), (False, False), (True, True)],
+)
+def test_build_predictor_passes_upload_batches_to_an_export_dir(
+    upload_batches, expected
+):
+    """The hop on its own: what ``from_export_dir`` gets for each value."""
+    import inspect
+
+    from sleap_nn.inference.run import _build_predictor, _predict_defaults
+
+    defaults = _predict_defaults()
+    build = {
+        name: defaults.get(name)
+        for name in inspect.signature(_build_predictor).parameters
+    }
+    build.update(
+        model_paths=None,
+        export_dir="/exp",
+        device="cpu",
+        box_mode=None,
+        upload_batches=upload_batches,
+    )
+    with patch(
+        "sleap_nn.inference.predictor.Predictor.from_export_dir",
+        return_value=_mock_predictor(),
+    ) as mock_export:
+        _build_predictor(**build)
+    got = mock_export.call_args.kwargs["upload_batches"]
+    assert got == expected and type(got) is type(expected)
 
 
 @pytest.mark.parametrize(
     "given, upload_batches, memory_format",
     [
-        ({}, False, "contiguous"),
+        ({}, None, "contiguous"),
+        ({"upload_batches": "auto"}, "auto", "contiguous"),
+        ({"upload_batches": False}, False, "contiguous"),
         ({"upload_batches": True}, True, "contiguous"),
-        ({"memory_format": "channels_last"}, False, "channels_last"),
+        ({"memory_format": "channels_last"}, None, "channels_last"),
         (
             {"upload_batches": True, "memory_format": "channels_last"},
             True,
@@ -168,7 +208,7 @@ def test_predict_passes_upload_batches_and_memory_format_to_the_factory(
 ):
     """``predict`` -> ``_build_predictor`` -> ``Predictor.from_model_paths``.
 
-    Both options reach the factory with ``predict``'s values (off / contiguous
+    Both options reach the factory with ``predict``'s values (unset / contiguous
     unless given). ``frames_on_gpu`` is resolved in ``predict``: the factory gets
     ``upload_batches=True``, never the old name, and one warning is logged.
     """
@@ -179,8 +219,10 @@ def test_predict_passes_upload_batches_and_memory_format_to_the_factory(
     ) as mock_factory:
         predict("video.mp4", model_paths=["/m"], device="cpu", **given)
     bk = mock_factory.call_args.kwargs
-    assert bk["upload_batches"] is upload_batches
+    assert bk["upload_batches"] == upload_batches
+    assert type(bk["upload_batches"]) is type(upload_batches)
     assert bk["memory_format"] == memory_format
+    assert bk["pinned_decode"] is True
     assert "frames_on_gpu" not in bk
     alias = "frames_on_gpu is now upload_batches"
     assert caplog.text.count(alias) == ("frames_on_gpu" in given)
@@ -203,6 +245,7 @@ def test_build_predictor_passes_upload_batches_and_memory_format():
         box_mode=None,
         upload_batches=True,
         memory_format="channels_last",
+        pinned_decode=False,
     )
     with patch(
         "sleap_nn.inference.predictor.Predictor.from_model_paths",
@@ -211,6 +254,7 @@ def test_build_predictor_passes_upload_batches_and_memory_format():
         _build_predictor(**build)
     bk = mock_factory.call_args.kwargs
     assert bk["upload_batches"] is True and bk["memory_format"] == "channels_last"
+    assert bk["pinned_decode"] is False
 
 
 def test_predict_export_dir_ignores_memory_format_with_warning(caplog):
@@ -786,4 +830,4 @@ def test_part_stage_gets_memory_format_and_upload_batches(streaming):
                     upload_batches=True,
                 )
     assert seen["memory_format"] == "channels_last"
-    assert seen.get("upload_batches", False) is (not streaming)
+    assert seen["upload_batches"] is (not streaming)

@@ -97,7 +97,8 @@ runtime has no such option:
 One exception: an exported box detector passed alone takes a typed `--peak_threshold`
 and `--bbox_nms_iou` (see [Export](export.md)).
 
-`--upload_batches` and `--memory_format` are ignored with a warning.
+`--memory_format` is ignored with a warning. Frames are uploaded to the GPU before
+preprocessing only with an explicit `--upload_batches`.
 `--precision bf16` / `fp16` is refused with an error: an exported model keeps the
 precision it was exported with (see `sleap-nn export --precision`). To change a
 baked-in value, re-export (see `sleap-nn export --peak-threshold`). For exporting

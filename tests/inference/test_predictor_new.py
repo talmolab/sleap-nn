@@ -326,10 +326,10 @@ class _RecordingLayer(_StubLayer):
 
 @pytest.mark.parametrize(
     "device, upload_batches",
-    [(None, True), ("cpu", True), ("cuda", False), ("cuda:0", False), ("cuda", None)],
+    [(None, True), ("cpu", True), ("cuda", False), ("cuda:0", False), ("cpu", None)],
 )
 def test_batches_stay_numpy_unless_uploading_to_cuda(device, upload_batches):
-    """No upload without a CUDA device, or unless ``upload_batches`` is set."""
+    """No upload without a CUDA device, or when ``upload_batches`` is off."""
     kwargs = {} if upload_batches is None else {"upload_batches": upload_batches}
     layer = _RecordingLayer()
     predictor = Predictor(layer=layer, batch_size=2, device=device, **kwargs)
@@ -342,9 +342,11 @@ def test_batches_stay_numpy_unless_uploading_to_cuda(device, upload_batches):
         assert seen.dtype == np.uint8
 
 
-def test_upload_batches_default_off():
-    """``upload_batches`` is opt-in: results stay as before unless asked."""
-    assert Predictor(layer=_StubLayer()).upload_batches is False
+def test_upload_batches_default_auto():
+    """``upload_batches`` decides for itself unless told; without CUDA it is off."""
+    predictor = Predictor(layer=_StubLayer(), device="cpu")
+    assert predictor.upload_batches is None and predictor._upload_device is None
+    assert predictor.pinned_decode is True
 
 
 def test_upload_batches_copies_uint8_batch_to_cuda_device(monkeypatch):
@@ -393,13 +395,18 @@ def test_from_model_paths_upload_batches_is_set_and_logged():
     sink = logger.add(messages.append, format="{message}", level="INFO")
     try:
         on = Predictor.from_model_paths([str(ckpt)], device="cpu", upload_batches=True)
-        off = Predictor.from_model_paths([str(ckpt)], device="cpu")
+        auto = Predictor.from_model_paths([str(ckpt)], device="cpu")
+        off = Predictor.from_model_paths(
+            [str(ckpt)], device="cpu", upload_batches=False, pinned_decode=False
+        )
     finally:
         logger.remove(sink)
     assert on.upload_batches is True and off.upload_batches is False
+    assert auto.upload_batches is None and auto._upload_device is None
+    assert auto.pinned_decode is True and off.pinned_decode is False
     # On the CPU it is a no-op: not in the log line, and a warning says so.
     loaded = [m for m in messages if "Loaded inference model" in m]
-    assert len(loaded) == 2
+    assert len(loaded) == 3
     assert all("upload_batches" not in m for m in loaded)
     assert sum("upload_batches=True has no effect" in m for m in messages) == 1
 
