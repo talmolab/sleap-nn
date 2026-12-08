@@ -177,7 +177,7 @@ def redirect_logs_to_stderr() -> None:
     _add_default_sink("stderr")
 
 
-__version__ = "0.4.0a2"
+__version__ = "0.4.0a3"
 
 # Public API
 from sleap_nn.evaluation import load_metrics
