@@ -342,6 +342,8 @@ sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
 - It needs **skeleton symmetries** for any left/right node pairs. If the skeleton
   has none, the maps are averaged channel for channel and a warning is logged.
   That is only correct when no node has a left/right partner.
+- For models with [spatial prompts](topdown-pose-options.md#spatial-prompts),
+  the mirrored pass swaps the prompts' left/right channels too.
 - It is available for `centered_instance` models only, including box-seeded
   top-down with a `bbox_*` detector. Other model types refuse the flag.
 

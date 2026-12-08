@@ -180,10 +180,22 @@ def check_named_points(
         )
 
 
+def pick_columns(x: torch.Tensor, cols: Sequence[int]) -> torch.Tensor:
+    """``x[:, list(cols)]`` without copying the index to ``x``'s device.
+
+    Indexing a CUDA tensor with a Python list (or a CPU tensor) is a blocking
+    host-to-device copy, which waits for all queued GPU work.
+    """
+    return torch.stack([x[:, int(c)] for c in cols], dim=1)
+
+
 def gather_points(
     points: torch.Tensor, index: torch.Tensor, values: Optional[torch.Tensor] = None
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Points ``(..., K, 2)`` (and values ``(..., K)``) at ``index`` (``-1`` -> NaN)."""
+    """Points ``(..., K, 2)`` (and values ``(..., K)``) at ``index`` (``-1`` -> NaN).
+
+    Keep ``index`` on the points' device: moving it there is a blocking copy.
+    """
     index = index.to(points.device)
     have = index >= 0
     safe = index.clamp_min(0)
@@ -401,6 +413,51 @@ class PromptSpec:
                     break
         return out
 
+    def flip_channel_idx(
+        self, symmetries: Iterable[Tuple[str, str]]
+    ) -> Tuple[np.ndarray, Tuple[int, ...]]:
+        """Channel permutation that turns a mirrored prompt into a left/right swap.
+
+        Training mirrors a crop together with its prompt points and swaps the
+        left/right points (:meth:`flip_idx`) before drawing them. For maps that
+        are already drawn the same swap is ``mirrored_maps[:, index]``: point
+        channels are read from their mirror partner, a line channel from the
+        line between the mirrored endpoints, and the neighbours' channels are
+        permuted like the target's.
+
+        Args:
+            symmetries: Pairs of symmetric node names, as for :meth:`flip_idx`.
+
+        Returns:
+            ``(index, unmatched)``: the ``(channels,)`` int array, and the
+            positions in ``edges`` whose mirror image is not itself one of the
+            lines (their channels stay in place).
+        """
+        node_idx = [int(i) for i in self.flip_idx(symmetries)]
+
+        def key(edge: PromptEdge, swap: Sequence[int]):
+            # A line has no direction and a midpoint no node order, but an
+            # endpoint's alternatives are tried in order.
+            return frozenset(
+                tuple(tuple(sorted(swap[n] for n in group)) for group in end)
+                for end in (edge.start, edge.end)
+            )
+
+        n_nodes = len(self.nodes)
+        lines = {}
+        for j, edge in enumerate(self.edges):
+            lines.setdefault(key(edge, range(n_nodes)), j)
+        index, unmatched = list(node_idx), []
+        for j, edge in enumerate(self.edges):
+            mate = lines.get(key(edge, node_idx))
+            if mate is None:
+                unmatched.append(j)
+                mate = j
+            index.append(n_nodes + mate)
+        if self.neighbors:
+            index += [self.channels_per_instance + c for c in index]
+        return np.asarray(index, dtype=np.int64), tuple(unmatched)
+
 
 #: Error raised for configs that still set ``prompt_role_nodes``.
 PROMPT_ROLE_NODES_REMOVED = (
@@ -423,18 +480,21 @@ def _endpoint(
     The first alternative whose nodes are all present wins (midpoint of its
     nodes, weight = their smallest). With none present the weight is 0 (the
     point is then any finite value).
+
+    Nodes are picked with integers: indexing a CUDA tensor with a Python list
+    copies the list to the GPU, which waits for all queued GPU work.
     """
     pts, ws, oks = [], [], []
     for group in alts:
-        idx = list(group)
-        if len(idx) == 1:
-            p, gw = xy[:, idx[0]], w[:, idx[0]]
+        if len(group) == 1:
+            p, gw, ok = xy[:, group[0]], w[:, group[0]], valid[:, group[0]]
         else:
-            p = xy[:, idx].sum(dim=1) / float(len(idx))
-            gw = w[:, idx].min(dim=1).values
+            p = pick_columns(xy, group).sum(dim=1) / float(len(group))
+            gw = pick_columns(w, group).min(dim=1).values
+            ok = pick_columns(valid, group).all(dim=1)
         pts.append(p)
         ws.append(gw)
-        oks.append(valid[:, idx].all(dim=1))
+        oks.append(ok)
     point = pts[-1]
     weight = torch.zeros_like(ws[-1])
     for p, gw, ok in zip(reversed(pts), reversed(ws), reversed(oks)):
@@ -553,6 +613,28 @@ def render_spatial_prompt(
     return out[0] if squeeze_batch else out
 
 
+def occupied_neighbor_slots(
+    nbr_kpts: torch.Tensor, nbr_vis: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Flat indices of the neighbour slots with at least one drawable point.
+
+    A point is drawable when its coordinates are finite and its visibility is
+    above 0. Reads the count back to the host (one blocking sync on a GPU), so
+    call it on CPU tensors where possible.
+
+    Args:
+        nbr_kpts: ``(..., K, 2)`` neighbour points, one leading index per slot.
+        nbr_vis: Optional ``(..., K)`` visibilities.
+
+    Returns:
+        ``(P,)`` int64 indices into the flattened leading dimensions.
+    """
+    drawable = torch.isfinite(nbr_kpts).all(dim=-1)
+    if nbr_vis is not None:
+        drawable = drawable & (nbr_vis.to(drawable.device) > 0)
+    return drawable.any(dim=-1).reshape(-1).nonzero().squeeze(1)
+
+
 def render_spatial_prompt_with_neighbors(
     kpts: torch.Tensor,
     vis: Optional[torch.Tensor],
@@ -563,8 +645,16 @@ def render_spatial_prompt_with_neighbors(
     line_sigma: Optional[float] = None,
     edges: Sequence[PromptEdge] = (),
     symmetrize_pairs: Sequence[Tuple[int, int]] = (),
+    *,
+    nbr_slots: Optional[torch.Tensor] = None,
+    sparse: bool = True,
 ) -> torch.Tensor:
     """Target channels followed by the neighbours' (their element-wise maximum).
+
+    Most of the ``M`` neighbour slots of a batch are usually empty. A slot
+    without a drawable point is a map of zeros, which never changes a maximum of
+    non-negative maps, so only the other slots are drawn. The result is exactly
+    that of drawing every slot (``sparse=False``).
 
     Args:
         kpts: ``(B, K, 2)`` target points in crop coordinates.
@@ -578,6 +668,12 @@ def render_spatial_prompt_with_neighbors(
         edges: The line channels.
         symmetrize_pairs: Optional pairs ``(i, j)`` of point channel indices
             symmetrized via element-wise maximum on both target and neighbours.
+        nbr_slots: The slots to draw, if the caller knows them: indices into the
+            flattened ``(B, M)`` slots (any shape, repeats allowed) that include
+            every non-empty slot, as from :func:`occupied_neighbor_slots`.
+            ``None`` finds them here, which on a GPU waits for the queued work.
+        sparse: ``False`` draws all ``B * M`` slots (the reference
+            implementation; much slower when few slots are occupied).
 
     Returns:
         ``(B, 2 * (K + len(edges)), H, W)`` float32 maps. Without neighbours
@@ -607,16 +703,33 @@ def render_spatial_prompt_with_neighbors(
         nbr_ch = torch.zeros_like(target_ch)
     else:
         M = nk.shape[1]
+        slot_kpts = nk.reshape(B * M, K, 2)
+        slot_vis = nv.reshape(B * M, K) if nv is not None else None
+        if sparse:
+            if nbr_slots is None:
+                nbr_slots = occupied_neighbor_slots(slot_kpts, slot_vis)
+            nbr_slots = nbr_slots.reshape(-1).to(slot_kpts.device)
+            slot_kpts = slot_kpts[nbr_slots]
+            if slot_vis is not None:
+                slot_vis = slot_vis.to(slot_kpts.device)[nbr_slots]
         rendered = render_spatial_prompt(
-            nk.reshape(B * M, K, 2),
-            nv.reshape(B * M, K) if nv is not None else None,
+            slot_kpts,
+            slot_vis,
             hw,
             sigma=sigma,
             line_sigma=line_sigma,
             edges=edges,
             symmetrize_pairs=symmetrize_pairs,
         )
-        nbr_ch = rendered.reshape(B, M, C, H, W).amax(dim=1)
+        if sparse:
+            rows = nbr_slots.div(M, rounding_mode="floor")[:, None, None, None]
+            # Exact and order-independent. Unlike `index_reduce_`, it also runs on
+            # CUDA under `torch.use_deterministic_algorithms(True)`.
+            nbr_ch = torch.zeros_like(target_ch).scatter_reduce_(
+                0, rows.expand_as(rendered), rendered, reduce="amax"
+            )
+        else:
+            nbr_ch = rendered.reshape(B, M, C, H, W).amax(dim=1)
 
     out = torch.cat([target_ch, nbr_ch], dim=1)
     return out[0] if squeeze_batch else out
@@ -636,6 +749,7 @@ def render_frame_neighbor_prompts(
     edges: Sequence[PromptEdge] = (),
     symmetrize_pairs: Sequence[Tuple[int, int]] = (),
     target_fallback_mask: Optional[torch.Tensor] = None,
+    sparse: bool = True,
 ) -> torch.Tensor:
     """Target + neighbour prompts for the detections of a batch.
 
@@ -661,6 +775,8 @@ def render_frame_neighbor_prompts(
         target_fallback_mask: Optional ``(N,)`` boolean mask; where ``True``,
             only the target prompt channels are zeroed while neighbour channels
             are preserved.
+        sparse: Draw only the neighbours that exist (default). ``False`` also
+            draws the empty neighbour slots: same result, slower.
 
     Returns:
         ``(N, 2 * (K + len(edges)), H, W)`` float32 maps.
@@ -702,24 +818,21 @@ def render_frame_neighbor_prompts(
     )
     nbr_mask = same_frame & (~eye) & (iou > float(iou_thr))
 
-    m_cap = max(1, int(max_neighbors))
-    nbr_kpts = torch.full(
-        (N, m_cap, K, 2), float("nan"), device=device, dtype=torch.float32
-    )
-    nbr_vis = torch.zeros((N, m_cap, K), device=device, dtype=torch.float32)
-    if bool(nbr_mask.any()):
-        iou_masked = torch.where(nbr_mask, iou, torch.full_like(iou, -1.0))
-        k_take = min(m_cap, N)
-        top_vals, top_idx = torch.topk(iou_masked, k=k_take, dim=1)
-        valid_nbr = top_vals > float(iou_thr)
-        warped = apply_affine_points(k[top_idx], M_f)  # (N, k_take, K, 2)
-        nbr_kpts[:, :k_take] = torch.where(
-            valid_nbr[:, :, None, None], warped, nbr_kpts[:, :k_take]
+    # Each crop's highest-IoU neighbours, as (N, m) slots.
+    m = min(max(1, int(max_neighbors)), N)
+    iou_masked = torch.where(nbr_mask, iou, torch.full_like(iou, -1.0))
+    top_vals, top_idx = torch.topk(iou_masked, k=m, dim=1)
+    valid_nbr = top_vals > float(iou_thr)
+    nbr_kpts = nbr_vis = None
+    # The only host sync of this function: how many neighbours there are.
+    nbr_slots = valid_nbr.reshape(-1).nonzero().squeeze(1)
+    if nbr_slots.numel() > 0:
+        # All slots are mapped in one (N, m * K, 2) product (tiny next to drawing
+        # them): a product over the occupied slots alone could round differently.
+        nbr_kpts = apply_affine_points(k[top_idx], M_f).masked_fill(
+            ~valid_nbr[:, :, None, None], float("nan")
         )
-        raw_nv = v[top_idx]
-        nbr_vis[:, :k_take] = torch.where(
-            valid_nbr[:, :, None], raw_nv, torch.zeros_like(raw_nv)
-        )
+        nbr_vis = v[top_idx].masked_fill(~valid_nbr[:, :, None], 0.0)
 
     target_v = v
     if target_fallback_mask is not None:
@@ -735,6 +848,8 @@ def render_frame_neighbor_prompts(
         sigma=sigma,
         edges=edges,
         symmetrize_pairs=symmetrize_pairs,
+        nbr_slots=nbr_slots,
+        sparse=sparse,
     )
 
 

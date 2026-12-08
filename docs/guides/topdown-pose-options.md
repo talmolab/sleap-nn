@@ -82,6 +82,14 @@ At inference, `sleap-nn predict -m <detector> -m <centered_instance>` matches th
 detector's keypoints to `prompt_nodes` **by name** (a node the detector does not
 predict is an empty channel), raises visibilities to `prompt_vis_power`, and draws
 neighbours only from the detections that passed the detector's score threshold.
+With `--flip_test`, the mirrored pass also swaps the prompts' left/right channels by
+the symmetries of the crop model's skeleton, as training flips do: point channels,
+line channels (a line whose mirror image is not one of the `prompt_edges` is only
+mirrored, and a warning is logged) and neighbour channels.
+
+Only neighbours with a point to draw are rendered, in training and at inference, so the
+time and memory spent on neighbour channels grow with the number of overlapping animals,
+not with `prompt_max_neighbors`.
 
 **Token-space prompts.** By default the adapter projects the full-resolution
 maps into the patch tokens with a `patch × patch` strided conv. With
