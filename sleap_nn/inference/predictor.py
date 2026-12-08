@@ -3821,8 +3821,8 @@ class Predictor:
         Only ``uint8`` frames, and only if the batch takes at most
         ``_AUTO_UPLOAD_FREE_FRACTION`` of the free GPU memory, so turning the
         option on by default does not run a job that worked out of memory. The
-        free memory is read for the first batch and again only for a batch larger
-        than those let through.
+        free memory is read for a source's first batch and again only for a batch
+        larger than those let through.
         """
         if isinstance(images, torch.Tensor):
             if images.device.type != "cpu":
@@ -3853,6 +3853,8 @@ class Predictor:
 
     def _provider_batches(self, provider: Provider) -> Iterator[Batch]:
         """Iterate ``provider``, decoding into pinned memory while uploads are on."""
+        # The automatic upload's memory check starts afresh with every source.
+        self._auto_upload_max, self._auto_upload_refused = 0, None
         iter_pinned = getattr(provider, "iter_pinned", None)
         if (
             iter_pinned is None

@@ -791,6 +791,32 @@ def test_stream_uploads_each_frame_once(option, minimal_instance, monkeypatch):
             assert poses.points.shape[1:] == (4, 2)
 
 
+def test_auto_upload_checks_the_real_free_memory(monkeypatch):
+    """The automatic upload reads the GPU's free memory, torch's unused part included."""
+    import sleap_nn.inference.predictor as predictor_mod
+    from sleap_nn.inference.predictor import Predictor
+
+    total = torch.cuda.get_device_properties("cuda").total_memory
+    free = predictor_mod._free_cuda_bytes("cuda")
+    assert 0 < free <= total
+    # Memory torch holds on to but does not use still counts as free.
+    block = torch.empty(2**28, dtype=torch.uint8, device="cuda")
+    assert predictor_mod._free_cuda_bytes("cuda") < free
+    del block
+    assert predictor_mod._free_cuda_bytes("cuda") > free - 2**27
+
+    class _Unused:
+        def predict(self, image, **kwargs):
+            raise AssertionError("not called")
+
+    frames = np.zeros((2, 8, 8, 1), dtype=np.uint8)
+    predictor = Predictor(layer=_Unused(), device="cuda")
+    assert predictor._upload_images(frames).device.type == "cuda"
+    monkeypatch.setattr(predictor_mod, "_AUTO_UPLOAD_FREE_FRACTION", 1e-12)
+    predictor = Predictor(layer=_Unused(), device="cuda")
+    assert predictor._upload_images(frames) is frames
+
+
 # ─────────────────────────────────────────────────────────────────────────
 # 8. pinned_decode: videos decoded straight into pinned memory
 # ─────────────────────────────────────────────────────────────────────────

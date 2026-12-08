@@ -102,6 +102,12 @@ def _assert_same(got, expected):
             np.testing.assert_array_equal(x, y)
 
 
+def _wait_until(condition, timeout=20):
+    deadline = time.time() + timeout
+    while not condition() and time.time() < deadline:
+        time.sleep(0.01)
+
+
 def _in_a_buffer(images, log):
     return any(np.shares_memory(images, buffer) for buffer in log.buffers)
 
@@ -185,8 +191,9 @@ def test_a_batch_stays_as_it_is_until_the_next_one_is_asked_for(pinned):
     provider = VideoProvider(str(GRAY_VIDEO), batch_size=2, frames=list(range(40)))
     for k, batch in enumerate(provider.iter_pinned("cuda")):
         before = np.array(batch.images)
-        if k < 4:
-            time.sleep(0.1)  # time enough to fill every other buffer
+        if k in (0, 3):  # let the decoder fill every buffer it can get
+            _wait_until(lambda: len(pinned.buffers) == MAX_SLOTS)
+            time.sleep(0.1)
         np.testing.assert_array_equal(batch.images, before)
     assert len(pinned.buffers) == MAX_SLOTS
 
@@ -233,9 +240,7 @@ def test_early_exit_stops_a_decoder_waiting_for_a_buffer(pinned):
     )
     it = provider.iter_pinned("cuda")
     next(it)
-    deadline = time.time() + 10
-    while len(pinned.reads) < MAX_SLOTS and time.time() < deadline:
-        time.sleep(0.01)
+    _wait_until(lambda: len(pinned.reads) == MAX_SLOTS)
     time.sleep(0.6)  # the decoder is now waiting for a buffer, past one timeout
     assert len(pinned.reads) == len(pinned.buffers) == MAX_SLOTS
     it.close()

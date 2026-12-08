@@ -227,6 +227,19 @@ def test_auto_upload_reads_the_free_memory_once_per_size(monkeypatch):
     assert calls == ["cuda:1"] * 2
 
 
+def test_auto_upload_checks_every_source_afresh(monkeypatch):
+    """A batch turned down once can go through when memory is free again."""
+    _cuda(monkeypatch, free_bytes=0)
+    predictor = Predictor(layer=_Layer(), device="cuda", pinned_decode=False)
+    provider = NumpyProvider(images=_frames(64), batch_size=1)
+    predictor.predict(provider, make_labels=False)
+    assert isinstance(predictor.layer.seen[-1], np.ndarray)
+    _cuda(monkeypatch)
+    monkeypatch.setattr(predictor, "_upload_device", "meta", raising=False)
+    predictor.predict(provider, make_labels=False)
+    assert predictor.layer.seen[-1].device.type == "meta"
+
+
 def test_auto_upload_is_for_uint8_frames(monkeypatch):
     """Other frames stay put, and GPU tensors are left to ``_upload_images``."""
     _cuda(monkeypatch)
