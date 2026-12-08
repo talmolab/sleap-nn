@@ -84,7 +84,8 @@ def test_checkpoint_wins_over_an_export_in_the_same_directory(tmp_path):
 
 
 def test_fp16_warning_for_vit_pose_models(capsys):
-    """fp16 TensorRT exports of ViT-backbone pose models warn; UNets and fp32 do not."""
+    """TensorRT exports of ViT-backbone pose models from the fp16 graph (mxfp8 and
+    nvfp4 included) warn; UNets and bf16 do not."""
     from omegaconf import OmegaConf
 
     from sleap_nn.export.cli import _warn_fp16_vit_pose
@@ -103,8 +104,17 @@ def test_fp16_warning_for_vit_pose_models(capsys):
     unet = OmegaConf.create(
         {"model_config": {"backbone_config": {"unet": {"filters": 16}}}}
     )
-    _warn_fp16_vit_pose(vit, "centered_instance", "pretrained", "tensorrt", "fp16")
-    assert "ViT backbone" in capsys.readouterr().out
+    for precision, checked in [
+        ("fp16", "plain fp16"),
+        ("mxfp8", "mxfp8"),
+        ("nvfp4", "nvfp4"),
+    ]:
+        _warn_fp16_vit_pose(
+            vit, "centered_instance", "pretrained", "tensorrt", precision
+        )
+        out = capsys.readouterr().out
+        assert "ViT backbone" in out and f"built in {precision}" in out
+        assert f"unless {checked} is checked" in out
     for args in [
         (vit, "centered_instance", "pretrained", "tensorrt", "bf16"),
         (vit, "centered_instance", "pretrained", "onnx", "fp16"),

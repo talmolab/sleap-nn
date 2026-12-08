@@ -2235,6 +2235,13 @@ def _network_only_hw(crop_hw, scale: float, stride: int) -> tuple:
     return tuple(math.ceil(int(c * scale) / stride) * stride for c in crop_hw)
 
 
+def _fp16_engine_name(precision: str) -> str:
+    """How the fp16 warnings name an engine of :data:`_FP16_GRAPH_PRECISIONS`."""
+    if precision == "fp16":
+        return "fp16"
+    return f"{precision} (an fp16 engine with quantized linear layers)"
+
+
 def _warn_fp16_detr(model_type: str, fmt: str, precision: str) -> None:
     """Warn on a TensorRT export of a ``bbox_detr`` detector from the fp16 graph.
 
@@ -2248,28 +2255,26 @@ def _warn_fp16_detr(model_type: str, fmt: str, precision: str) -> None:
         or precision not in _FP16_GRAPH_PRECISIONS
     ):
         return
-    where = (
-        "fp16"
-        if precision == "fp16"
-        else f"{precision} (an fp16 engine with quantized linear layers)"
-    )
     click.echo(
-        f"Warning: a bbox_detr detector can lose boxes in {where}: its activations "
-        "can overflow fp16's range. Export with --precision bf16 or fp32 unless "
-        f"{precision} is checked on your data."
+        f"Warning: a bbox_detr detector can lose boxes in "
+        f"{_fp16_engine_name(precision)}: its activations can overflow fp16's range. "
+        f"Export with --precision bf16 or fp32 unless {precision} is checked on your "
+        "data."
     )
 
 
 def _warn_fp16_vit_pose(cfg, model_type, backbone_type, fmt, precision) -> None:
-    """Warn on an fp16 TensorRT export of a keypoint model with a ViT backbone.
+    """Warn on a keypoint model with a ViT backbone exported from the fp16 graph.
 
+    Covers ``mxfp8`` / ``nvfp4`` too: their attention products run in fp16 as well.
     Measured on two DINOv3 ViT-B keypoint models (21 and 4 points) only: 17-44% of their
     keypoints within 0.5 px of fp32 in plain fp16 engines on TensorRT 10 and 11; bf16
     kept ~96% / ~89% and fp32 100%. Other ViTs (DINOv2 ...) are not
     tested. By default the fp16 build keeps the attention logits in fp32, and the
     warning is held back and dropped when that worked (``_emit_deferred_warnings``).
     """
-    if fmt not in ("tensorrt", "both") or str(precision).lower() != "fp16":
+    precision = str(precision).lower()
+    if fmt not in ("tensorrt", "both") or precision not in _FP16_GRAPH_PRECISIONS:
         return
     if model_type in ("bbox_centernet", "bbox_ssd", "bbox_detr"):
         return  # box detectors have their own note (TensorRT precision guide)
@@ -2281,13 +2286,13 @@ def _warn_fp16_vit_pose(cfg, model_type, backbone_type, fmt, precision) -> None:
     if "vit" not in name.lower():
         return
     click.echo(
-        f"Warning: {model_type} model with a ViT backbone ({name}), built in fp16 "
-        "without fp32 attention logits: plain fp16 TensorRT engines of two DINOv3 "
+        f"Warning: {model_type} model with a ViT backbone ({name}), built in "
+        f"{_fp16_engine_name(precision)} without fp32 attention logits: plain fp16 TensorRT engines of two DINOv3 "
         "ViT-B keypoint models kept only 17-44% of keypoints within 0.5 px of fp32 "
         "(TensorRT 10 and 11; other ViTs not tested). Export with fp32 attention logits (the fp16 "
         "default for plain-ViT backbones on TensorRT >= 10.13), --precision bf16 (a GPU "
-        "with compute capability >= 8.0) or fp32, unless plain fp16 is checked on your "
-        "data."
+        "with compute capability >= 8.0) or fp32, unless "
+        f"{'plain fp16' if precision == 'fp16' else precision} is checked on your data."
     )
 
 
