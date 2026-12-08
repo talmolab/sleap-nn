@@ -171,6 +171,17 @@ def test_no_boxes_left_over_threshold_in_the_cut_slots(device):
     _assert_prefix(on, off, n)
 
 
+def test_a_full_batch_is_left_alone():
+    """Every slot used (no score threshold): the detector's default cap."""
+    layer = _layer(FRAMES["one frame"])
+    stage_1 = layer.centroid_layer
+    stage_1.postprocess_config = attrs.evolve(
+        stage_1.postprocess_config, peak_threshold=0.0
+    )
+    out = layer.predict(_image(1))
+    assert out.n_instances == FULL and torch.isfinite(out.pred_bbox_scores).all()
+
+
 def test_a_hole_before_the_last_box_stays_a_hole():
     """A box clipped away leaves an empty slot: the slots after it do not move."""
     # 128x100 frames letterboxed to 128x128: a box at x > 100 lies in the padding.
