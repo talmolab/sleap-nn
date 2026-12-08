@@ -539,9 +539,8 @@ def test_pinned_decoding_into_an_engine(engine):
             pinned_decode=pinned,
             upload_batches=True,
         )
-        provider = VideoProvider(
-            video=sio.load_video(str(path)), batch_size=MAX_BATCH, frames=range(102)
-        )
+        video = sio.load_video(str(path))
+        provider = VideoProvider(video=video, batch_size=MAX_BATCH, frames=range(102))
         outs, used_pinned = [], []
         for batch in predictor._provider_batches(provider):
             used_pinned.append(torch.from_numpy(batch.images).is_pinned())
@@ -550,6 +549,7 @@ def test_pinned_decoding_into_an_engine(engine):
             x = predictor._upload_images(batch.images)
             x = x[..., :1].permute(0, 3, 1, 2)[:, :, 176:208, 176:208].float()
             outs.append(backend(x, {"prompt_maps": x.repeat(1, 2, 1, 1)}))
+        video.close()
         assert any(used_pinned) is pinned
         return [{k: v.cpu() for k, v in o.items()} for o in outs]
 
