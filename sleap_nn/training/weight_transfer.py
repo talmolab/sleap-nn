@@ -430,7 +430,10 @@ def _convert_prompt_kernel(
     its window gives the token-space kernel (equal outputs for prompts that are
     constant within each patch, i.e. the patch kernel's low-frequency part);
     spreading a ``1x1`` kernel evenly over the patch (``/ P**2``) gives a patch
-    kernel with exactly equal outputs for every prompt.
+    kernel with equal outputs for every prompt, up to fp32 rounding, when the patch
+    size is the token stride (16). For other patch sizes (14), where the image-space
+    adapter sees the prompt resampled to ``P`` pixels per token, both directions are
+    approximate.
 
     Returns:
         The converted kernel, or ``None`` when the shapes are not such a pair.

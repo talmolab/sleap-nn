@@ -36,6 +36,11 @@ CKPT_FILENAME = "best.ckpt"
 #: Format marker recorded in ``model.safetensors`` ``__metadata__``.
 SAFETENSORS_FORMAT_VERSION = "sleap_nn_safetensors_v1"
 
+#: A QAT checkpoint's activation ranges: ``AMAX_CHECKPOINT_KEY`` of
+#: :mod:`sleap_nn.export.quantization.calibration` (which cannot be imported here:
+#: ``sleap_nn.export`` imports this module).
+QAT_AMAX_KEY = "nvfp4_act_amax"
+
 #: Config paths holding local filesystem paths or private run identifiers that
 #: are cleared by :func:`scrub_config_for_sharing` when ``scrub_paths=True``.
 #: Each entry is ``(dotted_path, replacement_value)``.
@@ -278,7 +283,7 @@ def load_state_dict_and_metadata(
         sd = dict(ckpt["state_dict"])
         meta = {
             k: ckpt[k]
-            for k in ("sleap_nn_heads", "epoch", "global_step")
+            for k in ("sleap_nn_heads", "epoch", "global_step", QAT_AMAX_KEY)
             if k in ckpt and ckpt[k] is not None
         }
     else:
@@ -485,6 +490,7 @@ def export_safetensors(
         else resolve_weights_file(src_dir)
     )
     state_dict, meta = load_state_dict_and_metadata(weights_src, map_location="cpu")
+    act_amax = meta.pop(QAT_AMAX_KEY, None)  # goes to its own file, below
 
     # Preserve or derive head channel names so init_from / transfer learning
     # works even without training_config.yaml.
@@ -511,34 +517,26 @@ def export_safetensors(
             if json_file.is_file():
                 shutil.copy2(json_file, out_dir / json_file.name)
 
-    _write_qat_amax(weights_src, src_dir, out_dir)
+    _write_qat_amax(act_amax, src_dir, out_dir)
 
     logger.info(f"Exported weights-only safetensors bundle to {out_dir}")
     return out_dir
 
 
-def _write_qat_amax(weights_src: Path, src_dir: Path, out_dir: Path) -> None:
+def _write_qat_amax(
+    act_amax: Optional[Mapping[str, Any]], src_dir: Path, out_dir: Path
+) -> None:
     """Keep a QAT model's activation amax (``nvfp4_act_amax.json``) in an export.
 
-    From the checkpoint's own ``nvfp4_act_amax`` entry, else the source's sidecar,
-    so ``sleap-nn export --precision nvfp4`` finds it next to ``model.safetensors``.
+    From the checkpoint's own ``nvfp4_act_amax`` entry (``act_amax``), else the
+    source's sidecar, so ``sleap-nn export --precision nvfp4`` finds it next to
+    ``model.safetensors``.
     """
-    from sleap_nn.export.quantization.calibration import (
-        AMAX_CHECKPOINT_KEY,
-        AMAX_SIDECAR,
-    )
+    from sleap_nn.export.quantization.calibration import AMAX_SIDECAR
 
-    if Path(weights_src).suffix == ".ckpt":
-        ckpt = torch.load(
-            Path(weights_src).as_posix(),
-            map_location="cpu",
-            mmap=True,
-            weights_only=False,
-        )
-        data = ckpt.get(AMAX_CHECKPOINT_KEY) if isinstance(ckpt, Mapping) else None
-        if data:
-            (out_dir / AMAX_SIDECAR).write_text(json.dumps(data, indent=2))
-            return
+    if act_amax:
+        (out_dir / AMAX_SIDECAR).write_text(json.dumps(act_amax, indent=2))
+        return
     side = src_dir / AMAX_SIDECAR
     if side.is_file():
         shutil.copy2(side, out_dir / AMAX_SIDECAR)

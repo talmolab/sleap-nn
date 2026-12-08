@@ -26,9 +26,11 @@ and its weight to NVFP4 and dequantizes them again ("fake quantization"):
   weight's absolute maximum for the weight, and from a running activation `amax`
   for the input.
 
-This is bit for bit what the exported TensorRT engine computes (one implementation,
-`sleap_nn/export/quantization/formats.py`, serves both). The gradient passes
-straight through the rounding.
+One implementation (`sleap_nn/export/quantization/formats.py`) serves training and
+export: the quantized weights are bit for bit the exported TensorRT engine's, and so
+are the quantized activations (for the same input) in fp32 training. Under
+`16-mixed` / `bf16-mixed` the activations are rounded once more, to the autocast
+type, in which the layer's product runs too. The gradient passes straight through the rounding.
 
 Each layer tracks its input's absolute maximum over the whole tensor (every token,
 including the class and register tokens of DINOv2 / v3 encoders, whose activations
@@ -42,7 +44,7 @@ checkpoint, else from that file, and takes the per-layer maximum with any
 
 The state dict does not change: same keys, same tensors (the statistics are not
 module buffers, so the weight EMA, dtype casts and DDP leave them alone; under DDP
-each process tracks its own and rank 0's is saved). A QAT checkpoint therefore loads
+each process tracks its own and the maximum over them is saved). A QAT checkpoint therefore loads
 into a model built without `qat`, and runs and exports like any other.
 
 ## Configuration

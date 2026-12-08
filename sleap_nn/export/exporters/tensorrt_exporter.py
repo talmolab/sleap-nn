@@ -674,7 +674,8 @@ def _write_typed_graph(
             products inside the reduced scope in fp32 (``info["fp32_islands"]``, see
             :func:`_islands_record`). ``None``: none.
         exclude_scopes: Optional sub-scope substrings kept in fp32 even when
-            matched by ``scope`` (e.g. :data:`POSE_HEAD_FP32_EXCLUDE_SCOPES`).
+            matched by ``scope`` (e.g. :data:`POSE_HEAD_FP32_EXCLUDE_SCOPES`). The
+            decode of a refined-peaks graph (``wsa_decode``) is always excluded.
 
     Returns:
         ``(path, info)``: ``tensorrt_graph/<stem>.<precision>.onnx`` next to
@@ -694,10 +695,17 @@ def _write_typed_graph(
         _scope_path,
         cast_onnx_precision,
     )
+    from sleap_nn.export.wrappers.refined_peaks import DECODE_SCOPE
 
     if fp32_islands not in (None, "attention_logits"):
         raise ValueError(f"Unknown fp32_islands recipe {fp32_islands!r}.")
     original = onnx.load(str(onnx_path))
+    if DECODE_SCOPE not in (exclude_scopes or ()) and any(
+        DECODE_SCOPE in _scope_path(n) for n in original.graph.node
+    ):
+        # A refined-peaks graph's decode stays fp32 whatever scope is reduced (a
+        # whole-graph rewrite included).
+        exclude_scopes = (*(exclude_scopes or ()), DECODE_SCOPE)
     islands = None
     if fp32_islands == "attention_logits":
         found = _find_attention_logits(original)

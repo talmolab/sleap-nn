@@ -420,6 +420,7 @@ def export(
         act_amax,
         quant_targets,
         n_models=len(model_paths),
+        device=device,
     )
     if fp32_attention_logits:
         if fmt not in ("tensorrt", "both"):
@@ -1039,20 +1040,10 @@ def export(
                 "take uint8."
             )
         graph_dtype = torch.float32 if input_dtype == "float32" else torch.uint8
-        if (
-            model_type == "bbox_detr"
-            and fmt in ("tensorrt", "both")
-            and precision.lower() == "fp16"
-        ):
-            _detr_note = lambda: click.echo(  # noqa: E731
-                "Warning: a bbox_detr detector can lose boxes in fp16 (its activations "
-                "can overflow fp16's range); export with --precision bf16 or fp32 "
-                "unless fp16 is checked on your data."
-            )
-            if defer_fp16_warnings:
-                deferred.append(_detr_note)
-            else:
-                _detr_note()
+        if defer_fp16_warnings:
+            deferred.append(lambda: _warn_fp16_detr(model_type, fmt, precision))
+        else:
+            _warn_fp16_detr(model_type, fmt, precision)
         if network_only:
             # The host scales each crop by preprocessing.scale and pads it to the
             # backbone's max_stride before the network: trace (and profile) at that
@@ -1277,6 +1268,7 @@ def export(
                     model_type=model_type,
                     model_path=model_path,
                     ckpt_path=ckpt_path,
+                    onnx_path=model_out_path,
                     cfg=cfg,
                     backbone_type=backbone_type,
                     quant_targets=quant_targets,
@@ -1857,6 +1849,11 @@ def export(
     )
 
 
+#: TensorRT precisions built from the fp16 graph (mxfp8 / nvfp4 quantize linear layers
+#: of that same graph).
+_FP16_GRAPH_PRECISIONS = ("fp16", "mxfp8", "nvfp4")
+
+
 def _emit_deferred_warnings(deferred: list, build_info: dict) -> None:
     """Print the fp16 warnings held back while fp32 attention logits may apply.
 
@@ -1864,10 +1861,10 @@ def _emit_deferred_warnings(deferred: list, build_info: dict) -> None:
     softmax without one and found none inside control-flow bodies (``fp32_islands``
     in the build info); otherwise (a failed build included) they are printed as they
     would be without the option. They are dropped too when the engine was not built
-    in fp16 (a family built fp32, or no fast fp16).
+    from the fp16 graph (a family built fp32, or no fast fp16).
     """
     built = build_info.get("precision_built")
-    if built is not None and built != "fp16":
+    if built is not None and built not in _FP16_GRAPH_PRECISIONS:
         return
     rec = build_info.get("fp32_islands") or {}
     if (
@@ -1893,13 +1890,15 @@ def _check_quantization_options(
     act_amax: Optional[Path],
     quant_targets: tuple,
     n_models: int,
+    device: str = "cpu",
 ) -> bool:
     """Validate the mxfp8 / nvfp4 options; return whether the export is quantized.
 
     Raises:
         click.ClickException: Quantization options without a quantized precision,
-            a quantized precision without a TensorRT format, a bundle, or a bad
-            frame count.
+            a quantized precision without a TensorRT format, a bundle, a bad
+            frame count, or an environment that cannot build the precision
+            (:func:`_check_quantization_environment`).
     """
     quantized = precision.lower() in ("mxfp8", "nvfp4")
     given = [
@@ -1934,7 +1933,51 @@ def _check_quantization_options(
             "Note: mxfp8 needs no activation ranges (TensorRT scales activations per "
             "32-value block at run time): --calibration / --act-amax are ignored."
         )
+    _check_quantization_environment(precision.lower(), device)
     return True
+
+
+def _check_quantization_environment(precision: str, device: str) -> None:
+    """Refuse mxfp8 / nvfp4 where the engine cannot be built, before any other work.
+
+    The checks of the engine build itself (TensorRT >= 11, a Blackwell GPU, onnx >=
+    1.18), run before the model is loaded or calibrated.
+
+    Args:
+        precision: ``"mxfp8"`` or ``"nvfp4"``.
+        device: The ``--device``; its GPU builds the engine (the current one for
+            ``cpu``).
+
+    Raises:
+        click.ClickException: TensorRT, the GPU or onnx is missing or too old.
+    """
+    import torch
+
+    from sleap_nn.export.exporters.tensorrt_exporter import check_precision_support
+    from sleap_nn.export.quantization import require_onnx_for_quantization
+
+    try:
+        import tensorrt as trt
+    except ImportError as e:
+        raise click.ClickException(
+            f"--precision {precision} builds TensorRT engines: TensorRT is not "
+            f"installed ({e})."
+        ) from e
+    try:
+        capability = None
+        if torch.cuda.is_available():
+            gpu = torch.device(device)
+            capability = torch.cuda.get_device_capability(
+                gpu if gpu.type == "cuda" else None
+            )
+        check_precision_support(precision, trt.__version__, capability)
+        require_onnx_for_quantization()
+    except ImportError as e:
+        raise click.ClickException(
+            f"--precision {precision} needs onnx >= 1.18 ({e})."
+        ) from e
+    except RuntimeError as e:
+        raise click.ClickException(str(e)) from e
 
 
 def _build_quantization_spec(
@@ -1945,6 +1988,7 @@ def _build_quantization_spec(
     model_type: str,
     model_path: Path,
     ckpt_path: Path,
+    onnx_path: Path,
     cfg,
     backbone_type: str,
     quant_targets: tuple,
@@ -1962,7 +2006,8 @@ def _build_quantization_spec(
 
     NVFP4 ranges: ``--act-amax``, else the model's saved QAT ranges
     (``nvfp4_act_amax.json`` / checkpoint), max-merged with ``--calibration`` run
-    at this export's input size; an error when there are none.
+    at this export's input size; an error when there are none, or when a selected
+    layer that runs in the exported graph (``onnx_path``) has none.
     """
     from sleap_nn.export.quantization import QUANT_FORMATS, QuantizationSpec
     from sleap_nn.export.quantization import calibration as qcal
@@ -2020,8 +2065,6 @@ def _build_quantization_spec(
             f"{spec.calibration['n_frames']} frames at "
             f"{graph_shape[2]}x{graph_shape[3]}"
         )
-    # Layers that never run need none; any other missing range is refused when the
-    # graph is rewritten.
     amax = qcal.merge_amax(saved, live)
     if not any(n in amax for n in modules):
         raise click.ClickException(
@@ -2030,12 +2073,46 @@ def _build_quantization_spec(
             "quantization-aware-trained model (its nvfp4_act_amax.json is picked up "
             "from the model directory, or pass --act-amax)."
         )
+    _check_amax_covers(modules, amax, onnx_path)
     spec.act_amax = amax
     spec.amax_source = {
         "merge": "per-layer max" if len(sources) > 1 else "single source",
         **sources,
     }
     return spec
+
+
+def _check_amax_covers(modules: dict, amax: dict, onnx_path: Path) -> None:
+    """Refuse nvfp4 when a layer to quantize has no activation range.
+
+    Args:
+        modules: ``{module name: nn.Linear}`` selected for quantization.
+        amax: ``{module name: activation amax}``.
+        onnx_path: The exported graph; selected layers that are not in it never run
+            and need no range.
+
+    Raises:
+        click.ClickException: A layer of the graph has no positive ``amax``.
+    """
+    uncovered = {n: m for n, m in modules.items() if not amax.get(n, 0.0) > 0}
+    if not uncovered:
+        return
+    import onnx
+
+    from sleap_nn.export.quantization.targets import map_linear_layers
+
+    try:
+        in_graph, _ = map_linear_layers(onnx.load(str(onnx_path)), uncovered)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+    if in_graph:
+        raise click.ClickException(
+            f"--precision nvfp4 needs the activation range (amax) of every quantized "
+            f"layer: {len(in_graph)} of the {len(modules)} selected layers have none "
+            f"(e.g. {in_graph[0].module!r}). Calibrate (--calibration, box detectors), "
+            "pass ranges that cover them (--act-amax), or select only layers that "
+            "have one (--quant-targets)."
+        )
 
 
 def _calibrate_detector(
@@ -2158,16 +2235,46 @@ def _network_only_hw(crop_hw, scale: float, stride: int) -> tuple:
     return tuple(math.ceil(int(c * scale) / stride) * stride for c in crop_hw)
 
 
-def _warn_fp16_vit_pose(cfg, model_type, backbone_type, fmt, precision) -> None:
-    """Warn on an fp16 TensorRT export of a keypoint model with a ViT backbone.
+def _fp16_engine_name(precision: str) -> str:
+    """How the fp16 warnings name an engine of :data:`_FP16_GRAPH_PRECISIONS`."""
+    if precision == "fp16":
+        return "fp16"
+    return f"{precision} (an fp16 engine with quantized linear layers)"
 
+
+def _warn_fp16_detr(model_type: str, fmt: str, precision: str) -> None:
+    """Warn on a TensorRT export of a ``bbox_detr`` detector from the fp16 graph.
+
+    Covers ``mxfp8`` / ``nvfp4`` too: only their linear layers are quantized, the rest
+    runs in fp16 with the same overflow risk.
+    """
+    precision = str(precision).lower()
+    if (
+        model_type != "bbox_detr"
+        or fmt not in ("tensorrt", "both")
+        or precision not in _FP16_GRAPH_PRECISIONS
+    ):
+        return
+    click.echo(
+        f"Warning: a bbox_detr detector can lose boxes in "
+        f"{_fp16_engine_name(precision)}: its activations can overflow fp16's range. "
+        f"Export with --precision bf16 or fp32 unless {precision} is checked on your "
+        "data."
+    )
+
+
+def _warn_fp16_vit_pose(cfg, model_type, backbone_type, fmt, precision) -> None:
+    """Warn on a keypoint model with a ViT backbone exported from the fp16 graph.
+
+    Covers ``mxfp8`` / ``nvfp4`` too: their attention products run in fp16 as well.
     Measured on two DINOv3 ViT-B keypoint models (21 and 4 points) only: 17-44% of their
     keypoints within 0.5 px of fp32 in plain fp16 engines on TensorRT 10 and 11; bf16
     kept ~96% / ~89% and fp32 100%. Other ViTs (DINOv2 ...) are not
     tested. By default the fp16 build keeps the attention logits in fp32, and the
     warning is held back and dropped when that worked (``_emit_deferred_warnings``).
     """
-    if fmt not in ("tensorrt", "both") or str(precision).lower() != "fp16":
+    precision = str(precision).lower()
+    if fmt not in ("tensorrt", "both") or precision not in _FP16_GRAPH_PRECISIONS:
         return
     if model_type in ("bbox_centernet", "bbox_ssd", "bbox_detr"):
         return  # box detectors have their own note (TensorRT precision guide)
@@ -2179,13 +2286,13 @@ def _warn_fp16_vit_pose(cfg, model_type, backbone_type, fmt, precision) -> None:
     if "vit" not in name.lower():
         return
     click.echo(
-        f"Warning: {model_type} model with a ViT backbone ({name}), built in fp16 "
-        "without fp32 attention logits: plain fp16 TensorRT engines of two DINOv3 "
+        f"Warning: {model_type} model with a ViT backbone ({name}), built in "
+        f"{_fp16_engine_name(precision)} without fp32 attention logits: plain fp16 TensorRT engines of two DINOv3 "
         "ViT-B keypoint models kept only 17-44% of keypoints within 0.5 px of fp32 "
         "(TensorRT 10 and 11; other ViTs not tested). Export with fp32 attention logits (the fp16 "
         "default for plain-ViT backbones on TensorRT >= 10.13), --precision bf16 (a GPU "
-        "with compute capability >= 8.0) or fp32, unless plain fp16 is checked on your "
-        "data."
+        "with compute capability >= 8.0) or fp32, unless "
+        f"{'plain fp16' if precision == 'fp16' else precision} is checked on your data."
     )
 
 

@@ -240,6 +240,80 @@ def test_amax_checkpoint_callback_resumes(tmp_path):
     assert model.fc.act_amax == 5.0
 
 
+def test_the_saved_amax_is_the_maximum_over_ranks(tmp_path):
+    """Under DDP each rank sees other batches: ranges seen on any of them are saved,
+    layers that ran on another rank only included."""
+    model = torch.nn.Module()
+    for name in ("a", "b", "c"):
+        setattr(model, name, NVFP4LinearQAT.from_linear(_linear()).train())
+    model.a(torch.full((1, 64), 5.0))
+    other_rank = torch.tensor([3.0, 7.0, 0.0])  # a, b, c
+
+    class _Strategy:
+        @staticmethod
+        def reduce(t, reduce_op):
+            assert reduce_op == "max"
+            return torch.maximum(t, other_rank)
+
+    class _T:
+        global_step = 7
+        is_global_zero = True
+        world_size = 2
+        strategy = _Strategy()
+
+    module = torch.nn.Module()
+    module.model, module.device = model, "cpu"
+    ckpt = {}
+    QATAmaxCheckpoint(tmp_path).on_save_checkpoint(_T(), module, ckpt)
+    assert ckpt[AMAX_CHECKPOINT_KEY]["amax"] == {"a": 5.0, "b": 7.0}
+    saved = json.loads((tmp_path / AMAX_SIDECAR).read_text())
+    assert saved["amax"] == {"a": 5.0, "b": 7.0}
+    assert collect_act_amax(model) == {"a": 5.0}  # this rank's own are untouched
+
+
+@pytest.mark.parametrize("zipfile", [True, False], ids=["zip", "legacy"])
+def test_safetensors_export_reads_the_checkpoint_once(
+    tmp_path, monkeypatch, minimal_instance_centered_instance_ckpt, zipfile
+):
+    """The amax comes from the one load of the weights (which takes legacy non-zip
+    checkpoints too), and only into its own file."""
+    from safetensors import safe_open
+
+    from sleap_nn.checkpoints import QAT_AMAX_KEY, export_safetensors
+
+    assert QAT_AMAX_KEY == AMAX_CHECKPOINT_KEY
+    src = tmp_path / "run"
+    src.mkdir()
+    cfg = minimal_instance_centered_instance_ckpt / "training_config.yaml"
+    (src / cfg.name).write_text(cfg.read_text())
+    amax = {"format": "nvfp4_act_amax", "amax": {"x.fc": 2.0}}
+    ckpt = {"state_dict": {"model.w": torch.ones(2)}, "global_step": 3}
+    real_load, loads = torch.load, []
+
+    def load(*args, **kwargs):
+        loads.append(args)
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", load)
+    for name, extra in (("plain", {}), ("qat", {AMAX_CHECKPOINT_KEY: amax})):
+        torch.save(
+            {**ckpt, **extra},
+            src / "best.ckpt",
+            _use_new_zipfile_serialization=zipfile,
+        )
+        loads.clear()
+        out = export_safetensors(src, tmp_path / name)
+        assert len(loads) == 1
+        assert (out / AMAX_SIDECAR).exists() == bool(extra)
+        with safe_open(out / "model.safetensors", framework="pt") as f:
+            assert AMAX_CHECKPOINT_KEY not in f.metadata()
+            assert f.metadata()["global_step"] == "3"
+    assert json.loads((out / AMAX_SIDECAR).read_text()) == amax
+    # `sleap-nn export --precision nvfp4` reads the checkpoint itself.
+    found, source = find_saved_amax(src, src / "best.ckpt")
+    assert found == amax["amax"] and source.endswith(AMAX_CHECKPOINT_KEY)
+
+
 # ---------------------------------------------------------------------------
 # A tiny CLIP vision encoder (needs transformers: the pretrained-backbones CI job)
 # ---------------------------------------------------------------------------

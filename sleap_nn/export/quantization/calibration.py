@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import zipfile
 from pathlib import Path
 from typing import (
     Callable,
@@ -220,7 +221,7 @@ def find_saved_amax(
         ckpt = torch.load(
             Path(checkpoint).as_posix(),
             map_location="cpu",
-            mmap=True,
+            mmap=zipfile.is_zipfile(checkpoint),  # legacy files cannot be mapped
             weights_only=False,
         )
         data = ckpt.get(AMAX_CHECKPOINT_KEY) if isinstance(ckpt, Mapping) else None
