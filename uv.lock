@@ -4534,7 +4534,7 @@ requires-dist = [
     { name = "skia-python", specifier = ">=87.0,<=138.0" },
     { name = "sleap-io", specifier = ">=0.10.0a1,<0.11.0" },
     { name = "sleap-io", extras = ["pyav"], marker = "platform_machine != 'arm64' or platform_release >= '23' or sys_platform != 'darwin'", specifier = ">=0.10.0a1,<0.11.0" },
-    { name = "sleap-share", marker = "extra == 'share'" },
+    { name = "sleap-share", marker = "extra == 'share'", specifier = ">=0.2.0" },
     { name = "tensorrt", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'tensorrt'", specifier = ">=10.13.0" },
     { name = "textual", specifier = ">=0.40.0" },
     { name = "timm", marker = "extra == 'backbones'", specifier = ">=1.0.20" },
@@ -4602,17 +4602,14 @@ gpu = [
 
 [[package]]
 name = "sleap-share"
-version = "0.1.3"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "httpx" },
     { name = "platformdirs" },
-    { name = "rich" },
-    { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9c/be/ac20333d4c439fa18aba174602a82a6863edb4ca7b72c85ab306097d79de/sleap_share-0.1.3.tar.gz", hash = "sha256:93289c89468ab561a18b0fafeb1311c33c63e676d9f1ea7876392ad929ad2daa", size = 69570, upload-time = "2026-01-19T22:04:01.952Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6c/28/5a65856e6d70cd7d69a6b502ab3133cd106259aee26a8a74ee09a56873a9/sleap_share-0.2.0.tar.gz", hash = "sha256:89d16366c4db8009fd77c6ad8764101d4e3ddf75149390ba5a102d73c0039f6a", size = 126818, upload-time = "2026-12-08T01:33:39.269Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d8/5a/e0d182444190f564bcfb403661d054706745a848f336a195b9dbec61c53f/sleap_share-0.1.3-py3-none-any.whl", hash = "sha256:9de95a79cb233046e3351455103313e794e8b87a03a534bb37272699513b5c4a", size = 21677, upload-time = "2026-01-19T22:04:02.992Z" },
+    { url = "https://files.pythonhosted.org/packages/74/5e/c440c1ebec63f5d7fe4f2235855aad6b2f42a15591261e64cc2a7b00eea2/sleap_share-0.2.0-py3-none-any.whl", hash = "sha256:433a7c1caeeff5f908b3d541c2396a64f2a4e3415eb3e1d4bcbd52d665b6aab9", size = 49568, upload-time = "2026-12-08T01:33:38.339Z" },
 ]
 
 [[package]]
