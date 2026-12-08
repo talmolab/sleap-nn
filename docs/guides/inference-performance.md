@@ -330,9 +330,8 @@ predictions made before 0.4.
 
 **Pinned decoding.** While batches are uploaded, video files are also decoded straight
 into page-locked ("pinned") host memory, which the GPU reads directly, so each batch is
-copied once less on the CPU. Predictions are the same. It needs sleap-io 0.10.0a2 or
-newer (older versions decode as before), and does nothing for other sources (`.slp` with
-embedded images, image files, HDF5). It holds up to 4 batches of pinned memory, which
+copied once less on the CPU. Predictions are the same. It does nothing for other
+sources (`.slp` with embedded images, image files, HDF5). It holds up to 4 batches of pinned memory, which
 the system can't swap out: about 130 MB for batches of 16 grayscale 1280×1024 frames,
 2 GB for 16 4K color frames. On a machine short of memory, turn it off with
 `--no-pinned_decode` (Python: `pinned_decode=False`) or lower the batch size.

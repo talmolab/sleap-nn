@@ -217,10 +217,10 @@ version:
 ```bash
 # uv: name sleap-io's pre-release as well. sleap-io is a dependency of sleap-nn, and
 # uv takes a dependency's pre-release only when you ask for it.
-uv tool install "sleap-nn==0.4.0a3" --with "sleap-io>=0.10.0a1" --torch-backend auto
+uv tool install "sleap-nn==0.4.0a3" --with "sleap-io>=0.10.0a2" --torch-backend auto
 
 # uv in an environment
-uv pip install "sleap-nn==0.4.0a3" "sleap-io>=0.10.0a1" --torch-backend auto
+uv pip install "sleap-nn==0.4.0a3" "sleap-io>=0.10.0a2" --torch-backend auto
 
 # pip: the pinned version is enough (pip takes the sleap-io pre-release that
 # sleap-nn's requirement names)
