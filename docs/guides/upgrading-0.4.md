@@ -381,6 +381,12 @@ otherwise.
   `optimizer.weight_decay` set, the `perf/lr/<group>` names were those of single
   parameters; they are now those of the learning-rate groups (`base/decay`,
   `decoder/decay`, ...). Training is unchanged. Who: dashboards that read the old names.
+- **TensorRT engines no longer hold up the steps after them, from 0.4.0a3.** Prediction
+  goes on while the engine runs; predictions are the same, and faster. Who: code that
+  times `TensorRTBackend` calls, which now return before the engine is done. Old
+  behaviour: `--tensorrt_wait` (Python: `tensorrt_wait=True`, or
+  `TensorRTBackend(wait=True)`). See [Waiting for TensorRT
+  engines](inference-performance.md#waiting-for-tensorrt-engines-tensorrt_wait).
 
 ## Configs saved by other builds
 

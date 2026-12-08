@@ -1903,6 +1903,9 @@ class Predictor:
             without a staging copy (default ``True``). Same results either way.
             It holds up to 4 batches of pinned memory, which can't be swapped
             out; ``False`` decodes into ordinary memory.
+        tensorrt_wait: Wait for each TensorRT engine to finish before going on
+            (default ``False``: go on while the GPU computes). Same results, a
+            little slower; for timing or debugging. No effect on other models.
 
     Notes:
         Keeps no state across calls — same predictor can be reused on
@@ -1929,6 +1932,7 @@ class Predictor:
     # None = auto: on when a model runs on a CUDA device.
     upload_batches: Optional[bool] = attrs.field(default=None, converter=_upload_option)
     pinned_decode: bool = True
+    tensorrt_wait: bool = False
     # Where ``upload_batches`` copies frames (resolved in __attrs_post_init__).
     _upload_device: Optional[str] = attrs.field(default=None, init=False, repr=False)
     # Batch sizes (bytes) the auto memory check let through / turned down so far.
@@ -1978,6 +1982,13 @@ class Predictor:
                 f"layer={type(self.layer).__name__} will run the inline "
                 "(unpipelined) path; paf_workers has no effect here."
             )
+        if self.tensorrt_wait:
+            from sleap_nn.inference.layers.backends import TensorRTBackend
+            from sleap_nn.inference.provenance import _find_exported_backends
+
+            for backend in _find_exported_backends(self.layer):
+                if isinstance(backend, TensorRTBackend):
+                    backend.wait = True
         if self.upload_batches is not False:
             # Upload to the device the (first) model runs on, not
             # ``self.device``: a layer built by hand may live elsewhere. When
@@ -2068,6 +2079,7 @@ class Predictor:
         frames_on_gpu: bool = False,
         use_compile: bool = False,
         pinned_decode: bool = True,
+        tensorrt_wait: bool = False,
     ) -> "Predictor":
         """Build a :class:`Predictor` from one or more checkpoint paths.
 
@@ -2235,6 +2247,8 @@ class Predictor:
                 straight into page-locked host memory (default ``True``; same
                 results, up to 4 batches of memory that can't be swapped out).
                 See :class:`Predictor`.
+            tensorrt_wait: Wait for each TensorRT engine to finish before going on
+                (default ``False``; same results). See :class:`Predictor`.
         """
         from sleap_nn.inference.loaders import load_model_assets
         from sleap_nn.system_info import get_startup_info_string
@@ -2336,6 +2350,7 @@ class Predictor:
             "emit_centroid": emit_centroid,
             "upload_batches": upload_batches,
             "pinned_decode": pinned_decode,
+            "tensorrt_wait": tensorrt_wait,
         }
         if filter_config is not None:
             kwargs["filter_config"] = filter_config
@@ -2424,6 +2439,7 @@ class Predictor:
         return_features: bool = False,
         upload_batches: Union[bool, str, None] = False,
         pinned_decode: bool = True,
+        tensorrt_wait: bool = False,
     ) -> "Predictor":
         """Build a :class:`Predictor` from one or more exported ONNX/TensorRT directories.
 
@@ -2467,6 +2483,7 @@ class Predictor:
                 are, with no resize to move to the GPU, and ONNX Runtime takes
                 them from the CPU.
             pinned_decode: As for :meth:`from_model_paths`.
+            tensorrt_wait: As for :meth:`from_model_paths`.
         """
         from sleap_nn.export.metadata import ExportMetadata
 
@@ -2594,6 +2611,7 @@ class Predictor:
                             "emit_centroid": emit_centroid,
                             "upload_batches": upload_batches,
                             "pinned_decode": pinned_decode,
+                            "tensorrt_wait": tensorrt_wait,
                         }
                         if filter_config is not None:
                             pair_kwargs["filter_config"] = filter_config
@@ -2629,6 +2647,7 @@ class Predictor:
                         export_runtime=runtime,
                         upload_batches=upload_batches,
                         pinned_decode=pinned_decode,
+                        tensorrt_wait=tensorrt_wait,
                     )
                 finally:
                     FORCE_EXPORT_NETWORK.reset(_force_token)
@@ -2686,6 +2705,7 @@ class Predictor:
             "emit_centroid": emit_centroid,
             "upload_batches": upload_batches,
             "pinned_decode": pinned_decode,
+            "tensorrt_wait": tensorrt_wait,
         }
         if filter_config is not None:
             kwargs["filter_config"] = filter_config

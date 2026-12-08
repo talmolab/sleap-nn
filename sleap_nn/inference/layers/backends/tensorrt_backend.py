@@ -13,6 +13,7 @@ collection on CPU-only hosts).
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple, Union
 
@@ -75,8 +76,17 @@ class TensorRTBackend:
         engine_path: Path to a serialized TRT engine file (``.trt``).
         device: ``"cuda"`` or ``"auto"`` (the current CUDA device), or ``"cuda:N"``.
             The engine is loaded and run on that device; other values raise.
+        wait: Wait for the engine to finish before every call returns. Off by
+            default: the call returns while the GPU is still computing, like any
+            PyTorch operation on CUDA. Same outputs either way. Turn it on to
+            time calls, or to see a GPU error at the call that caused it.
 
     Notes:
+        The engine runs on PyTorch's current CUDA stream, in order with the PyTorch
+        operations before and after it, so using or reading the outputs (``.cpu()``,
+        ``.item()``) needs no care. As with any CUDA tensor, only code that moves on
+        to another ``torch.cuda.Stream`` has to wait for this one first.
+
         Constructing this backend imports ``tensorrt`` lazily. On a host
         without CUDA / ``tensorrt`` installed, the constructor raises with
         a clear pointer at the right install extra (``[tensorrt]``).
@@ -84,6 +94,7 @@ class TensorRTBackend:
 
     engine_path: str
     device: str = "cuda"
+    wait: bool = False
 
     _engine: object = attrs.field(default=None, init=False, repr=False)
     _context: object = attrs.field(default=None, init=False, repr=False)
@@ -96,6 +107,10 @@ class TensorRTBackend:
     _input_channels: Optional[int] = attrs.field(default=None, init=False, repr=False)
     # The CUDA device the engine was loaded on (and runs on).
     _cuda_device: Optional[torch.device] = attrs.field(
+        default=None, init=False, repr=False
+    )
+    # The stream of the last run, which may still be going on.
+    _last_stream: Optional[torch.cuda.Stream] = attrs.field(
         default=None, init=False, repr=False
     )
 
@@ -254,7 +269,9 @@ class TensorRTBackend:
         input_name = self._input_names[0]
         expected = self._engine.get_tensor_dtype(input_name)
 
-        x = x.to(self._cuda_device, non_blocking=True)
+        # Host memory is copied before going on: the caller may reuse it right after
+        # the call, and nothing else waits for the copy.
+        x = x.to(self._cuda_device, non_blocking=x.is_cuda)
         if expected == trt.DataType.UINT8:
             if x.dtype != torch.uint8:
                 x = x.to(torch.uint8)
@@ -275,7 +292,7 @@ class TensorRTBackend:
                 "have here, with a --max-batch-size that covers the batch."
             )
 
-        # Keep device tensors alive for the duration of execute_async_v3.
+        # Keep device tensors alive until the engine's run is queued.
         kept_inputs: list[torch.Tensor] = [x]
         bindings: Dict[str, int] = {input_name: x.data_ptr()}
         for extra_name in self._input_names[1:]:
@@ -283,8 +300,9 @@ class TensorRTBackend:
                 self._engine.get_tensor_dtype(extra_name)
             )
             if extra_inputs is not None and extra_name in extra_inputs:
-                t = extra_inputs[extra_name].to(
-                    device=self._cuda_device, dtype=extra_dtype, non_blocking=True
+                t = extra_inputs[extra_name]
+                t = t.to(
+                    device=self._cuda_device, dtype=extra_dtype, non_blocking=t.is_cuda
                 )
             else:
                 e_shape = tuple(self._engine.get_tensor_shape(extra_name))
@@ -327,12 +345,29 @@ class TensorRTBackend:
         for name, ptr in bindings.items():
             self._context.set_tensor_address(name, ptr)
 
-        stream = torch.cuda.current_stream().cuda_stream
-        if not self._context.execute_async_v3(stream):
+        # The engine runs on PyTorch's current stream, so the GPU takes it in order:
+        # after the operations that make the inputs, before any that use the outputs.
+        stream = torch.cuda.current_stream()
+        if self._last_stream is not None and self._last_stream != stream:
+            # One context must not run on two streams at once.
+            stream.wait_stream(self._last_stream)
+        if not self._context.execute_async_v3(stream.cuda_stream):
             raise RuntimeError("TensorRT inference failed")
-        torch.cuda.current_stream().synchronize()
-        del kept_inputs
+        self._last_stream = stream
+        if self.wait:
+            stream.synchronize()
+        else:
+            # An input made on another stream must not have its memory reused there
+            # before this run has read it.
+            for t in kept_inputs:
+                t.record_stream(stream)
         return outputs
+
+    def __del__(self) -> None:
+        """Let a run still going on finish before its engine is freed."""
+        stream = self.__dict__.get("_last_stream")
+        if stream is not None and not sys.is_finalizing():
+            stream.synchronize()
 
     def warmup(self, input_shape: Tuple[int, ...]) -> None:
         """Run a single dummy forward to prime the engine + GPU caches."""
