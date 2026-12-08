@@ -589,9 +589,10 @@ detector mistakes for targets onto the background
 (`sleap_nn.data.photometric_extra.DHFNoiseInjection`; with `frame_photometric`).
 
 With a `pretrained` (timm ViT) backbone: `trainer_config.optimizer_name: SPDAdamW`
-keeps the encoder near its pretrained weights by cutting each step's increase in
-distance from them by the fraction `optimizer.spd_lambda` (default 0.75; 1 freezes
-it), and
+holds back drift of the encoder from its pretrained weights that the loss does not
+support: when a step moves a weight matrix further from them although its gradient
+points back, the increase in distance is cut by the fraction `optimizer.spd_lambda`
+(default 0.75; 1 undoes all of it), and
 `trainer_config.gram_anchoring` keeps the encoder's patch-similarity (Gram)
 structure close to a frozen copy of the pretrained encoder. The frozen copy is
 made from the backbone's own pretrained weights (no second download when it is the

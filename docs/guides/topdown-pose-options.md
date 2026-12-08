@@ -381,7 +381,9 @@ model whose backbone has a `pretrained` encoder; Gram anchoring needs a timm ViT
 and is limited to `bbox_detr` and `centered_instance`). SPDAdamW holds back the
 decayed weight matrices of the encoder (the decay halves of its per-depth groups;
 not biases, norms, positional embeddings or tokens): when a step moves one further
-from its pretrained value, the increase in distance is cut by `optimizer.spd_lambda`.
+from its pretrained value although the gradient points back toward that value
+(momentum carried it on), the increase in distance is cut by the fraction
+`optimizer.spd_lambda`. Steps that the gradient supports are left alone.
 Those anchors are the backbone's snapshot of its loaded pretrained weights, or,
 when the backbone was built without pretrained weights (for example warm-started
 with `init_from`), the pretrained Gram teacher's encoder, matched by parameter name

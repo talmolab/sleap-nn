@@ -224,18 +224,22 @@ class SPDAdamW(torch.optim.AdamW):
     """AdamW with Selective Projection Decay (SPD, Tian et al., arXiv 2411.01713).
 
     Param groups marked ``spd=True`` (the decayed weights of a pretrained encoder)
-    are not decayed toward zero. Instead, after the AdamW step, each such tensor
-    undergoes selective radial contraction toward its anchor ``theta_0`` (the
-    pretrained weights) ONLY when the tentative step moves further away from
-    ``theta_0`` (``d_new > d_old``):
+    are not decayed toward zero. Instead, after the AdamW step ``theta_prev ->
+    theta'``, each such tensor is pulled back toward its anchor ``theta_0`` (the
+    pretrained weights) when both of these hold (Algorithm 2 of the paper):
 
-    ``r = clamp(spd_lambda * max(0, d_new - d_old) / max(d_new, eps), 0, 1)``,
-    ``theta_next = theta' - r * (theta' - theta_0)``,
+    * the loss does not support its deviation from the anchor: the descent direction
+      points back, ``c = -g^T (theta_prev - theta_0) < 0``;
+    * the step moved it further away anyway (momentum), ``d_new > d_old``, with
+      ``d_old = ||theta_prev - theta_0||`` and ``d_new = ||theta' - theta_0||``.
 
-    so ``||theta_next - theta_0|| = d_old + (1 - spd_lambda) * (d_new - d_old)``
-    on outward steps, while steps that do not move further away pass through
-    unchanged. ``spd_lambda = 1`` therefore never lets the distance grow: an encoder
-    that starts at its anchor stays there.
+    The pull is ``theta_next = theta' - spd_lambda * r * (theta' - theta_0)`` with
+    ``r = max(0, d_new - d_old) / d_new``, so it removes the fraction ``spd_lambda``
+    of the increase in distance: ``||theta_next - theta_0|| = d_old + (1 -
+    spd_lambda) * (d_new - d_old)``, which is ``d_old`` at ``spd_lambda = 1``. Every
+    other step is the plain AdamW step, including all steps the gradient supports
+    and the first step away from the anchor (where ``c = 0``).
+
     Groups without ``spd`` (heads, decoders, biases and norms) get the plain
     AdamW update with their own ``weight_decay``.
 
@@ -304,16 +308,17 @@ class SPDAdamW(torch.optim.AdamW):
 
     @torch.no_grad()
     def step(self, closure=None):
-        """One AdamW step, then the selective contraction of ``spd=True`` groups.
+        """One AdamW step, then the selective projection of ``spd=True`` groups.
 
-        A closure (as Lightning passes) runs first, with gradients enabled.
+        A closure (as Lightning passes) runs first, with gradients enabled, so the
+        projection sees this step's final gradients.
         """
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
 
-        saved: List[Tuple[torch.Tensor, torch.Tensor, float]] = []
+        saved: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = []
         orig_wds: List[Tuple[dict, float]] = []
         for group in self.param_groups:
             if not group.get("spd", False):
@@ -334,7 +339,7 @@ class SPDAdamW(torch.optim.AdamW):
                 elif anchor.device != p.device or anchor.dtype != p.dtype:
                     anchor = anchor.to(device=p.device, dtype=p.dtype)
                     self._anchors[id(p)] = anchor
-                saved.append((p, p.detach().clone(), lam))
+                saved.append((p, p.detach().clone(), p.grad.detach(), lam))
 
         try:
             super().step(closure=None)
@@ -342,14 +347,18 @@ class SPDAdamW(torch.optim.AdamW):
             for group, wd in orig_wds:
                 group["weight_decay"] = wd
 
-        for p, prev, lam in saved:
+        for p, prev, grad, lam in saved:
             anchor = self._anchors[id(p)]
-            # Attenuate only growth of the distance to the anchor (see the class
-            # docstring). Branchless, so no host sync per tensor.
-            d_old = torch.linalg.vector_norm((prev - anchor).float())
+            # Cut the growth of the distance to the anchor, only where the gradient
+            # points back to it (see the class docstring). Branchless, so no host
+            # sync per tensor.
+            prev_deviation = (prev - anchor).float()
+            unsupported = torch.sum(grad.float() * prev_deviation) > 0.0
+            d_old = torch.linalg.vector_norm(prev_deviation)
             deviation = p - anchor
             d_new = torch.linalg.vector_norm(deviation.float()).clamp_min(1e-12)
             ratio = (lam * (d_new - d_old).clamp_min(0.0) / d_new).clamp(0.0, 1.0)
+            ratio = torch.where(unsupported, ratio, torch.zeros_like(ratio))
             p.addcmul_(deviation, ratio.to(dtype=p.dtype), value=-1.0)
 
         return loss
