@@ -241,6 +241,14 @@ otherwise.
 - **`geometric.mixup_p > 0` warns** that mixup is not implemented (0.3.5 ignored it
   silently); `crop_pipeline: warp` raises on it.
 
+- **Training saves a dataset preview.** One labelled frame of your data
+  (`preview.jpg`), its labels and the model's predictions on it are saved in the model
+  folder. Training uploads nothing, but the frame goes along when the folder is copied,
+  and [`sleap-nn share`](../reference/cli.md#sleap-nn-share) includes it unless told
+  not to (it lists the files and asks first). Who: every training. Old behaviour:
+  `trainer_config.save_preview: false`. See
+  [Dataset preview](../configuration/trainer.md#dataset-preview).
+
 ## Logging
 
 - **W&B prediction gallery.** With W&B on, `trainer_config.wandb.gallery: true` (the
@@ -350,6 +358,16 @@ otherwise.
   another, such as a remote worker. Upgrade both; or, when the options are unused,
   delete these keys from a copy of `training_config.yaml`. The other direction works:
   0.4.0a3 reads what 0.4.0a2 saved.
+- **Some models export differently from 0.4.0a3.** Two kinds of models give a different
+  graph or engine when they are exported again: `timm/` backbones with rotary position
+  embeddings (DINOv3, EVA, PE), and fp16 engines made with `--peak-refinement
+  window_soft_argmax` that ran wholly in fp16, whose keypoints can move slightly. Both
+  changes are for accuracy. Existing export folders are not changed; to keep their
+  outputs, do not re-export. No switch. See [Export](export.md).
+- **Learning-rate metrics of `bbox_detr` are renamed in 0.4.0a3.** With
+  `optimizer.weight_decay` set, the `perf/lr/<group>` names were those of single
+  parameters; they are now those of the learning-rate groups (`base/decay`,
+  `decoder/decay`, ...). Training is unchanged. Who: dashboards that read the old names.
 
 ## Configs saved by other builds
 
