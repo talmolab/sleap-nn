@@ -240,6 +240,37 @@ def test_amax_checkpoint_callback_resumes(tmp_path):
     assert model.fc.act_amax == 5.0
 
 
+def test_the_saved_amax_is_the_maximum_over_ranks(tmp_path):
+    """Under DDP each rank sees other batches: ranges seen on any of them are saved,
+    layers that ran on another rank only included."""
+    model = torch.nn.Module()
+    for name in ("a", "b", "c"):
+        setattr(model, name, NVFP4LinearQAT.from_linear(_linear()).train())
+    model.a(torch.full((1, 64), 5.0))
+    other_rank = torch.tensor([3.0, 7.0, 0.0])  # a, b, c
+
+    class _Strategy:
+        @staticmethod
+        def reduce(t, reduce_op):
+            assert reduce_op == "max"
+            return torch.maximum(t, other_rank)
+
+    class _T:
+        global_step = 7
+        is_global_zero = True
+        world_size = 2
+        strategy = _Strategy()
+
+    module = torch.nn.Module()
+    module.model, module.device = model, "cpu"
+    ckpt = {}
+    QATAmaxCheckpoint(tmp_path).on_save_checkpoint(_T(), module, ckpt)
+    assert ckpt[AMAX_CHECKPOINT_KEY]["amax"] == {"a": 5.0, "b": 7.0}
+    saved = json.loads((tmp_path / AMAX_SIDECAR).read_text())
+    assert saved["amax"] == {"a": 5.0, "b": 7.0}
+    assert collect_act_amax(model) == {"a": 5.0}  # this rank's own are untouched
+
+
 @pytest.mark.parametrize("zipfile", [True, False], ids=["zip", "legacy"])
 def test_safetensors_export_reads_the_checkpoint_once(
     tmp_path, monkeypatch, minimal_instance_centered_instance_ckpt, zipfile

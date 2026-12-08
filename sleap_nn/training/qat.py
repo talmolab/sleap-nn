@@ -2,13 +2,15 @@
 
 The selected ``nn.Linear`` layers are swapped for :class:`NVFP4LinearQAT`, which
 fake-quantizes its input and weight to NVFP4 (block-16 FP4 values, FP8 block
-scales, fp32 global scale) exactly as the TensorRT engine of
+scales, fp32 global scale) the way the TensorRT engine of
 ``sleap-nn export --precision nvfp4`` computes them
 (:func:`sleap_nn.export.quantization.formats.nvfp4_fake_quant`, shared with the
-exporter), with a straight-through gradient. The activation global scale comes
-from a running activation ``amax``; the final ``amax`` per layer is saved in the
-checkpoint and next to it (``nvfp4_act_amax.json``), where the exporter picks it
-up.
+exporter), with a straight-through gradient. The quantized weights are the engine's
+bit for bit, and so are the quantized activations in fp32 training; under
+``16-mixed`` / ``bf16-mixed`` the activations are rounded again to the autocast type.
+The activation global scale comes from a running activation ``amax``; the final
+``amax`` per layer is saved in the checkpoint and next to it
+(``nvfp4_act_amax.json``), where the exporter picks it up.
 
 The swap keeps the state dict unchanged (same keys, same tensors: the statistics
 are not module buffers), so a QAT checkpoint loads strictly into a plain model.
@@ -20,7 +22,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Sequence, Union
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Union
 
 import torch
 import torch.nn.functional as F
@@ -54,7 +56,8 @@ class NVFP4LinearQAT(nn.Linear):
     The activation statistics are plain tensor attributes (moved to the input's
     device on use), not buffers: the state dict holds exactly ``weight`` /
     ``bias``, and float-buffer machinery (weight EMA, dtype casts, DDP buffer
-    broadcasts) leaves them alone. Each process tracks its own. A training batch
+    broadcasts) leaves them alone. Each process tracks its own (their maximum is
+    saved, :class:`QATAmaxCheckpoint`). A training batch
     whose input holds inf / NaN (e.g. an fp16 overflow) leaves them as they were
     (counted, and reported once by :meth:`check_nonfinite`), so one bad batch
     cannot poison the scale of every later one. The statistics are updated in
@@ -296,20 +299,31 @@ def qat_layers(model: nn.Module) -> Dict[str, NVFP4LinearQAT]:
     return {n: m for n, m in model.named_modules() if isinstance(m, NVFP4LinearQAT)}
 
 
-def collect_act_amax(model: nn.Module) -> Dict[str, float]:
+def collect_act_amax(
+    model: nn.Module, reduce: Optional[Callable[[List[float]], List[float]]] = None
+) -> Dict[str, float]:
     """The activation ``amax`` of every QAT layer that has seen a training batch.
 
     Layers that never ran in training are left out (they have no range); the
     exporter then refuses to quantize them unless calibrated. Reports layers that
     skipped non-finite batches (:meth:`NVFP4LinearQAT.check_nonfinite`).
 
+    Args:
+        model: The network.
+        reduce: Maps the ``amax`` of all QAT layers (module order, the same in every
+            process) to the values to report, e.g. the maximum over DDP ranks.
+
     Raises:
         ValueError: A non-finite amax (it would be lost, or poison the export).
     """
     out = {}
-    for name, m in qat_layers(model).items():
+    layers = qat_layers(model)
+    for name, m in layers.items():
         m.check_nonfinite(name)
-        amax = m.act_amax
+    values = [m.act_amax for m in layers.values()]
+    if reduce is not None and values:
+        values = reduce(values)
+    for name, amax in zip(layers, values):
         if not math.isfinite(amax):
             raise ValueError(f"QAT layer {name!r} has a non-finite amax ({amax!r}).")
         if amax > 0:
@@ -340,8 +354,10 @@ class QATAmaxCheckpoint(Callback):
 
     Writes it into the checkpoint (``checkpoint["nvfp4_act_amax"]``, the JSON
     form of :mod:`sleap_nn.export.quantization.calibration`) and, on rank 0,
-    to ``nvfp4_act_amax.json`` in ``dirpath`` (the run directory). Resuming from a
-    checkpoint seeds the layers' statistics from it.
+    to ``nvfp4_act_amax.json`` in ``dirpath`` (the run directory). Under DDP each
+    process tracks its own batches: the saved ``amax`` is the maximum over the ranks
+    (Lightning runs this hook on every rank). Resuming from a checkpoint seeds the
+    layers' statistics from it.
 
     Args:
         dirpath: Where to write the sidecar; ``None``: checkpoint entry only.
@@ -362,7 +378,16 @@ class QATAmaxCheckpoint(Callback):
         )
 
         model = getattr(pl_module, "model", pl_module)
-        amax = collect_act_amax(model)
+        reduce = None
+        if getattr(trainer, "world_size", 1) > 1:
+
+            def reduce(values):
+                t = torch.tensor(values, device=pl_module.device)
+                # MAX does not order NaN: as inf, every rank sees (and raises on) it.
+                t = torch.nan_to_num(t, nan=math.inf, posinf=math.inf)
+                return trainer.strategy.reduce(t, reduce_op="max").tolist()
+
+        amax = collect_act_amax(model, reduce)
         if not amax:
             return
         block = next(iter(qat_layers(model).values())).block_size
