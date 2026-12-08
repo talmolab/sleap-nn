@@ -516,4 +516,6 @@ The other direction does not work (a forward-compatibility break): a config
 saved by this version lists every option above, at its off value when unused,
 and earlier versions refuse those keys. Models and configs saved by 0.4.0a1 or
 later therefore do not load in 0.4.0a0, even with every option off; load them
-with the version they were trained with, or a later one.
+with the version they were trained with, or a later one. The same goes
+for 0.4.0a3 and 0.4.0a2: see
+[Between 0.4 pre-releases](upgrading-0.4.md#between-04-pre-releases).
