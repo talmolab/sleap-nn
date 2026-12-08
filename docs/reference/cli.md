@@ -668,6 +668,9 @@ uploaded.
     page. Use `--no-preview` to leave it out. It is also left out if the model was
     trained with `trainer_config.save_preview: false`.
 
+    From Python, `sleap_nn.share.share_models` uploads without asking, and leaves the
+    preview out unless called with `preview=True`.
+
 !!! warning "Anyone with the link can download the models"
     Local paths and private W&B identifiers are removed from the training config, and
     local paths from the metrics. The rest of the config, such as the run name and the

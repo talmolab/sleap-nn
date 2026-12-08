@@ -33,6 +33,7 @@ from sleap_nn.share import (
     folder_names,
     load_model_metrics,
     scrub_local_paths,
+    share_models,
 )
 
 ASSETS = Path(__file__).parent / "assets" / "model_ckpts"
@@ -542,6 +543,18 @@ def test_share_no_preview(server, model):
     assert result.exit_code == 0, result.output
     assert len(server.uploads) == 1
     assert server.previews == []
+
+
+def test_share_from_python_leaves_out_the_preview(server, model):
+    """It uploads without asking, so an image of the data must be asked for."""
+    lines = []
+    share_models([model], echo=lines.append)
+    assert len(server.uploads) == 1
+    assert server.previews == []
+    assert not any("preview" in line for line in lines)
+
+    share_models([model], preview=True, echo=lines.append)
+    assert len(server.previews) == 1
 
 
 def test_share_failed_preview_is_a_warning(server, model):

@@ -629,7 +629,7 @@ def share_models(
     model_dirs: Sequence[Union[str, Path]],
     *,
     name: Optional[str] = None,
-    preview: bool = True,
+    preview: bool = False,
     dry_run: bool = False,
     confirm: Optional[Callable[[], bool]] = None,
     echo: Callable[[str], Any] = print,
@@ -642,8 +642,9 @@ def share_models(
         model_dirs: Trained model folders, or their safetensors exports.
         name: A name for the upload, shown as ``<github login>/<name>``.
         preview: Also upload the preview each model folder may have: an image from
-            the training data. Not that of a model trained with
-            ``trainer_config.save_preview`` off.
+            the training data. Default: no, as nothing is asked here (the command
+            does ask, and includes it unless given ``--no-preview``). Never that of
+            a model trained with ``trainer_config.save_preview`` off.
         dry_run: List the files and stop. Needs no login.
         confirm: Called once the files are listed. Nothing is uploaded if it returns
             ``False``. Default: upload without asking.
