@@ -5587,7 +5587,22 @@ def system():
         "present. Only enable for trusted model directories."
     ),
 )
-def info(path, allow_pickle):
+@click.option(
+    "--allow_remote_pickle",
+    is_flag=True,
+    default=False,
+    help=(
+        "Also fetch .ckpt checkpoints from a remote source, as for "
+        "`sleap-nn predict`. Nothing in them is run to show the model."
+    ),
+)
+@click.option(
+    "--refresh_models",
+    is_flag=True,
+    default=False,
+    help="Download a remote source again instead of using the cached copy.",
+)
+def info(path, allow_pickle, allow_remote_pickle, refresh_models):
     """Display model configuration and evaluation metrics.
 
     PATH can be a trained model directory, a training config YAML file, or a
@@ -5606,7 +5621,10 @@ def info(path, allow_pickle):
     from sleap_nn.model_info import print_model_info
 
     # A remote source may hold several models: show each.
-    for model_path in _resolve_remote_model_paths([path]):
+    model_paths = _resolve_remote_model_paths(
+        [path], allow_pickle=allow_remote_pickle, refresh=refresh_models
+    )
+    for model_path in model_paths:
         print_model_info(model_path, allow_pickle=allow_pickle)
 
 

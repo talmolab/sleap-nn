@@ -160,8 +160,8 @@ uvx sleap-nn predict -i video.mp4 -m "https://example.com/mouse_models.zip#model
 ```
 
 Append `#sha256=<hex>` to an archive URL to pin its checksum (join options with
-`&`: `#sha256=<hex>&models=detector,pose_fast`). The cache is
-`~/.sleap/models`. Set `SLEAP_NN_MODEL_CACHE` to move it, or `SLEAP_HOME` to
+`&`: `#sha256=<hex>&models=detector,pose_fast`). A cached copy with a file changed
+since it was downloaded fails the pin too. The cache is `~/.sleap/models`. Set `SLEAP_NN_MODEL_CACHE` to move it, or `SLEAP_HOME` to
 move the whole per-user SLEAP folder (the cache is then `$SLEAP_HOME/models`).
 `sleap-nn info` accepts the same URLs.
 
@@ -860,7 +860,7 @@ sleap-nn detect-boxes -i jrdb_train.slp -m models/person --tile_width 640
 Inspect a trained model directory or training config file. Shows model architecture, data settings, training configuration, training results, evaluation metrics, and files.
 
 ```bash
-sleap-nn info PATH [--allow-pickle]
+sleap-nn info PATH [--allow-pickle] [--allow_remote_pickle] [--refresh_models]
 ```
 
 `PATH` can be either:
@@ -873,6 +873,8 @@ sleap-nn info PATH [--allow-pickle]
 | Option | Description | Values | Default |
 |--------|-------------|--------|---------|
 | `--allow-pickle` | Allow unpickling legacy `metrics.*.npz` files when no pure-JSON `metrics.*.json` sibling exists (only use on trusted checkpoints) | Flag | `false` |
+| `--allow_remote_pickle` | For a [URL](#models-from-a-url): also fetch `.ckpt` checkpoints. Nothing in them is run to show the model | Flag | `false` |
+| `--refresh_models` | For a [URL](#models-from-a-url): download it again instead of using the cached copy | Flag | `false` |
 
 ### Output Sections
 

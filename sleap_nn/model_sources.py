@@ -25,21 +25,30 @@ models with ``sleap-nn export <model dir> --format safetensors``.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
+import lzma
 import os
 import shutil
 import tarfile
 import time
 import uuid
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import unquote, urlparse, urlunparse
 
 from loguru import logger
 
-from sleap_nn.checkpoints import CKPT_FILENAME, SAFETENSORS_FILENAME
+from sleap_nn.checkpoints import (
+    CKPT_FILENAME,
+    SAFETENSORS_FILENAME,
+    has_weights_file,
+    resolve_weights_file,
+)
+from sleap_nn.config.utils import BACKBONE_CONFIG_FILENAME, load_saved_config
 
 #: URL schemes fetched through ``sleap_io.download``.
 REMOTE_SCHEMES = frozenset({"http", "https", "s3", "gs", "gcs", "az", "abfs"})
@@ -79,6 +88,23 @@ _SOURCE_RECORD = "source.json"
 
 #: Subdirectory of a cache entry holding the fetched files.
 _CONTENT_DIR = "content"
+
+#: What an archive that cannot be read raises.
+_DAMAGED_ARCHIVE_ERRORS = (
+    zipfile.BadZipFile,
+    tarfile.TarError,
+    gzip.BadGzipFile,
+    lzma.LZMAError,
+    zlib.error,
+    EOFError,
+)
+
+#: The end of an error message about a source that is something else.
+_SOURCES_HINT = (
+    "Pass an archive of one or more model directories, a URL ending in '/' (or "
+    f"pointing at '{SAFETENSORS_FILENAME}' / 'training_config.yaml') for a model "
+    "directory served as plain files, or an 'hf://<org>/<repo>' source."
+)
 
 
 class RemoteModelError(ValueError):
@@ -303,12 +329,7 @@ def _extract_archive(
                     budget -= _copy_capped(src, dest / target, budget, source)
         return skipped
 
-    raise RemoteModelError(
-        f"'{source}' is not a zip or tar archive. Pass an archive of one or more "
-        "model directories, a URL ending in '/' (or pointing at "
-        f"'{SAFETENSORS_FILENAME}' / 'training_config.yaml') for a model "
-        "directory served as plain files, or an 'hf://<org>/<repo>' source."
-    )
+    raise RemoteModelError(f"'{source}' is not a zip or tar archive. {_SOURCES_HINT}")
 
 
 def _download(url: str, dest: Path, headers: Optional[Dict[str, str]], progress: bool):
@@ -316,9 +337,43 @@ def _download(url: str, dest: Path, headers: Optional[Dict[str, str]], progress:
     import sleap_io as sio
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    return sio.download(
-        url, dest, headers=headers, overwrite=True, progress=progress, retries=3
-    )
+    try:
+        return sio.download(
+            url, dest, headers=headers, overwrite=True, progress=progress, retries=3
+        )
+    except ImportError as e:  # A cloud scheme: the message says what to install.
+        raise RemoteModelError(f"Could not download '{redact_url(url)}': {e}") from e
+
+
+def _check_config_file(path: Path, source: str) -> None:
+    """Raise unless ``path`` is a training config, and not e.g. a web page."""
+    try:
+        valid = bool(load_saved_config(path))
+        problem = "it is empty"
+    except Exception as e:  # noqa: BLE001 - whatever is wrong with it.
+        valid, problem = False, " ".join(str(e).split())[:200]
+    if not valid:
+        raise RemoteModelError(
+            f"The {path.name} from '{source}' is not a training config: {problem}. "
+            "The server may have sent a web page instead of the file (as a GitHub "
+            f"'blob' link does; use the 'raw' link). {_SOURCES_HINT}"
+        )
+
+
+def _check_safetensors_file(path: Path, source: str) -> None:
+    """Raise unless ``path`` starts like a safetensors file (header only)."""
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        # 8 bytes: the length of the JSON header that follows.
+        header = int.from_bytes(f.read(8), "little")
+        valid = 2 <= header <= size - 8 and f.read(1) == b"{"
+    if not valid:
+        raise RemoteModelError(
+            f"The {path.name} from '{source}' is not a safetensors file. The server "
+            "may have sent a web page instead of the file (as a GitHub 'blob' link "
+            "does; use the 'raw' link), or it is a Git LFS pointer or incomplete. "
+            f"{_SOURCES_HINT}"
+        )
 
 
 def _sibling_url(url: str, filename: str) -> str:
@@ -368,6 +423,8 @@ def _fetch_directory(
         raise RemoteModelError(
             f"No training_config.yaml next to '{source}': {e}"
         ) from e
+    # Before the (large) weights are fetched from what may not be a model.
+    _check_config_file(content / "training_config.yaml", source)
 
     candidates = [SAFETENSORS_FILENAME] + ([CKPT_FILENAME] if allow_pickle else [])
     for name in candidates:
@@ -377,17 +434,16 @@ def _fetch_directory(
         except sio.RemoteIOError:
             continue
 
+    backbone_config = content / BACKBONE_CONFIG_FILENAME
     try:
-        from sleap_nn.config.utils import BACKBONE_CONFIG_FILENAME
-
         _download(
-            _sibling_url(url, BACKBONE_CONFIG_FILENAME),
-            content / BACKBONE_CONFIG_FILENAME,
-            headers,
-            False,
+            _sibling_url(url, BACKBONE_CONFIG_FILENAME), backbone_config, headers, False
         )
+        json.loads(backbone_config.read_bytes())
     except sio.RemoteIOError:
         pass
+    except ValueError:  # A web page saying that there is no such file.
+        backbone_config.unlink()
 
 
 def _fetch_hf(source: str, content: Path, *, allow_pickle: bool) -> None:
@@ -412,12 +468,20 @@ def _fetch_hf(source: str, content: Path, *, allow_pickle: bool) -> None:
     prefix = "/".join(parts[2:])
     exts = sorted(_allowed_extensions(allow_pickle))
     patterns = [f"{prefix}/*{ext}" if prefix else f"*{ext}" for ext in exts]
-    snapshot_download(
-        repo_id=repo_id,
-        revision=revision or None,
-        allow_patterns=patterns,
-        local_dir=content,
-    )
+    try:
+        snapshot_download(
+            repo_id=repo_id,
+            revision=revision or None,
+            allow_patterns=patterns,
+            local_dir=content,
+        )
+    except Exception as e:  # noqa: BLE001 - the Hub client's many errors.
+        raise RemoteModelError(
+            f"Could not fetch '{source}' from the Hugging Face Hub: {e}\n"
+            "Check the repository name and revision, that you are online, and, if "
+            "the repository is private or gated, that your account has access to it "
+            "and you are logged in (`hf auth login`)."
+        ) from e
     # The Hub client keeps its own bookkeeping next to the files.
     shutil.rmtree(content / ".cache", ignore_errors=True)
 
@@ -443,15 +507,35 @@ def _find_model_dirs(content: Path) -> List[Path]:
 def _check_model_dir(
     model_dir: Path, *, allow_pickle: bool, skipped: Sequence[str], source: str
 ) -> None:
-    """Raise if ``model_dir`` has no weights loadable under the pickle policy."""
-    if (model_dir / SAFETENSORS_FILENAME).is_file():
+    """Raise unless the loader can open ``model_dir`` under the pickle policy.
+
+    What counts is the file the loader opens: the one ``resolve_weights_file``
+    picks or, without weights, the graph of a directory that is itself an export
+    (as ``cli._is_export_dir``). A graph anywhere else in it, such as
+    ``<model>/exported/model.onnx``, does not keep the loader from ``best.ckpt``.
+    """
+    config = model_dir / "training_config.yaml"
+    if config.is_file():
+        _check_config_file(config, source)
+    if has_weights_file(model_dir):
+        weights = resolve_weights_file(model_dir)
+        if weights.name == SAFETENSORS_FILENAME:
+            _check_safetensors_file(weights, source)
+            return
+        if allow_pickle:
+            return
+    elif (model_dir / "export_metadata.json").is_file() and (
+        model_dir / "model.onnx"
+    ).is_file():
         return
-    if any(model_dir.rglob("*.onnx")):
-        return
-    has_ckpt = any(model_dir.glob("*.ckpt"))
-    if has_ckpt and allow_pickle:
-        return
+
     name = model_dir.name
+    has_ckpt = any(model_dir.glob("*.ckpt"))
+    if allow_pickle:
+        raise RemoteModelError(
+            f"The model '{name}' from '{source}' has no {SAFETENSORS_FILENAME}, "
+            f"{CKPT_FILENAME} or ONNX export to load."
+        )
     if has_ckpt or any(s.lower().endswith(".ckpt") for s in skipped):
         raise RemoteModelError(
             f"The model '{name}' from '{source}' only has a .ckpt checkpoint. A "
@@ -466,6 +550,76 @@ def _check_model_dir(
         "pickle-free copy (`sleap-nn export <model dir> --format safetensors`), "
         "or pass --allow_remote_pickle if you trust the source."
     )
+
+
+def _read_record(record_path: Path, source: str) -> Dict[str, Any]:
+    """Return the record of a cache entry."""
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError("not a JSON object")
+    except (OSError, ValueError) as e:
+        raise RemoteModelError(
+            f"The record of the cached copy of '{source}' is damaged ({record_path}: "
+            f"{e}). Pass --refresh_models to fetch it again."
+        ) from e
+    return record
+
+
+def _remove_entry(entry: Path, source: str) -> None:
+    """Remove a cache entry, or raise and leave it whole if it is in use."""
+    trash = entry.with_name(f"{entry.name}.tmp-{uuid.uuid4().hex[:8]}")
+    try:
+        # Windows refuses this while a file in it is open, before anything is lost.
+        entry.rename(trash)
+    except OSError as e:
+        raise RemoteModelError(
+            f"Could not remove the cached copy of '{source}' ({entry}): {e}. Another "
+            "process may be using it: close other sleap-nn runs and try again."
+        ) from e
+    shutil.rmtree(trash, ignore_errors=True)
+
+
+def _file_hashes(content: Path) -> Dict[str, str]:
+    """Return the SHA-256 of every file under ``content``: relative path -> hex."""
+    return {
+        path.relative_to(content).as_posix(): _sha256_file(path)
+        for path in sorted(content.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _check_cached_files(
+    model_dir: Path, content: Path, hashes: Dict[str, str], source: str
+) -> None:
+    """Raise if a model's files are not the ones its pinned archive held.
+
+    ``hashes`` is the record made when the archive was extracted. A file that was
+    added counts too, if the loader could pick it up.
+    """
+    prefix = model_dir.relative_to(content)
+    loadable = SAFE_EXTENSIONS | PICKLE_EXTENSIONS | {".trt", ".h5"}
+    expected = {
+        p: h
+        for p, h in hashes.items()
+        if PurePosixPath(p).is_relative_to(prefix.as_posix())
+    }
+    found = {
+        p.relative_to(content).as_posix()
+        for p in model_dir.rglob("*")
+        if p.is_file() and p.suffix.lower() in loadable
+    }
+    changed = found - set(expected)
+    for name, digest in expected.items():
+        path = content / name
+        if not path.is_file() or _sha256_file(path) != digest:
+            changed.add(name)
+    if changed:
+        raise RemoteModelError(
+            f"The cached copy of '{source}' was changed after it was downloaded "
+            f"({', '.join(sorted(changed))}), so it does not match the sha256 pin. "
+            "Pass --refresh_models to fetch it again."
+        )
 
 
 def resolve_model_source(
@@ -530,17 +684,26 @@ def resolve_model_source(
     record_path = entry / _SOURCE_RECORD
 
     if refresh and entry.exists():
-        shutil.rmtree(entry)
-    elif allow_pickle and record_path.is_file():
-        # An entry fetched without checkpoints has none to offer: fetch again.
-        cached = json.loads(record_path.read_text(encoding="utf-8"))
+        _remove_entry(entry, shown)
+    elif record_path.is_file():
+        cached = _read_record(record_path, shown)
         left_out = [s for s in cached.get("skipped", []) if s.lower().endswith(".ckpt")]
-        if left_out and not cached.get("allow_pickle"):
-            shutil.rmtree(entry)
+        if allow_pickle and left_out and not cached.get("allow_pickle"):
+            # Fetched without checkpoints, it has none to offer: fetch again.
+            _remove_entry(entry, shown)
+        elif (
+            pin is not None
+            and cached.get("sha256") == pin
+            and not isinstance(cached.get("files"), dict)
+        ):
+            # From a version that did not record what a pin is checked against.
+            _remove_entry(entry, shown)
 
     skipped: List[str] = []
+    hashes: Optional[Dict[str, str]] = None
     if record_path.is_file():
-        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record = _read_record(record_path, shown)
+        hashes = record.get("files")
         skipped = list(record.get("skipped", []))
         if pin is not None and record.get("sha256") != pin:
             raise RemoteModelError(
@@ -550,12 +713,11 @@ def resolve_model_source(
         logger.info(f"Using cached model(s) for {shown}: {entry}")
     else:
         logger.info(f"Fetching model(s) from {shown}")
-        root.mkdir(parents=True, exist_ok=True)
         staging = root / f"{key}.tmp-{uuid.uuid4().hex[:8]}"
         content = staging / _CONTENT_DIR
-        content.mkdir(parents=True)
         digest: Optional[str] = None
         try:
+            content.mkdir(parents=True)
             if is_hf:
                 _fetch_hf(url, content, allow_pickle=allow_pickle)
             elif is_dir_url:
@@ -578,13 +740,25 @@ def resolve_model_source(
                         f"Checksum mismatch for '{shown}': expected sha256 {pin}, "
                         f"got {digest}. The file changed or the download is corrupt."
                     )
-                skipped = _extract_archive(
-                    archive,
-                    content,
-                    allowed=_allowed_extensions(allow_pickle),
-                    max_bytes=max_bytes,
-                    source=shown,
-                )
+                try:
+                    skipped = _extract_archive(
+                        archive,
+                        content,
+                        allowed=_allowed_extensions(allow_pickle),
+                        max_bytes=max_bytes,
+                        source=shown,
+                    )
+                except _DAMAGED_ARCHIVE_ERRORS as e:
+                    raise RemoteModelError(
+                        f"The archive '{shown}' is damaged or incomplete: {e}. Try "
+                        "again; if that does not help, it has to be made again."
+                    ) from e
+                except RuntimeError as e:  # Encrypted, or an unknown compression.
+                    raise RemoteModelError(
+                        f"Could not extract '{shown}': {e}. Archives with a password "
+                        "or an unusual compression are not supported: use a plain "
+                        ".zip or .tar.gz."
+                    ) from e
                 shutil.rmtree(archive.parent, ignore_errors=True)
 
             model_dirs = _find_model_dirs(content)
@@ -605,6 +779,7 @@ def resolve_model_source(
                 "allow_pickle": bool(allow_pickle),
                 "models": [d.relative_to(content).as_posix() for d in model_dirs],
                 "skipped": skipped,
+                "files": _file_hashes(content) if digest else {},
             }
             (staging / _SOURCE_RECORD).write_text(
                 json.dumps(record, indent=2) + "\n", encoding="utf-8"
@@ -615,6 +790,12 @@ def resolve_model_source(
                 # Another process finished the same source first: use its copy.
                 if not record_path.is_file():
                     raise
+        except OSError as e:
+            raise RemoteModelError(
+                f"Could not store the model(s) from '{shown}' in the cache ({root}): "
+                f"{e}. Check that the folder is writable and the disk is not full; "
+                f"${CACHE_ENV_VAR} moves it."
+            ) from e
         finally:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
@@ -630,6 +811,8 @@ def resolve_model_source(
     # Re-checked on every use: an entry fetched with allow_pickle=True must not
     # hand a pickle to a later run that did not ask for one.
     for d in chosen:
+        if pin is not None and hashes is not None:
+            _check_cached_files(d, content, hashes, shown)
         _check_model_dir(d, allow_pickle=allow_pickle, skipped=skipped, source=shown)
     if select is None and len(model_dirs) > 1:
         names = ", ".join(d.name for d in model_dirs)
