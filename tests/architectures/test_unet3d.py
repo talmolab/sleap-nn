@@ -59,9 +59,7 @@ def test_filters_rate_off_eight_builds_and_runs(rate, channels):
 def test_rate_two_norms_unchanged():
     """filters_rate 2 (every model trained so far) keeps 8 groups in every norm."""
     net = UNet3D(15, 15)
-    assert all(
-        m.num_groups == 8 for m in net.modules() if isinstance(m, nn.GroupNorm)
-    )
+    assert all(m.num_groups == 8 for m in net.modules() if isinstance(m, nn.GroupNorm))
 
 
 def test_study_state_dict_loads_and_matches():
