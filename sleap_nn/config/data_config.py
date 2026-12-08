@@ -1621,7 +1621,9 @@ def check_spatial_crop_options(config: Any) -> None:
             leaf = OmegaConf.select(bb_cfg, bb_name, default=None)
             if leaf is not None:
                 active_bb = bb_name
-                channels = int(OmegaConf.select(leaf, "prompt_channels", default=0) or 0)
+                channels = int(
+                    OmegaConf.select(leaf, "prompt_channels", default=0) or 0
+                )
                 break
     if spec is not None and channels != spec.channels:
         raise ValueError(

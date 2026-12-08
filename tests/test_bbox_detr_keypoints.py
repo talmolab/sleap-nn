@@ -741,7 +741,8 @@ def test_box_distillation_refuses_box_only_teacher_for_keypoint_student(monkeypa
     monkeypatch.setattr(distillation, "load_teacher_model", lambda _p: (teacher, t_cfg))
     with pytest.raises(ValueError, match="keypoint bbox_detr teacher"):
         _attach_box_distillation(
-            Student(), lambda key, default=None: "dummy" if key == "teacher" else default
+            Student(),
+            lambda key, default=None: "dummy" if key == "teacher" else default,
         )
 
 

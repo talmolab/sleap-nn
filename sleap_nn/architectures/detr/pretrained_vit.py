@@ -108,6 +108,8 @@ class PretrainedDetrBackbone(PretrainedBackbone):
         stride: Output grid stride (typically 16).
     """
 
+    hierarchical_tokens = True
+
     def __init__(self, *args, mode: str = "tokens", **kwargs):
         """Build the encoder and its taps (see :class:`PretrainedBackbone`)."""
         if mode not in ("auto", "tokens"):
@@ -133,7 +135,14 @@ class PretrainedDetrBackbone(PretrainedBackbone):
             self.stride = int(token_stride_req or 16)
             self.out_channels = int(self.vit_decoder_channels or 256)
             self.num_taps = len(sel_idx)
-            self.detr_tap_projs = build_hierarchical_tap_projs(sel_ch, self.out_channels)
+            self.detr_tap_projs = build_hierarchical_tap_projs(
+                sel_ch, self.out_channels
+            )
+            self._exclude_unreached_params(
+                lambda x: [
+                    self._select_pyramid(self._stage_maps(x))[i] for i in sel_idx
+                ]
+            )
             logger.info(
                 f"Hierarchical bbox_detr backbone '{self.model_name}': tapping "
                 f"strides {sel_strides} (channels {sel_ch}) -> {self.num_taps}x"
@@ -176,7 +185,30 @@ class PretrainedDetrBackbone(PretrainedBackbone):
         encoder_lr_scale: Optional[float] = None,
         layer_decay: Optional[float] = None,
     ) -> Optional[List[Dict]]:
-        """Optimizer groups with RF-DETR's layer-wise learning-rate decay."""
+        """Optimizer groups with RF-DETR's layer-wise learning-rate decay.
+
+        Plain ViTs: depths follow :func:`~sleap_nn.architectures.pretrained.
+        encoder_param_depths` (embeddings and tokens 0, block ``k`` ``k + 1``),
+        with RF-DETR's count ``D = max(layers) + 1``: the final norm and any tap
+        norm outside the encoder are depth ``D + 1`` (undecayed). See
+        :func:`~sleap_nn.architectures.detr.backbones.rfdetr_layer_decay_groups`.
+
+        Hierarchical encoders: one group of the encoder's parameters, without
+        layer decay. The freshly initialized tap projections are left out, so they
+        train at the model's base learning rate.
+
+        Args:
+            base_lr: The backbone's learning rate before layer decay.
+            encoder_lr_scale: Multiplies ``base_lr``; ``None`` keeps the config's
+                ``encoder_lr_scale``.
+            layer_decay: The per-layer decay; ``None`` keeps the config's
+                ``layer_decay`` (``None`` or 0: no decay).
+
+        Returns:
+            ``{"params", "lr", "name"}`` groups of trainable parameters. Plain ViTs:
+            ``None`` when every parameter trains at ``base_lr``. Hierarchical: an
+            empty list when the encoder is frozen.
+        """
         scale = self.encoder_lr_scale if encoder_lr_scale is None else encoder_lr_scale
         decay = self.layer_decay if layer_decay is None else layer_decay
         if not self.isotropic:
@@ -186,23 +218,9 @@ class PretrainedDetrBackbone(PretrainedBackbone):
                     "is hierarchical, so encoder_lr_scale is used without layer decay."
                 )
             enc_params = [p for p in self.enc.parameters() if p.requires_grad]
-            proj_params = [
-                p
-                for n, p in self.named_parameters()
-                if p.requires_grad and not n.startswith("enc.")
-            ]
-            if scale == 1.0:
-                return None
-            groups: List[Dict] = []
-            if enc_params:
-                groups.append(
-                    {"params": enc_params, "lr": base_lr * scale, "name": "encoder"}
-                )
-            if proj_params:
-                groups.append(
-                    {"params": proj_params, "lr": base_lr, "name": "tap_projs"}
-                )
-            return groups or None
+            if not enc_params:
+                return []
+            return [{"params": enc_params, "lr": base_lr * scale, "name": "encoder"}]
 
         num_layers = max(self.layers) + 1
         enc = [(n, p) for n, p in self.enc.named_parameters() if p.requires_grad]

@@ -68,6 +68,8 @@ from loguru import logger
 from omegaconf import DictConfig, OmegaConf
 from torch import nn
 
+from sleap_nn.data.detr_augmentation import drop_points_outside
+
 # Batch key of the student's crop window rendered at the teacher's resolution
 # (``teacher_crop_size``), emitted by the warp data path
 # (`WarpCenteredInstanceDataset`). Without it the student's crop is resampled by
@@ -857,21 +859,17 @@ class BoxDistiller(Distiller):
             keep2 = (c >= 0) & (b[:, 2] - b[:, 0] >= 1) & (b[:, 3] - b[:, 1] >= 1)
             b_kept, c_kept = b[keep2], c[keep2]
             if self.student_num_keypoints > 0 and points is not None:
-                pts_t = points[idx].float()[keep][keep2] * pt_scale
+                # Off-frame points become "not visible" targets, as in the dataset.
+                pts_t = drop_points_outside(
+                    points[idx].float()[keep][keep2] * pt_scale, (h, w)
+                )
                 n = b_kept.shape[0]
                 s_pts = b_kept.new_full(
                     (n, self.student_num_keypoints, 2), float("nan")
                 )
                 s_wts = b_kept.new_zeros((n, self.student_num_keypoints))
                 for s_i, t_i in zip(self.kpt_student_idx, self.kpt_teacher_idx):
-                    p_i = pts_t[:, t_i, :]
-                    valid_p = torch.isfinite(p_i).all(dim=-1)
-                    p_clamped = torch.stack(
-                        [p_i[:, 0].clamp(0, w), p_i[:, 1].clamp(0, h)], dim=-1
-                    )
-                    s_pts[:, s_i, :] = torch.where(
-                        valid_p[:, None], p_clamped, s_pts[:, s_i, :]
-                    )
+                    s_pts[:, s_i, :] = pts_t[:, t_i, :]
                     s_wts[:, s_i] = 1.0
                 out.append((b_kept, c_kept, s_pts, s_wts))
             else:
@@ -1023,11 +1021,15 @@ def _attach_box_distillation(student: nn.Module, get) -> BoxDistiller:
             f"({list(BOX_DISTILLATION_MODEL_TYPES)}), not {t_type!r}."
         )
     t_heads = teacher_cfg.model_config.head_configs
-    s_num_kpts = int(getattr(getattr(student.model, "detr", None), "num_keypoints", 0) or 0)
+    s_num_kpts = int(
+        getattr(getattr(student.model, "detr", None), "num_keypoints", 0) or 0
+    )
     kpt_s_idx: List[int] = []
     kpt_t_idx: List[int] = []
     if s_num_kpts > 0:
-        t_num_kpts = int(getattr(getattr(teacher, "detr", None), "num_keypoints", 0) or 0)
+        t_num_kpts = int(
+            getattr(getattr(teacher, "detr", None), "num_keypoints", 0) or 0
+        )
         if t_type != "bbox_detr" or t_num_kpts <= 0:
             raise ValueError(
                 "Box distillation for a keypoint bbox_detr student requires a "

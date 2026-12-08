@@ -250,7 +250,11 @@ class UNet(FreezableEncoderMixin, nn.Module):
                 for idx in sorted(enc0.intermediate_features.keys(), reverse=True)
             ]
             if self.stem_blocks > 0:
-                skip_ch.append(int(enc0.in_channels))
+                # The stem's last conv block (its final entry is a bare pool).
+                skip_ch.append(int(self.stem.stem_stack[-2].filters))
+            # Only the skips the decoder reads: a projection for a finer one would
+            # never get a gradient (a DDP error).
+            skip_ch = skip_ch[: len(self.decoders[0].decoder_stack)]
             self.prompt_adapter = HierarchicalPromptAdapter(
                 in_channels=self.prompt_channels,
                 img_channels=self.in_channels,
@@ -289,9 +293,15 @@ class UNet(FreezableEncoderMixin, nn.Module):
             up_interpolate=config.up_interpolate,
             stacks=config.stacks,
             output_stride=config.output_stride,
-            prompt_channels=int(OmegaConf.select(config, "prompt_channels", default=0) or 0),
-            prompt_sigma=float(OmegaConf.select(config, "prompt_sigma", default=16.0) or 16.0),
-            prompt_vis_power=float(OmegaConf.select(config, "prompt_vis_power", default=1.0) or 1.0),
+            prompt_channels=int(
+                OmegaConf.select(config, "prompt_channels", default=0) or 0
+            ),
+            prompt_sigma=float(
+                OmegaConf.select(config, "prompt_sigma", default=16.0) or 16.0
+            ),
+            prompt_vis_power=float(
+                OmegaConf.select(config, "prompt_vis_power", default=1.0) or 1.0
+            ),
         )
 
     @property
@@ -348,10 +358,12 @@ class UNet(FreezableEncoderMixin, nn.Module):
                 features.append(stem_output)
 
             if self.prompt_adapter is not None and i == 0:
+                n_skips = len(self.prompt_adapter.pyramid_projs) - 1
                 fused = self.prompt_adapter.add_to_pyramid(
-                    [middle_output] + list(features), prompt
+                    [middle_output] + list(features[:n_skips]), prompt
                 )
-                middle_output, features = fused[0], fused[1:]
+                middle_output = fused[0]
+                features = fused[1:] + list(features[n_skips:])
 
             output = decoder(middle_output, features)
             output["middle_output"] = middle_output

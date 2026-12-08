@@ -8,16 +8,17 @@ from omegaconf import OmegaConf
 
 from sleap_nn.architectures.detr import (
     DETR_BACKBONES,
-    PretrainedDetrBackbone,
     UNetDetrBackbone,
-    build_detr_backbone,
 )
 from sleap_nn.architectures.model import Model
 from sleap_nn.architectures.prompt_adapter import HierarchicalPromptAdapter
 from sleap_nn.architectures.unet import UNet
 from sleap_nn.config.data_config import check_spatial_crop_options
 from sleap_nn.config.get_config import get_head_configs
-from sleap_nn.config.model_config import DetrKeypointsConfig, PretrainedConfig, UNetConfig
+from sleap_nn.config.model_config import (
+    DetrKeypointsConfig,
+    UNetConfig,
+)
 from sleap_nn.data.bboxes import SetTargetEncoder
 from sleap_nn.training.distillation import BoxDistiller, attach_distillation
 from sleap_nn.training.lightning_modules import BBoxDetrLightningModule
@@ -131,7 +132,9 @@ def test_unet_detr_backbone_and_4kp_box_distiller(tmp_path):
         )
         return bb, hc
 
-    t_bb, t_hc = _make_detr_cfg(["nose", "earL", "earR", "tailbase"], filters=16, dn=False)
+    t_bb, t_hc = _make_detr_cfg(
+        ["nose", "earL", "earR", "tailbase"], filters=16, dn=False
+    )
     torch.manual_seed(1)
     teacher_model = Model("unet", t_bb, t_hc.bbox_detr, "bbox_detr").eval()
     t_dir = tmp_path / "teacher"
@@ -147,12 +150,18 @@ def test_unet_detr_backbone_and_4kp_box_distiller(tmp_path):
     )
     OmegaConf.save(t_full_cfg, t_dir / "training_config.yaml")
     torch.save(
-        {"state_dict": {f"model.{k}": v for k, v in teacher_model.state_dict().items()}},
+        {
+            "state_dict": {
+                f"model.{k}": v for k, v in teacher_model.state_dict().items()
+            }
+        },
         t_dir / "best.ckpt",
     )
 
     # Student has reordered part names and dn_enabled=True!
-    s_bb, s_hc = _make_detr_cfg(["tailbase", "nose", "earR", "earL"], filters=12, dn=True)
+    s_bb, s_hc = _make_detr_cfg(
+        ["tailbase", "nose", "earR", "earL"], filters=12, dn=True
+    )
     student = BBoxDetrLightningModule(
         model_type="bbox_detr",
         backbone_type="unet",
@@ -183,7 +192,9 @@ def test_unet_detr_backbone_and_4kp_box_distiller(tmp_path):
         torch.tensor([[16.0, 16.0, 80.0, 80.0]]),
         torch.tensor([0]),
         (128, 128),
-        keypoints=torch.tensor([[[20.0, 20.0], [40.0, 30.0], [50.0, 40.0], [70.0, 70.0]]]),
+        keypoints=torch.tensor(
+            [[[20.0, 20.0], [40.0, 30.0], [50.0, 40.0], [70.0, 70.0]]]
+        ),
         keypoint_weights=torch.ones(1, 4),
     )
     b1 = enc(
@@ -216,3 +227,69 @@ def test_unet_detr_backbone_and_4kp_box_distiller(tmp_path):
         for p in student.model.detr.keypoint_embed.parameters()
     )
     assert distiller.projector.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("stem_stride,output_stride", [(None, 8), (2, 1), (2, 4)])
+def test_prompted_unet_trains_every_parameter(stem_stride, output_stride):
+    """With a stem, or skips finer than output_stride, no parameter is left unused.
+
+    A trainable parameter without a gradient fails DDP.
+    """
+    unet = UNet.from_config(
+        OmegaConf.structured(
+            UNetConfig(
+                in_channels=1,
+                filters=8,
+                filters_rate=1.5,
+                max_stride=16,
+                stem_stride=stem_stride,
+                output_stride=output_stride,
+                prompt_channels=2,
+            )
+        )
+    )
+    out = unet(torch.rand(1, 1, 64, 64), prompt=torch.rand(1, 2, 64, 64))
+    out["outputs"][-1].sum().backward()
+    assert [n for n, p in unet.named_parameters() if p.grad is None] == []
+
+
+def test_distilled_off_frame_keypoints_are_not_visible():
+    """A teacher keypoint off the frame teaches "not visible", as in the dataset."""
+
+    class Teacher(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.backbone = torch.nn.Identity()
+            self.backbone.max_stride = 32
+
+        def forward(self, x, return_backbone_outputs=False):
+            return {}, None
+
+    class Decoder:
+        def decode_keypoints(self, raw, img_hw):
+            points = [[10.0, 20.0], [70.0, 20.0], [30.0, -5.0], [float("nan")] * 2]
+            return (
+                torch.tensor([[[4.0, 4.0, 60.0, 60.0]]]),
+                torch.ones(1, 1),
+                torch.zeros(1, 1),
+                torch.tensor([[points]]),
+                torch.ones(1, 1, 4),
+            )
+
+    distiller = BoxDistiller(
+        Teacher(),
+        teacher_type="bbox_detr",
+        teacher_decoder=Decoder(),
+        class_map=[0],
+        target_encoder=SetTargetEncoder(),
+        student_num_keypoints=4,
+        kpt_student_idx=[0, 1, 2, 3],
+        kpt_teacher_idx=[0, 1, 2, 3],
+    )
+    detections, _ = distiller.run_box_teacher(torch.rand(1, 3, 64, 64))
+    targets = distiller.pseudo_targets(detections, (64, 64), torch.device("cpu"))
+    assert targets["set_keypoint_visible"].tolist() == [[[1.0, 0.0, 0.0, 0.0]]]
+    assert targets["set_keypoint_weights"].tolist() == [[[1.0] * 4]]
+    torch.testing.assert_close(
+        targets["set_keypoints"][0, 0, 0], torch.tensor([10.0, 20.0]) / 64
+    )

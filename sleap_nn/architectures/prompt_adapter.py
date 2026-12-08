@@ -1186,10 +1186,19 @@ class HierarchicalPromptAdapter(nn.Module):
         ph, pw = int(prompt.shape[-2]), int(prompt.shape[-1])
         if (ph, pw) == (th, tw):
             return prompt
-        if th > 0 and tw > 0 and ph >= th and pw >= tw and ph % th == 0 and pw % tw == 0:
+        if (
+            th > 0
+            and tw > 0
+            and ph >= th
+            and pw >= tw
+            and ph % th == 0
+            and pw % tw == 0
+        ):
             k = (ph // th, pw // tw)
             return F.avg_pool2d(prompt, kernel_size=k, stride=k)
-        return F.interpolate(prompt, size=(th, tw), mode="bilinear", align_corners=False)
+        return F.interpolate(
+            prompt, size=(th, tw), mode="bilinear", align_corners=False
+        )
 
     def add_to_input(
         self, x: torch.Tensor, prompt: Optional[torch.Tensor] = None
@@ -1203,7 +1212,9 @@ class HierarchicalPromptAdapter(nn.Module):
             )
         p = _match_prompt_channels(prompt, self.in_channels)
         p = self._resize_prompt(p, (x.shape[-2], x.shape[-1]))
-        delta = self.input_proj(p.to(device=x.device, dtype=self.input_proj.weight.dtype))
+        delta = self.input_proj(
+            p.to(device=x.device, dtype=self.input_proj.weight.dtype)
+        )
         return x + delta.to(dtype=x.dtype)
 
     def add_to_pyramid(

@@ -258,6 +258,7 @@ def tiny_detr_model():
     from sleap_nn.architectures.detr import DETR_BACKBONES, TinyDetrBackbone
     from sleap_nn.architectures.model import Model
 
+    previous = DETR_BACKBONES["unet"]
     DETR_BACKBONES["unet"] = lambda cfg: TinyDetrBackbone(
         in_channels=cfg.in_channels, out_channels=16, stride=16
     )
@@ -286,7 +287,7 @@ def tiny_detr_model():
                 p.normal_(0, 0.1)
         yield model, hc
     finally:
-        del DETR_BACKBONES["unet"]
+        DETR_BACKBONES["unet"] = previous
 
 
 def test_bbox_detr_onnx_export(tiny_detr_model, tmp_path):

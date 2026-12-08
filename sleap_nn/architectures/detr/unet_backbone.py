@@ -110,7 +110,9 @@ class UNetDetrBackbone(FreezableEncoderMixin, nn.Module):
                 )
             self.middle_blocks.append(
                 SimpleConvBlock(
-                    in_channels=mid_filters if convs_per_block > 1 else last_block_filters,
+                    in_channels=(
+                        mid_filters if convs_per_block > 1 else last_block_filters
+                    ),
                     pool=False,
                     pool_before_convs=False,
                     pooling_stride=2,
@@ -178,10 +180,14 @@ class UNetDetrBackbone(FreezableEncoderMixin, nn.Module):
             in_channels=int(OmegaConf.select(config, "in_channels", default=3) or 3),
             kernel_size=int(OmegaConf.select(config, "kernel_size", default=3) or 3),
             filters=int(OmegaConf.select(config, "filters", default=32) or 32),
-            filters_rate=float(OmegaConf.select(config, "filters_rate", default=1.5) or 1.5),
+            filters_rate=float(
+                OmegaConf.select(config, "filters_rate", default=1.5) or 1.5
+            ),
             max_stride=int(OmegaConf.select(config, "max_stride", default=32) or 32),
             stem_stride=OmegaConf.select(config, "stem_stride", default=None),
-            convs_per_block=int(OmegaConf.select(config, "convs_per_block", default=2) or 2),
+            convs_per_block=int(
+                OmegaConf.select(config, "convs_per_block", default=2) or 2
+            ),
             middle_block=bool(OmegaConf.select(config, "middle_block", default=True)),
         )
 

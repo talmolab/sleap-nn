@@ -21,7 +21,7 @@ predicts keypoints in the same pass (see
 
 | | `bbox_centernet` / `bbox_ssd` | `bbox_detr` |
 |---|---|---|
-| Backbone | UNet / ConvNeXt / SwinT | pretrained plain ViT (DINOv3, or RF-DETR's windowed DINOv2) |
+| Backbone | UNet / ConvNeXt / SwinT | pretrained plain ViT (DINOv3, or RF-DETR's windowed DINOv2); also a `unet`, or a pretrained hierarchical encoder (ConvNeXt, Swin, ResNet) |
 | Output | dense maps, decoded + NMS | 100–300 boxes with scores, no NMS |
 | Touching animals | can merge | stay separate |
 | GPU memory (training) | 1–4 GB | ~4–8 GB for ViT-S at batch 4–8, more for ViT-B or large inputs |
@@ -541,8 +541,11 @@ Keypoint `bbox_detr` models export to ONNX and TensorRT (`pred_logits`,
 `sleap-nn predict` and `Predictor.from_export_dir` (including as stage 1 paired
 with a stage-2 pose export). Not supported yet: exporting a detector and
 top-down model pair as a single combined graph (export each stage separately),
-box distillation into a keypoint student (refused), and keypoints in the
-training gallery and epoch-end evaluation (which score boxes only). With more
+and keypoints in the training gallery and epoch-end evaluation (which score boxes
+only). [Box distillation](distillation.md#box-detectors-experimental) into a
+keypoint student needs a keypoint `bbox_detr` teacher; the two share keypoints by
+name, and a teacher keypoint that is missing or off the frame is taught as not
+visible. With more
 than one category, the epoch-end box metrics (and the checkpoint they select)
 still decode (query, category) pairs as for a box detector, so one query can
 count as two detections there, while prediction gives one detection per query;

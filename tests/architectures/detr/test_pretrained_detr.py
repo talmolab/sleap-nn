@@ -1,6 +1,6 @@
-"""The ``pretrained`` (HF/timm plain ViT: DINOv3, DINOv2) ``bbox_detr`` backbone.
+"""The ``pretrained`` (HF/timm) ``bbox_detr`` backbone: plain ViTs and CNNs.
 
-Tiny random DINOv3 / DINOv2 configs are written to a temp directory and built with
+Tiny random DINOv3 / DINOv2 / ConvNeXtV2 / Swin configs are written to a temp directory and built with
 ``weights: false``, so nothing touches the network: tap shapes and indices, prefix
 tokens dropped, drop path, the frozen post-tap blocks, RF-DETR's layer-decay depths
 and weight-decay rule on these parameter names, a CPU training step of a tiny
@@ -51,7 +51,13 @@ TINY_DETR = dict(
 
 def _write_config(root: Path, kind: str, layers: int = 4) -> str:
     """Save a tiny random ViT config of ``kind`` and return its directory."""
-    from transformers import Dinov2Config, DINOv3ViTConfig, TimmWrapperConfig
+    from transformers import (
+        ConvNextV2Config,
+        Dinov2Config,
+        DINOv3ViTConfig,
+        SwinConfig,
+        TimmWrapperConfig,
+    )
 
     if kind == "dinov3":
         config = DINOv3ViTConfig(
@@ -71,6 +77,16 @@ def _write_config(root: Path, kind: str, layers: int = 4) -> str:
             mlp_ratio=2,
             patch_size=14,
             image_size=56,
+        )
+    elif kind == "convnextv2":
+        config = ConvNextV2Config(depths=[1] * 4, hidden_sizes=[8, 16, 24, 32])
+    elif kind == "swin":
+        config = SwinConfig(
+            embed_dim=12,
+            depths=[1] * 4,
+            num_heads=[1, 2, 3, 4],
+            window_size=4,
+            image_size=64,
         )
     else:  # timm DINOv3 (EVA blocks, RoPE, CLS + 4 register tokens)
         config = TimmWrapperConfig(
@@ -340,3 +356,58 @@ def test_m3_sample_config_round_trip(tmp_path):
     OmegaConf.save(cfg, out)
     again = verify_training_cfg(OmegaConf.load(out))
     assert OmegaConf.to_container(again) == OmegaConf.to_container(cfg)
+
+
+# ------------------------------------------------ hierarchical (CNN / Swin) encoders
+
+
+@pytest.mark.parametrize("kind", ["convnextv2", "swin"])
+def test_hierarchical_taps_and_gradients(tmp_path, kind):
+    """Strides 8-32 projected onto the stride-16 grid; nothing trainable is unused."""
+    from loguru import logger
+
+    messages = []
+    sink = logger.add(messages.append, level="WARNING")
+    try:
+        bb = build_detr_backbone(
+            "pretrained",
+            _cfg(
+                _write_config(tmp_path, kind), token_stride=16, vit_decoder_channels=24
+            ),
+        )
+    finally:
+        logger.remove(sink)
+    assert isinstance(bb, DetrBackbone)
+    # Both options size the taps, so neither is reported as ignored.
+    assert not any("ignored" in m for m in messages)
+    assert bb._detr_stage_strides == [8, 16, 32]
+    assert (bb.num_taps, bb.stride, bb.out_channels) == (3, 16, 24)
+    maps = bb(torch.rand(2, 3, 64, 96))
+    assert [tuple(m.shape) for m in maps] == [(2, 24, 4, 6)] * 3
+    sum(m.square().mean() for m in maps).backward()
+    # A trainable parameter without a gradient fails DDP.
+    dead = [n for n, p in bb.named_parameters() if p.requires_grad and p.grad is None]
+    assert dead == []
+    with pytest.raises(ValueError, match="multiples of 16"):
+        bb(torch.rand(1, 3, 64, 90))
+
+
+@pytest.mark.parametrize("freeze", [False, True])
+def test_hierarchical_lr_groups(tmp_path, freeze):
+    """The encoder gets the backbone LR; the fresh tap projections the base LR."""
+    module = _module(_training_cfg(_write_config(tmp_path, "convnextv2"), tmp_path))
+    bb = module.model.backbone
+    if freeze:
+        bb.freeze_encoder()
+    module.encoder_lr_scale = 0.1
+    groups = module._trainable_param_groups()
+    lr_of = {id(p): g["lr"] for g in groups for p in g["params"]}
+    assert sum(len(g["params"]) for g in groups) == len(lr_of)
+    assert set(lr_of) == {id(p) for p in module.parameters() if p.requires_grad}
+    for p in bb.detr_tap_projs.parameters():
+        assert lr_of[id(p)] == pytest.approx(module.lr)
+    encoder_lr = module.lr * 0.1 * module.lr_component_decay**2
+    trainable = [p for p in bb.enc.parameters() if p.requires_grad]
+    assert bool(trainable) != freeze
+    for p in trainable:
+        assert lr_of[id(p)] == pytest.approx(encoder_lr)

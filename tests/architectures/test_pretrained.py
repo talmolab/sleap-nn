@@ -107,6 +107,54 @@ def test_caseA_output_stride(output_stride):
     assert output_stride in bb.decoder_stride_to_filters
 
 
+@pytest.fixture
+def tiny_convnextv2(tmp_path):
+    """A tiny random ConvNeXtV2 config's directory."""
+    transformers.ConvNextV2Config(
+        depths=[1] * 4, hidden_sizes=[8, 16, 24, 32]
+    ).save_pretrained(tmp_path)
+    return str(tmp_path)
+
+
+@pytest.mark.parametrize("output_stride", [2, 8])
+def test_caseA_spatial_prompts(tiny_convnextv2, output_stride):
+    """A CNN's prompt adapter: identity at init, ``None`` == zeros, all of it trains.
+
+    At output stride 8 the decoder never reads the stride-4 map, so nothing may be
+    trainable for it: a parameter without a gradient fails DDP.
+    """
+    bb = PretrainedBackbone.from_config(
+        _caseA_cfg(
+            tiny_convnextv2,
+            output_stride=output_stride,
+            prompt_channels=2,
+            image_mean=[0.5] * 3,
+            image_std=[0.5] * 3,
+        )
+    ).eval()
+    x, prompt = torch.rand(1, 3, 64, 64), torch.rand(1, 2, 64, 64)
+
+    def run(p=None):
+        return bb(x, prompt=p)["outputs"][-1]
+
+    with torch.no_grad():
+        torch.testing.assert_close(run(), run(prompt))
+        for param in bb.prompt_adapter.parameters():
+            param.normal_(0, 0.1)
+        torch.testing.assert_close(run(), run(torch.zeros_like(prompt)))
+        assert not torch.allclose(run(), run(prompt))
+
+    run(prompt).square().mean().backward()
+    dead = [n for n, p in bb.named_parameters() if p.requires_grad and p.grad is None]
+    assert dead == []
+
+
+def test_tokens_mode_refuses_a_hierarchical_encoder(tiny_convnextv2):
+    """Only the ``bbox_detr`` subclass reads a CNN in ``mode="tokens"``."""
+    with pytest.raises(ValueError, match="hierarchical encoder"):
+        PretrainedBackbone.from_config(_caseA_cfg(tiny_convnextv2, mode="tokens"))
+
+
 def test_caseA_two_feature_maps_no_skip_block():
     """A 2-map pyramid (n_skips=1) with more decoder blocks than skips must not
     crash: the extra block(s) take the no-concat path. Regression for the
