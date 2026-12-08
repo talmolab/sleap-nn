@@ -28,7 +28,17 @@ import weakref
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Protocol, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterator,
+    List,
+    Optional,
+    Protocol,
+    Tuple,
+    Union,
+)
 
 import attrs
 import numpy as np
@@ -241,12 +251,17 @@ class _PinnedSlots:
 
     Args:
         device: The CUDA device the consumer uploads to.
+        wanted: Optional check of the first batch's frames: whether the consumer will
+            upload batches like it. If not, no slot is made.
     """
 
     MAX_SLOTS = 4
 
-    def __init__(self, device: Any) -> None:
+    def __init__(
+        self, device: Any, wanted: Optional[Callable[[np.ndarray], bool]] = None
+    ) -> None:
         self.device = device
+        self.wanted = wanted
         self._shape: Optional[Tuple[int, ...]] = None
         self._n_made = 0
         self._free: "queue.Queue" = queue.Queue()
@@ -542,7 +557,11 @@ class VideoProvider:
                     frames = slot = None
             if frames is None:
                 frames = np.stack([video[i] for i in chunk_inds], axis=0)
-                if k == 0 and _reads_into_buffers(video, frames):
+                if (
+                    k == 0
+                    and _reads_into_buffers(video, frames)
+                    and (slots.wanted is None or slots.wanted(frames))
+                ):
                     slots.open((self.batch_size, *frames.shape[1:]))
             yield (
                 Batch(
@@ -606,7 +625,9 @@ class VideoProvider:
         """
         return self._iterate()
 
-    def iter_pinned(self, device: Any) -> Iterator[Batch]:
+    def iter_pinned(
+        self, device: Any, wanted: Optional[Callable[[np.ndarray], bool]] = None
+    ) -> Iterator[Batch]:
         """Like iterating, but decode into pinned memory for uploads to ``device``.
 
         The frames are the same. ``Batch.images`` is a ``uint8`` numpy array in
@@ -621,8 +642,11 @@ class VideoProvider:
 
         Args:
             device: The CUDA device the batches will be uploaded to.
+            wanted: Optional check, given the first batch's frames (on the decoding
+                thread, before that batch is yielded): ``False`` if batches like it
+                will not be uploaded, and then no pinned memory is used.
         """
-        return self._iterate(_PinnedSlots(device))
+        return self._iterate(_PinnedSlots(device, wanted))
 
     def _read_items(
         self,
@@ -1663,7 +1687,9 @@ class MultiVideoProvider:
         """Yield each sub-provider's batches with its video offset applied."""
         return self._offset_batches(iter)
 
-    def iter_pinned(self, device: Any) -> Iterator[Batch]:
+    def iter_pinned(
+        self, device: Any, wanted: Optional[Callable[[np.ndarray], bool]] = None
+    ) -> Iterator[Batch]:
         """Like iterating, with each sub-provider's ``iter_pinned`` if it has one.
 
         See :meth:`VideoProvider.iter_pinned`.
@@ -1671,7 +1697,9 @@ class MultiVideoProvider:
 
         def batches(provider: Any) -> Iterator[Batch]:
             iter_pinned = getattr(provider, "iter_pinned", None)
-            return iter(provider) if iter_pinned is None else iter_pinned(device)
+            return (
+                iter(provider) if iter_pinned is None else iter_pinned(device, wanted)
+            )
 
         return self._offset_batches(batches)
 

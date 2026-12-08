@@ -18,7 +18,9 @@ import numpy as np
 import pytest
 import sleap_io as sio
 import torch
+from loguru import logger
 
+import sleap_nn.inference.predictor as predictor_mod
 import sleap_nn.inference.providers as providers_mod
 from sleap_nn.inference.outputs import Outputs
 from sleap_nn.inference.predictor import Predictor
@@ -398,6 +400,7 @@ def test_the_predictor_decodes_into_pinned_memory_while_it_uploads(
 ):
     """On with the upload unless switched off; the layer sees the same frames."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: available)
+    monkeypatch.setattr(predictor_mod, "_free_cuda_bytes", lambda device: 2**40)
     monkeypatch.setattr(Predictor, "_upload_images", lambda self, images: images)
     monkeypatch.setattr(Predictor, "_bulk_outputs_to_cpu", lambda self, out: out)
     predictor = Predictor(layer=_Layer(), batch_size=4, **kwargs)
@@ -409,6 +412,67 @@ def test_the_predictor_decodes_into_pinned_memory_while_it_uploads(
     expected_frames = [b.images for b in provider]
     for seen, frames in zip(predictor.layer.seen, expected_frames):
         np.testing.assert_array_equal(seen, frames)
+
+
+@pytest.mark.parametrize("prefetch", [True, False])
+@pytest.mark.parametrize("several", [False, True], ids=["one_video", "two_videos"])
+def test_no_pinned_memory_for_batches_too_large_to_upload(
+    pinned, monkeypatch, prefetch, several
+):
+    """The automatic upload's memory check turns the batches down: none is pinned.
+
+    Nothing is uploaded either, and the layer gets every frame.
+    """
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(predictor_mod, "_free_cuda_bytes", lambda device: 0)
+    monkeypatch.setattr(Predictor, "_bulk_outputs_to_cpu", lambda self, out: out)
+    moved = []
+    real_to = torch.Tensor.to
+    monkeypatch.setattr(
+        torch.Tensor,
+        "to",
+        lambda self, *a, **k: moved.append(a) or real_to(self, *a, **k),
+    )
+
+    def make():
+        def video():
+            return VideoProvider(
+                str(GRAY_VIDEO), batch_size=4, frames=list(range(26)), prefetch=prefetch
+            )
+
+        return MultiVideoProvider(providers=[video(), video()]) if several else video()
+
+    predictor = Predictor(layer=_Layer(), batch_size=4, device="cuda")
+    assert predictor._upload_device == "cuda"
+    messages = []
+    sink = logger.add(messages.append, format="{message}", level="INFO")
+    try:
+        predictor.predict(make(), make_labels=False)
+    finally:
+        logger.remove(sink)
+    assert pinned.buffers == [] and pinned.reads == [] and pinned.devices == []
+    assert moved == [] and predictor._pinned_upload_ring == []
+    assert sum("resized on the CPU" in m for m in messages) == 1
+    expected = [b.images for b in make()]
+    assert len(predictor.layer.seen) == len(expected)
+    for seen, frames in zip(predictor.layer.seen, expected):
+        np.testing.assert_array_equal(seen, frames)
+
+
+def test_the_consumer_is_asked_once_before_the_first_batch(pinned):
+    """``wanted`` gets the first batch's frames, before anyone else sees them."""
+    asked = []
+
+    def wanted(frames):
+        asked.append(np.array(frames))
+        return True
+
+    provider = VideoProvider(str(GRAY_VIDEO), batch_size=4, frames=list(range(12)))
+    for k, batch in enumerate(provider.iter_pinned("cuda", wanted)):
+        assert len(asked) == 1
+        if k == 0:
+            np.testing.assert_array_equal(asked[0], batch.images)
+    assert pinned.buffers != []
 
 
 def test_the_predictor_takes_any_provider(monkeypatch):

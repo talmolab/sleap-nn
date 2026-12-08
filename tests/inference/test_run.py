@@ -138,25 +138,60 @@ def test_predict_export_dir_branch():
 
 
 @pytest.mark.parametrize(
-    "given, expected", [({}, False), ("auto", False), (False, False), (True, True)]
+    "given, expected",
+    [({}, False), (None, False), ("auto", "auto"), (False, False), (True, True)],
 )
 def test_predict_export_dir_uploads_only_when_asked(given, expected):
-    """An exported model folder gets ``upload_batches`` explicitly: off unless True."""
+    """An exported model folder: off when unset, else what was given, as given."""
     kwargs = {} if given == {} else {"upload_batches": given, "pinned_decode": False}
     with patch(
         "sleap_nn.inference.predictor.Predictor.from_export_dir",
         return_value=_mock_predictor(),
     ) as mock_export:
         predict("video.mp4", export_dir="/exp", device="cpu", **kwargs)
-    assert mock_export.call_args.kwargs["upload_batches"] is expected
+    got = mock_export.call_args.kwargs["upload_batches"]
+    assert got == expected and type(got) is type(expected)
     assert mock_export.call_args.kwargs["pinned_decode"] is (given == {})
+
+
+@pytest.mark.parametrize(
+    "upload_batches, expected",
+    [(None, False), ("auto", "auto"), (False, False), (True, True)],
+)
+def test_build_predictor_passes_upload_batches_to_an_export_dir(
+    upload_batches, expected
+):
+    """The hop on its own: what ``from_export_dir`` gets for each value."""
+    import inspect
+
+    from sleap_nn.inference.run import _build_predictor, _predict_defaults
+
+    defaults = _predict_defaults()
+    build = {
+        name: defaults.get(name)
+        for name in inspect.signature(_build_predictor).parameters
+    }
+    build.update(
+        model_paths=None,
+        export_dir="/exp",
+        device="cpu",
+        box_mode=None,
+        upload_batches=upload_batches,
+    )
+    with patch(
+        "sleap_nn.inference.predictor.Predictor.from_export_dir",
+        return_value=_mock_predictor(),
+    ) as mock_export:
+        _build_predictor(**build)
+    got = mock_export.call_args.kwargs["upload_batches"]
+    assert got == expected and type(got) is type(expected)
 
 
 @pytest.mark.parametrize(
     "given, upload_batches, memory_format",
     [
         ({}, None, "contiguous"),
-        ({"upload_batches": "auto"}, None, "contiguous"),
+        ({"upload_batches": "auto"}, "auto", "contiguous"),
         ({"upload_batches": False}, False, "contiguous"),
         ({"upload_batches": True}, True, "contiguous"),
         ({"memory_format": "channels_last"}, None, "channels_last"),
@@ -184,7 +219,8 @@ def test_predict_passes_upload_batches_and_memory_format_to_the_factory(
     ) as mock_factory:
         predict("video.mp4", model_paths=["/m"], device="cpu", **given)
     bk = mock_factory.call_args.kwargs
-    assert bk["upload_batches"] is upload_batches
+    assert bk["upload_batches"] == upload_batches
+    assert type(bk["upload_batches"]) is type(upload_batches)
     assert bk["memory_format"] == memory_format
     assert bk["pinned_decode"] is True
     assert "frames_on_gpu" not in bk

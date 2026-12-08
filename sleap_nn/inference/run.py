@@ -746,8 +746,10 @@ def _build_predictor(
         build_kwargs["emit_centroid"] = emit_centroid
         if max_instances is not None:
             build_kwargs["max_instances"] = max_instances
-        # Off for an exported folder unless asked for (see from_export_dir).
-        build_kwargs["upload_batches"] = bool(upload_batches)
+        # Unset: off for an exported folder (see from_export_dir).
+        build_kwargs["upload_batches"] = (
+            False if upload_batches is None else upload_batches
+        )
         build_kwargs["pinned_decode"] = pinned_decode
         if memory_format != "contiguous":
             logger.warning(
@@ -1032,7 +1034,7 @@ def predict(
             which can move a box near the score threshold. ``False`` gives the
             CPU resize. ``True`` without a CUDA model logs a warning and leaves
             the frames on the CPU. An exported model directory (``export_dir``)
-            uploads only with ``True``.
+            uploads only if told to (``True`` or ``"auto"``).
         memory_format: Weight layout of every model: ``"contiguous"`` (default)
             or ``"channels_last"`` (faster cuDNN convolutions on NVIDIA GPUs;
             no change on AMD ROCm). Trained checkpoints only; ignored, with a

@@ -166,7 +166,7 @@ def test_explicit_values_are_kept(monkeypatch):
     "upload_batches, alias, expected",
     [
         (None, False, None),
-        ("auto", False, None),
+        ("auto", False, "auto"),  # kept apart from unset, for exported folders
         (None, True, True),
         ("auto", True, True),
         (True, True, True),
@@ -175,7 +175,8 @@ def test_explicit_values_are_kept(monkeypatch):
     ],
 )
 def test_alias_fills_in_an_unset_option(upload_batches, alias, expected):
-    assert _resolve_upload_batches(upload_batches, alias) is expected
+    got = _resolve_upload_batches(upload_batches, alias)
+    assert got == expected and type(got) is type(expected)
 
 
 # ─────────────────────────────────────────────────────────────────────────

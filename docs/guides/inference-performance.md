@@ -300,7 +300,7 @@ The memory check keeps the default from running a job out of GPU memory: the res
 needs about 10 times the batch for a moment (as float32), and the uploaded frames stay
 on the GPU while the networks run. A batch of 16 4K color frames (400 MB) is uploaded
 with 13 GB free. Batches that are too large are resized on the CPU, with one line in the
-log.
+log, and are not decoded into pinned memory (below).
 
 It applies to every pipeline built from model paths in
 `sleap-nn predict`: one-stage models, top-down pairs (a centroid model or a box

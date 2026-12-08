@@ -1800,14 +1800,18 @@ def _upload_option(value: Any) -> Optional[bool]:
     return bool(value)
 
 
-def _resolve_upload_batches(upload_batches: Any, frames_on_gpu: bool) -> Optional[bool]:
+def _resolve_upload_batches(
+    upload_batches: Any, frames_on_gpu: bool
+) -> Optional[Union[bool, str]]:
     """``upload_batches`` after its deprecated alias ``frames_on_gpu`` (logs once).
 
-    The alias turns an unset (``"auto"``) option on; an explicit one wins over it.
+    The alias turns an unset or ``"auto"`` option on; ``True`` or ``False`` wins over
+    it. Without the alias, ``"auto"`` is kept apart from ``None`` (unset): an exported
+    model folder uploads with the first only.
     """
-    upload_batches = _upload_option(upload_batches)
+    given, upload_batches = upload_batches, _upload_option(upload_batches)
     if not frames_on_gpu:
-        return upload_batches
+        return "auto" if isinstance(given, str) else upload_batches
     logger.warning(
         "frames_on_gpu is now upload_batches: the frames are uploaded for every "
         "pipeline (see upload_batches). frames_on_gpu is a deprecated alias and "
@@ -2205,7 +2209,9 @@ class Predictor:
         from sleap_nn.inference.loaders import load_model_assets
         from sleap_nn.system_info import get_startup_info_string
 
-        upload_batches = _resolve_upload_batches(upload_batches, frames_on_gpu)
+        upload_batches = _upload_option(
+            _resolve_upload_batches(upload_batches, frames_on_gpu)
+        )
         logger.info(get_startup_info_string())
 
         from sleap_nn.inference.exported_network import EXPORT_RUNTIME
@@ -3863,7 +3869,10 @@ class Predictor:
             or not torch.cuda.is_available()
         ):
             return iter(provider)
-        return iter_pinned(self._upload_device)
+        if self.upload_batches is not None:
+            return iter_pinned(self._upload_device)
+        # No pinned memory for batches the memory check keeps on the CPU.
+        return iter_pinned(self._upload_device, self._auto_upload_fits)
 
     def _bulk_outputs_to_cpu(self, outputs: Outputs) -> Outputs:
         """Transfer all CUDA tensors on ``outputs`` to CPU in a single sync.
