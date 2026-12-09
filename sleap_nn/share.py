@@ -43,7 +43,7 @@ from sleap_nn.config.utils import (
     load_saved_config,
     resolve_model_dir,
 )
-from sleap_nn.model_sources import SAFE_EXTENSIONS
+from sleap_nn.model_sources import SAFE_EXTENSIONS, normalize_model_source
 
 CONFIG_FILENAME = "training_config.yaml"
 MANIFEST_FILENAME = "manifest.json"
@@ -625,6 +625,17 @@ def _work_folder() -> tempfile.TemporaryDirectory:
     )
 
 
+def _model_link(info: Any) -> str:
+    """Return the shortest link ``-m`` loads the upload from.
+
+    The link to its page, where that stands for the archive (SLEAP Share's
+    own hosts, see ``normalize_model_source``); else the archive's URL.
+    """
+    if normalize_model_source(info.share_url) != info.share_url:
+        return info.share_url
+    return info.archive_url
+
+
 def share_models(
     model_dirs: Sequence[Union[str, Path]],
     *,
@@ -688,7 +699,7 @@ def share_models(
             echo("")
             echo(f"{info.display_name}: {info.share_url}")
             echo("Anyone with this link can download the models. To run them:")
-            echo(f"sleap-nn predict -i video.mp4 -m {info.archive_url}")
+            echo(f"sleap-nn predict -i video.mp4 -m {_model_link(info)}")
             echo(
                 f"To pin these exact files, append #sha256={sha256} to the model link."
             )
