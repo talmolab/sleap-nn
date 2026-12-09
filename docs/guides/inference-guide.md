@@ -357,15 +357,28 @@ sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
 
 #### Predicting a subset of nodes
 
-A model trained on a merged skeleton, e.g. one per-dataset channel block
-`<dataset>/<node>` for many datasets, predicts every channel by default.
-`--nodes` (node names, repeat the flag or comma-separate) or `--node_prefix` (every
-node whose name starts with it) keeps only some of them:
+A model trained on a merged skeleton, e.g. a shared node set `shared/<node>` plus one
+channel block `<dataset>/<node>` for each of many datasets, predicts every channel by
+default. `--nodes` (node names) and `--node_prefix` (every node whose name starts with
+it) keep only some of them. Both repeat and take comma lists; given together, they
+keep the union, in the model's channel order:
 
 ```bash
+# One group, written without its prefix.
 sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
     --node_prefix lab_a/ --strip_prefix
+
+# The shared nodes plus one dataset's group.
+sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
+    --node_prefix shared/ --node_prefix dataset_a/
+
+# The same, as a comma list, plus one more node by name.
+sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
+    --node_prefix shared/,dataset_a/ --nodes dataset_b/left_paw
 ```
+
+`sleap-nn info <model>` lists a model's prefixes and how many nodes each has
+(`Node prefixes: shared/ (12), dataset_a/ (8), ...`).
 
 - The confmap head's output convolution is sliced to the kept channels when the
   model is loaded, so the other confidence maps are never computed. Kept channels
@@ -375,17 +388,55 @@ sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
   and `--flip_test` swaps channels from the restricted symmetries. Flip-test needs
   both nodes of each kept symmetric pair.
 - `--strip_prefix` writes the `--node_prefix` nodes under their own names
-  (`lab_a/nose` -> `nose`).
-- For `single_instance` and `centered_instance` models. Other model types refuse
-  the flags. For an ONNX/TensorRT model, export it filtered (`sleap-nn export
-  --nodes/--node-prefix`).
+  (`lab_a/nose` -> `nose`; a name that starts with several of the prefixes loses the
+  longest). When two kept nodes would get the same name (`shared/nose` and
+  `dataset_a/nose`), it stops with an error that lists them, rather than write a
+  skeleton with repeated names: keep the prefixes, or select other groups.
+- Per-node scores are the full model's; an instance's overall score is computed
+  from the kept nodes, as for a model trained on them only.
+- For `single_instance` and `centered_instance` models (also the centered-instance
+  stage of a top-down pipeline). Other model types refuse the flags.
 
 On CPU, a 300-channel centered-instance head (UNet, 32 filters, 192x192 crops,
 batch 16) filtered to 15 channels cuts the network forward from 3.07 s to 2.52 s
 per batch on one thread (-18%) and DARK peak finding from 92 ms to 5 ms.
 
+**Exported models (ONNX / TensorRT).** The same flags work on an export directory:
+a standard export, a refined-peaks export (`--peak-refinement window_soft_argmax`),
+a combined top-down bundle, or a `--network-only` export among several
+`--model_paths`. An exported graph cannot be sliced, so it runs whole and the
+selection keeps the chosen channels of its per-node outputs (peaks, peak values,
+ProbPose and image-correlation outputs, confidence maps):
+
+- after the graph's host-side left/right swap (`--chirality_view` on view-factored
+  models), which therefore still sees both members of every pair: selecting only
+  the left-side nodes gives the same coordinates as the full prediction;
+- before host-side peak finding (a `--network-only` graph outputs confidence maps),
+  which then runs on the kept channels only. Graphs with peak finding inside cost
+  the same with or without a selection.
+
+The kept nodes' coordinates and per-node scores equal those nodes in the unfiltered
+prediction of the same export, bit for bit (it is the same graph run). The node
+names, edges and symmetries come from the training config `sleap-nn export` writes
+next to the graph; an export without it stops with an error. To compute only the
+kept channels, export the model with the selection instead (`sleap-nn export
+--nodes/--node-prefix`, see the [export guide](export.md)).
+
 In Python: `Predictor.from_model_paths(..., node_filter="lab_a/",
-strip_prefix=True)` or `load_model_assets(..., node_filter=[...])`.
+strip_prefix=True)`, `Predictor.from_export_dir(..., node_filter=...)`,
+`sleap_nn.inference.run.predict(..., node_filter=...)` or
+`load_model_assets(..., node_filter=[...])`. `node_filter` is a prefix string, a
+list of node names, or a `NodeSelection` for several prefixes and names:
+
+```python
+from sleap_nn.inference.node_filter import NodeSelection
+from sleap_nn.inference.predictor import Predictor
+
+predictor = Predictor.from_export_dir(
+    "exports/centered_instance/",
+    node_filter=NodeSelection(prefixes=("shared/", "dataset_a/")),
+)
+```
 
 ### Bottom-Up Segmentation
 

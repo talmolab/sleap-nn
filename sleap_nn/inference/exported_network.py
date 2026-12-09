@@ -42,6 +42,21 @@ _NETWORK_ONLY_TYPES = ("bbox_centernet", "bbox_ssd", "bbox_detr")
 #: Auxiliary head keys preserved alongside CenteredInstanceConfmapsHead in network-only exports.
 _AUX_HEAD_KEYS = ("ProbPoseHead", "ProbPoseEOKS", "ImCorrCoords", "ChiralityHead")
 
+#: Outputs with one channel per node on dim 1, which a node selection
+#: (:meth:`ExportedNetwork.select_nodes`) keeps the selected channels of. The
+#: expected-OKS and chirality outputs are per crop, not per node.
+PER_NODE_OUTPUT_KEYS = (
+    "CenteredInstanceConfmapsHead",
+    "SingleInstanceConfmapsHead",
+    "ProbPoseHead",
+    "ImCorrCoords",
+    "peaks_px",
+    "peak_vals",
+    "imcorr_xy",
+    "probpose",
+    "confmaps",
+)
+
 
 def is_network_export(path: Union[str, Path]) -> bool:
     """True if ``path`` is an export directory holding a pipeline-compatible graph.
@@ -142,6 +157,8 @@ class ExportedNetwork(nn.Module):
         self.is_refined_peaks = self.peak_graph is not None
         n_nodes_val = meta.get("n_nodes")
         self.n_nodes = int(n_nodes_val) if n_nodes_val else None
+        # The graph's own node channel count; `n_nodes` follows a node selection.
+        self.graph_n_nodes = self.n_nodes
         # A uint8 graph gets the rounded image (as `ExportedBBoxLayer` sends it);
         # a float32 graph (`--input-dtype float32`) the image as it is.
         self.input_dtype = meta.get("input_dtype", "uint8")
@@ -249,6 +266,9 @@ class ExportedNetwork(nn.Module):
 
         # A plain attribute, not a buffer: the outputs stay on ``out_device``.
         self._flip_idx_t: Optional[torch.Tensor] = None
+        # Node selection (`select_nodes`): None keeps every channel.
+        self.node_idx: Optional[list[int]] = None
+        self._node_idx_t: Optional[torch.Tensor] = None
 
         if self.runtime == "tensorrt":
             # The engine's own device ("cuda" / "auto": the current one).
@@ -374,6 +394,68 @@ class ExportedNetwork(nn.Module):
             )
         return self._flip_idx_t
 
+    def select_nodes(self, idx) -> None:
+        """Keep only the ``idx`` node channels of the outputs (in that order).
+
+        The graph cannot be sliced: it still computes every channel. The selection
+        is applied to every per-node output (:data:`PER_NODE_OUTPUT_KEYS`) after
+        the host-side view-factored left/right swap, which therefore still sees
+        both members of every pair, and before any host-side peak finding, which
+        then only runs on the kept channels. The kept values are the unfiltered
+        outputs' values, bit for bit.
+
+        Args:
+            idx: Channel indices into the graph's node outputs.
+
+        Raises:
+            ValueError: If ``idx`` is empty, repeats a channel, or is out of range
+                for the graph's node count.
+        """
+        idx = [int(i) for i in idx]
+        if not idx:
+            raise ValueError("The node selection keeps no channel.")
+        if len(set(idx)) != len(idx):
+            raise ValueError(f"The node selection repeats channels: {idx}.")
+        n = self.graph_n_nodes
+        if n is not None and not all(0 <= i < n for i in idx):
+            raise ValueError(
+                f"Node channel indices {idx} are out of range for the graph's {n} "
+                "node channels."
+            )
+        self.node_idx = idx
+        self._node_idx_t = None
+        # What `n_nodes` means to the layers around the network: the channels of
+        # its outputs.
+        self.n_nodes = len(idx)
+
+    def _select_node_outputs(self, out):
+        """``out`` with only the selected node channels of its per-node outputs."""
+        if self.node_idx is None:
+            return out
+        if self._node_idx_t is None:
+            self._node_idx_t = torch.as_tensor(
+                self.node_idx, dtype=torch.long, device=self.out_device
+            )
+        idx_t = self._node_idx_t
+
+        def pick(t: torch.Tensor) -> torch.Tensor:
+            if t.device != idx_t.device:
+                return t.index_select(1, idx_t.to(t.device))
+            return t.index_select(1, idx_t)
+
+        if isinstance(out, torch.Tensor):
+            return pick(out)
+        return {
+            k: (
+                pick(v)
+                if k in PER_NODE_OUTPUT_KEYS
+                and isinstance(v, torch.Tensor)
+                and v.ndim >= 2
+                else v
+            )
+            for k, v in out.items()
+        }
+
     def _prompt_grid(self, image_hw) -> Tuple[int, int]:
         """Height and width of the graph's prompt input for images of ``image_hw``.
 
@@ -412,7 +494,17 @@ class ExportedNetwork(nn.Module):
     def forward(
         self, img: torch.Tensor, prompt: Optional[torch.Tensor] = None
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
-        """Run the graph on a preprocessed batch (see the class docstring)."""
+        """Run the graph on a preprocessed batch (see the class docstring).
+
+        With a node selection (:meth:`select_nodes`), the per-node outputs keep
+        only the selected channels.
+        """
+        return self._select_node_outputs(self._forward_full(img, prompt))
+
+    def _forward_full(
+        self, img: torch.Tensor, prompt: Optional[torch.Tensor] = None
+    ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
+        """The graph's outputs for every node channel (after the left/right swap)."""
         if img.ndim == 5:
             img = img.squeeze(1)
         if prompt is not None and prompt.ndim == 5:

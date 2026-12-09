@@ -229,9 +229,9 @@ Unset values come from the model's training config.
 | `--integral_refinement` | Keypoint models | Sub-pixel peak refinement. `auto` = `dark` for top-down keypoints, `integral` otherwise. `dark`/`local` need one peak per channel: the centroid stage keeps `integral`, bottom-up rejects them | `auto`, `dark`, `integral`, `local`, `window_soft_argmax`, `none` | `auto` |
 | `--integral_patch_size` | Keypoint models | Patch size for `integral` refinement | `INT` | `5` |
 | `--flip_test` | Top-down | Top-down `centered_instance` only: average the confidence maps of the crops and their mirror (left/right nodes swapped from the skeleton symmetries) | Flag | `false` |
-| `--nodes` | Keypoint models | `single_instance` / `centered_instance` only: predict only these nodes (repeat or comma-separate). The confmap head is sliced to their channels | `TEXT` | all nodes |
-| `--node_prefix` | Keypoint models | Like `--nodes`, for every node whose name starts with the prefix (e.g. `lab_a/`) | `TEXT` | `None` |
-| `--strip_prefix` | Keypoint models | Write the `--node_prefix` nodes without the prefix | Flag | `false` |
+| `--nodes` | Keypoint models | `single_instance` / `centered_instance` only: predict only these nodes (repeat or comma-separate). The confmap head is sliced to their channels; an exported model runs whole and keeps their outputs. With `--node_prefix`: the union | `TEXT` | all nodes |
+| `--node_prefix` | Keypoint models | Like `--nodes`, for every node whose name starts with the prefix (e.g. `lab_a/`); repeat or comma-separate for several groups (the union, in model order). `sleap-nn info` lists a model's prefixes | `TEXT` | `None` |
+| `--strip_prefix` | Keypoint models | Write the `--node_prefix` nodes without the prefix; refused, with the clashing names listed, when two nodes would get the same name | Flag | `false` |
 | `--centroid_peak_threshold` | Top-down | Peak threshold for the centroid stage only | `FLOAT` | `--peak_threshold` |
 | `--centroid_only` | Top-down | Output centroids only, from a centroid + centered-instance pair (a lone centroid model is detected automatically). See [Centroid-only](../guides/centroid-only-inference.md) | Flag | `false` |
 | `--centroid_output` | Centroid-only | `instance` (single-node instance), `centroid` (`sio.PredictedCentroid`), or `both` | `instance`, `centroid`, `both` | `instance` |
@@ -406,8 +406,10 @@ paired with an exported detector/centroid directory) run natively and honor
 `--peak_threshold`, `--probpose_threshold`, `--chirality_view`,
 `--pose_nms_oks_threshold`, and `--pose_nms_box_iou` post-graph; exported
 keypoint `bbox_detr` detectors also honor `--bbox_vis_beta`, `--peak_threshold`,
-and `--bbox_nms_iou`. `--boxes`, `--nodes` / `--node_prefix` and
-`--flip_test` stop with an error on an exported model directory;
+and `--bbox_nms_iou`. `--nodes` / `--node_prefix` keep the selected nodes of the
+full graph's outputs (`single_instance`, `centered_instance` and combined top-down
+exports). `--boxes` and `--flip_test` stop with an error on an exported model
+directory;
 `--memory_format` is ignored with a warning, and frames are uploaded to the GPU only
 with an explicit `--upload_batches`. `--max_instances`, `--min_instance_peaks`,
 `--min_line_scores`, `--centroid_output`, `--paf-workers`, the filters and tracking
@@ -907,7 +909,7 @@ sleap-nn info PATH [--allow-pickle] [--allow_remote_pickle] [--refresh_models]
 
 | Section | Shown when |
 |---------|------------|
-| **Model Info** | Always — model type, backbone, head, parameters, skeleton |
+| **Model Info** | Always — model type, backbone, head, parameters, skeleton; for node names with a `/` prefix, each prefix and its node count (what `predict --node_prefix` selects) |
 | **Data** | Always — training/val data paths, preprocessing, augmentations |
 | **Training** | Always — optimizer, epochs, batch size, LR scheduler, early stopping |
 | **Training Results** | Model directory with `training_log.csv` — epochs trained, losses |

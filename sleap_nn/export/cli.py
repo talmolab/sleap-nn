@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple, Union
 import json
 import math
 import shutil
@@ -248,8 +248,13 @@ CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
     "--node_prefix",
     "node_prefix",
     type=str,
-    default=None,
-    help="Export only the nodes whose name starts with this prefix.",
+    multiple=True,
+    default=(),
+    help=(
+        "Export only the nodes whose name starts with this prefix. Repeat or "
+        "comma-separate to export several groups (the union, in model order); "
+        "with --nodes, the union too."
+    ),
 )
 @click.option(
     "--strip-prefix/--no-strip-prefix",
@@ -257,7 +262,10 @@ CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
     "strip_prefix",
     default=False,
     show_default=True,
-    help="Write the --node-prefix nodes under their names without the prefix.",
+    help=(
+        "Write the --node-prefix nodes under their names without the prefix "
+        "(refused when two nodes would get the same name)."
+    ),
 )
 @click.option(
     "--scrub-paths/--no-scrub-paths",
@@ -310,7 +318,7 @@ def export(
     export_confmaps: bool = False,
     export_query_features: bool = False,
     nodes: tuple = (),
-    node_prefix: Optional[str] = None,
+    node_prefix: Union[str, Tuple[str, ...], None] = (),
     strip_prefix: bool = False,
     scrub_paths: bool = True,
     overwrite: bool = False,
@@ -323,7 +331,7 @@ def export(
     if fmt == "safetensors":
         from sleap_nn.checkpoints import export_safetensors
 
-        if nodes or node_prefix is not None:
+        if nodes or node_prefix:
             raise click.ClickException(
                 "--nodes / --node-prefix are only supported for ONNX/TensorRT exports."
             )
@@ -2336,6 +2344,8 @@ def _resolve_export_node_filter(
 ) -> dict:
     """Apply ``--nodes`` / ``--node-prefix`` to the configs being exported.
 
+    Both flags repeat and take comma lists; together they select the union.
+
     Replaces the target model's entry of ``cfgs`` with its node-filtered config
     (:func:`~sleap_nn.inference.node_filter.filter_training_config`) and returns
     ``{model index: confmap channel indices}`` to slice its head with (empty
@@ -2343,18 +2353,22 @@ def _resolve_export_node_filter(
     ``centered_instance`` model or the centered-instance model of a
     centroid + centered_instance bundle.
     """
-    from sleap_nn.inference.node_filter import filter_training_config
+    from sleap_nn.inference.node_filter import (
+        filter_training_config,
+        make_node_filter,
+    )
 
-    names = [n.strip() for arg in nodes for n in arg.split(",") if n.strip()]
-    if names and node_prefix is not None:
-        raise click.ClickException("Pass --nodes or --node-prefix, not both.")
-    node_filter = names or node_prefix
-    if not node_filter:
-        if strip_prefix:
-            raise click.ClickException("--strip-prefix needs --node-prefix.")
-        return {}
-    if strip_prefix and node_prefix is None:
+    def split(values) -> list:
+        if isinstance(values, str):
+            values = (values,)
+        return [v.strip() for arg in values or () for v in arg.split(",") if v.strip()]
+
+    prefixes = split(node_prefix)
+    if strip_prefix and not prefixes:
         raise click.ClickException("--strip-prefix needs --node-prefix.")
+    node_filter = make_node_filter(split(nodes), prefixes)
+    if node_filter is None:
+        return {}
     targets = [
         i
         for i, mt in enumerate(model_types)

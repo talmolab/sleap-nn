@@ -117,6 +117,24 @@ def _raw_to_cpu(raw: dict) -> dict:
     }
 
 
+def _select_raw_nodes(raw: dict, node_idx: Optional[Any], node_dim: int) -> dict:
+    """``raw`` with only the ``node_idx`` channels of its per-node outputs.
+
+    ``peaks``, ``peak_vals`` and ``confmaps`` carry one entry per node on
+    ``node_dim`` (``confmaps`` on dim 1). The kept entries are the graph's own
+    values: the node selection of an exported model runs the whole graph.
+    """
+    if node_idx is None:
+        return raw
+    out = dict(raw)
+    for key, dim in (("peaks", node_dim), ("peak_vals", node_dim), ("confmaps", 1)):
+        value = out.get(key)
+        if isinstance(value, torch.Tensor):
+            idx = torch.as_tensor(list(node_idx), dtype=torch.long, device=value.device)
+            out[key] = value.index_select(dim, idx)
+    return out
+
+
 @attrs.define
 class ExportedSingleInstanceLayer:
     """Adapter for an ONNX/TRT-exported single-instance model.
@@ -135,16 +153,18 @@ class ExportedSingleInstanceLayer:
             ``does_baked_postproc`` is ``True``.
         return_confmaps: When ``True`` and the wrapper exports a
             ``confmaps`` output, echo it onto :attr:`Outputs.pred_confmaps`.
+        node_idx: Node channels to keep (a node selection); ``None`` keeps all.
     """
 
     backend: Any
     return_confmaps: bool = False
     input_channels: Optional[int] = None
+    node_idx: Optional[list] = None
 
     def predict(self, image: Any, **_kwargs: Any) -> Outputs:
         """Run the backend and translate to :class:`Outputs`."""
         x = _prepare_export_input(image, self.backend, self.input_channels)
-        raw = self.backend(x)
+        raw = _select_raw_nodes(self.backend(x), self.node_idx, node_dim=1)
         peaks = raw["peaks"]  # (B, N, 2)
         vals = raw["peak_vals"]  # (B, N)
         # Add singleton instance dim per the Outputs convention.
@@ -174,16 +194,18 @@ class ExportedCenteredInstanceLayer:
             ``does_baked_postproc`` is ``True``.
         return_confmaps: Echo ``confmaps`` onto
             :attr:`Outputs.pred_confmaps` when present.
+        node_idx: Node channels to keep (a node selection); ``None`` keeps all.
     """
 
     backend: Any
     return_confmaps: bool = False
     input_channels: Optional[int] = None
+    node_idx: Optional[list] = None
 
     def predict(self, image: Any, **_kwargs: Any) -> Outputs:
         """Run the backend and translate to :class:`Outputs`."""
         x = _prepare_export_input(image, self.backend, self.input_channels)
-        raw = self.backend(x)
+        raw = _select_raw_nodes(self.backend(x), self.node_idx, node_dim=1)
         peaks = raw["peaks"]  # (B_crops, N, 2)
         vals = raw["peak_vals"]
         out = Outputs(
@@ -472,15 +494,17 @@ class ExportedTopDownLayer:
     Args:
         backend: A :class:`ModelBackend` whose
             ``does_baked_postproc`` is ``True``.
+        node_idx: Node channels to keep (a node selection); ``None`` keeps all.
     """
 
     backend: Any
     input_channels: Optional[int] = None
+    node_idx: Optional[list] = None
 
     def predict(self, image: Any, **_kwargs: Any) -> Outputs:
         """Run the backend and translate to :class:`Outputs`."""
         x = _prepare_export_input(image, self.backend, self.input_channels)
-        raw = self.backend(x)
+        raw = _select_raw_nodes(self.backend(x), self.node_idx, node_dim=2)
         centroids = raw["centroids"].clone()
         centroid_vals = raw["centroid_vals"].clone()
         peaks = raw["peaks"].clone()

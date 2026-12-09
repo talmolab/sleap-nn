@@ -13,8 +13,12 @@ from torch import nn
 from sleap_nn.architectures.heads import CenteredInstanceConfmapsHead
 from sleap_nn.inference.loaders import load_model_assets
 from sleap_nn.inference.node_filter import (
+    NodeSelection,
+    as_node_selection,
     check_flip_partners,
     filter_training_config,
+    make_node_filter,
+    node_prefix_counts,
     output_names,
     resolve_node_filter,
     restrict_skeleton,
@@ -44,8 +48,103 @@ def test_output_names():
     assert output_names(keep, ["ds1/nose"], "ds1/") == ["nose", "l_ear", "r_ear"]
     with pytest.raises(ValueError, match="list of nodes"):
         output_names(keep, ["ds1/nose"], True)
-    with pytest.raises(ValueError, match="repeated"):
+    with pytest.raises(ValueError, match="same name"):
         output_names(["a/x", "x"], ["a/x", "x"], "a/")
+
+
+def test_resolve_several_prefixes_and_names():
+    # The union, in model (channel) order, whatever the order of the prefixes.
+    sel = NodeSelection(prefixes=("ds2/", "ds1/"))
+    assert resolve_node_filter(NODES, sel) == [0, 1, 2, 3, 4]
+    sel = NodeSelection(nodes=("ds1/nose",), prefixes=("ds2/",))
+    assert resolve_node_filter(NODES, sel) == [0, 3, 4]
+    # A node both named and prefixed is kept once.
+    sel = NodeSelection(nodes=("ds2/tail",), prefixes=("ds2/",))
+    assert resolve_node_filter(NODES, sel) == [3, 4]
+    with pytest.raises(ValueError, match="'ds3/'"):
+        resolve_node_filter(NODES, NodeSelection(prefixes=("ds1/", "ds3/")))
+    with pytest.raises(ValueError, match=r"prefixes \['ds3/', 'ds4/'\]"):
+        resolve_node_filter(NODES, NodeSelection(prefixes=("ds3/", "ds4/")))
+    with pytest.raises(ValueError, match="not model nodes"):
+        resolve_node_filter(NODES, NodeSelection(nodes=("x",), prefixes=("ds1/",)))
+    with pytest.raises(ValueError, match="selects no node"):
+        resolve_node_filter(NODES, NodeSelection())
+
+
+def test_make_node_filter_and_selection_forms():
+    assert make_node_filter() is None
+    assert make_node_filter([], []) is None
+    # One prefix alone stays the plain string filter; names alone a list.
+    assert make_node_filter(prefixes=["ds1/"]) == "ds1/"
+    assert make_node_filter(prefixes=["ds1/", "ds1/"]) == "ds1/"
+    assert make_node_filter(nodes=["a", "b", "a"]) == ["a", "b"]
+    assert make_node_filter(prefixes=["ds1/", "ds2/"]) == NodeSelection(
+        prefixes=("ds1/", "ds2/")
+    )
+    assert make_node_filter(["a"], ["ds1/"]) == NodeSelection(
+        nodes=("a",), prefixes=("ds1/",)
+    )
+    assert as_node_selection("ds1/") == NodeSelection(prefixes=("ds1/",))
+    assert as_node_selection(["a"]) == NodeSelection(nodes=("a",))
+    assert NodeSelection(prefixes="ds1/").prefixes == ("ds1/",)
+
+
+def test_output_names_several_prefixes():
+    keep = ["ds1/nose", "ds1/l_ear", "ds2/tail"]
+    sel = NodeSelection(prefixes=("ds1/", "ds2/"))
+    assert output_names(keep, sel, True) == ["nose", "l_ear", "tail"]
+    # Nested prefixes: the longest one is stripped.
+    sel = NodeSelection(prefixes=("a/", "a/b/"))
+    assert output_names(["a/x", "a/b/y"], sel, True) == ["x", "y"]
+    # A named node outside the prefixes keeps its name.
+    sel = NodeSelection(nodes=("ds2/tail",), prefixes=("ds1/",))
+    assert output_names(keep, sel, True) == ["nose", "l_ear", "ds2/tail"]
+    with pytest.raises(ValueError, match="list of nodes"):
+        output_names(keep, NodeSelection(nodes=tuple(keep)), True)
+
+
+def test_output_names_refuses_collisions_and_lists_them():
+    keep = ["ds1/nose", "ds1/l_ear", "ds2/nose", "ds2/l_ear", "ds2/tail"]
+    sel = NodeSelection(prefixes=("ds1/", "ds2/"))
+    with pytest.raises(ValueError) as err:
+        output_names(keep, sel, True)
+    msg = str(err.value)
+    assert "'nose' <- ['ds1/nose', 'ds2/nose']" in msg
+    assert "'l_ear' <- ['ds1/l_ear', 'ds2/l_ear']" in msg
+    assert "tail" not in msg
+    with pytest.raises(ValueError, match="empty name"):
+        output_names(["ds1/", "ds1/x"], "ds1/", True)
+
+
+def test_node_prefix_counts():
+    assert node_prefix_counts(NODES + ["center"]) == [
+        ("ds1/", 3),
+        ("ds2/", 2),
+        ("", 1),
+    ]
+    assert node_prefix_counts(["a/b/c", "a/d"]) == [("a/", 2)]
+
+
+def test_node_filter_cli_kwargs():
+    import click
+
+    from sleap_nn.cli import _node_filter_kwargs
+
+    assert _node_filter_kwargs({}) == {}
+    assert _node_filter_kwargs({"nodes": (), "node_prefix": ()}) == {}
+    assert _node_filter_kwargs({"node_prefix": ("ds1/",)}) == {
+        "node_filter": "ds1/",
+        "strip_prefix": None,
+    }
+    got = _node_filter_kwargs(
+        {"node_prefix": ("ds1/, ds2/",), "nodes": ("x",), "strip_prefix": True}
+    )
+    assert got == {
+        "node_filter": NodeSelection(nodes=("x",), prefixes=("ds1/", "ds2/")),
+        "strip_prefix": True,
+    }
+    with pytest.raises(click.UsageError, match="needs --node_prefix"):
+        _node_filter_kwargs({"nodes": ("x",), "strip_prefix": True})
 
 
 def _skeleton():
@@ -288,8 +387,9 @@ def test_predict_cli_nodes(minimal_instance_centered_instance_ckpt, tmp_path):
             str(out),
         ],
     )
+    # --nodes and --node_prefix select the union; an unknown prefix is refused.
     assert result.exit_code != 0
-    assert "not both" in result.output
+    assert "No model node starts with the prefix 'x/'" in str(result.exception)
 
 
 def test_export_with_node_prefix(minimal_instance_centered_instance_ckpt, tmp_path):
@@ -434,3 +534,51 @@ def test_filter_training_config_keeps_index_node_lists_on_their_nodes(
     cfg.data_config.preprocessing.prompt_nodes = [2]
     with pytest.raises(ValueError, match="prompt_nodes: node index 2 is out of range"):
         filter_training_config(cfg, "centered_instance", ["B"])
+
+
+def test_export_with_several_node_prefixes(
+    minimal_instance_centered_instance_ckpt, tmp_path
+):
+    pytest.importorskip("onnx")
+    import json
+
+    from sleap_nn.export.cli import export
+
+    model_dir = _renamed_model_dir(
+        minimal_instance_centered_instance_ckpt,
+        tmp_path / "ci",
+        {"A": "ds1/x", "B": "ds2/x"},
+    )
+
+    def run(name, *extra):
+        return CliRunner().invoke(
+            export,
+            [str(model_dir), "-o", str(tmp_path / name), "--format", "onnx", *extra],
+        )
+
+    result = run("two", "--node-prefix", "ds2/", "--node-prefix", "ds1/")
+    assert result.exit_code == 0, result.output
+    md = json.loads((tmp_path / "two" / "export_metadata.json").read_text())
+    assert md["node_names"] == ["ds1/x", "ds2/x"]
+    result = run("mixed", "--nodes", "ds1/x", "--node-prefix", "ds2/")
+    assert result.exit_code == 0, result.output
+    # Stripping both prefixes would name both nodes 'x'.
+    result = run("strip", "--node-prefix", "ds1/,ds2/", "--strip-prefix")
+    assert result.exit_code != 0
+    assert "'x' <- ['ds1/x', 'ds2/x']" in result.output
+
+
+def test_info_lists_node_prefixes(minimal_instance_centered_instance_ckpt, tmp_path):
+    from sleap_nn.model_info import model_rows
+
+    cfg = OmegaConf.load(
+        minimal_instance_centered_instance_ckpt / "training_config.yaml"
+    )
+    assert "Node prefixes" not in dict(model_rows(cfg))
+    model_dir = _renamed_model_dir(
+        minimal_instance_centered_instance_ckpt,
+        tmp_path / "ci",
+        {"A": "ds1/A", "B": "ds2/B"},
+    )
+    cfg = OmegaConf.load(model_dir / "training_config.yaml")
+    assert dict(model_rows(cfg))["Node prefixes"] == "ds1/ (1), ds2/ (1)"

@@ -98,8 +98,8 @@ sleap-nn export MODEL_PATH [options]
 | `--fp32-attention-logits` / `--no-fp32-attention-logits` | **Experimental.** With `--precision fp16`, strongly typed: keep each attention block's logits product (Q.K^T) in fp32 (see [fp16 for ViT backbones](#fp16-for-vit-backbones-fp32-attention-logits)) | Flag | on for plain-ViT backbones, off otherwise |
 | `--input-dtype` | Box detectors and `--network-only` exports: dtype of the graph's image input (`float32` receives the checkpoint path's own input; `auto` = `float32` for `bbox_detr`, `uint8` otherwise) | `auto`, `uint8`, `float32` | `auto` |
 | `--nodes` | Export only these confmap nodes (`single_instance` / `centered_instance`, alone or in a top-down bundle); repeat or comma-separate | `TEXT` | all nodes |
-| `--node-prefix` | Export only the nodes whose name starts with the prefix | `TEXT` | `None` |
-| `--strip-prefix` | Name the `--node-prefix` nodes without the prefix in the exported metadata and `training_config` | Flag | `false` |
+| `--node-prefix` | Export only the nodes whose name starts with the prefix; repeat or comma-separate for several groups (the union; with `--nodes`, the union too) | `TEXT` | `None` |
+| `--strip-prefix` | Name the `--node-prefix` nodes without the prefix in the exported metadata and `training_config` (refused when two nodes would get the same name) | Flag | `false` |
 | `--peak-threshold` | Peak confidence threshold: baked into the graph for pose and centroid models; for box detectors the score threshold, stored in `export_metadata.json` and applied on the host | `FLOAT` | `0.2` |
 | `--crop-size` | Crop size for crop-input models (required for `embedding` when the config has none) | `INT` | from config |
 | `--device` | Device used for export | `TEXT` | `cpu` |
@@ -280,6 +280,16 @@ still built in fp32); `--force-precision` is still the only override there.
 tracing, so the exported graph computes only those confidence maps (see
 [Predicting a subset of nodes](inference-guide.md#predicting-a-subset-of-nodes)).
 The export's metadata and copied `training_config.yaml` describe the kept nodes.
+`--node-prefix` repeats (or takes a comma list) to export several groups, e.g.
+`--node-prefix shared/ --node-prefix dataset_a/`.
+
+An export of the whole model can also be narrowed at prediction time:
+`sleap-nn predict --nodes/--node_prefix` on an export directory runs the full graph
+and keeps the selected nodes' outputs (after the left/right swap), with the same
+coordinates and scores as the full prediction. It reads the node names, edges and
+symmetries from the `training_config.yaml` written next to the graph (in a
+combined top-down bundle, `training_config_centered_instance.yaml`), so keep that
+file with the export.
 
 #### MXFP8 and NVFP4 (Blackwell)
 
@@ -478,9 +488,10 @@ runs exactly as its checkpoint would there. An exported box detector passed alon
 decodes its boxes with `--peak_threshold` and `--bbox_nms_iou` when they are typed on
 the command line, as it does next to a pose model. Without them it keeps the score
 threshold stored at export (`sleap-nn export --peak-threshold`, 0.2 by default) and its
-style's default suppression (0.45 for SSD, none for CenterNet and DETR). Node filters are baked in at export (`--nodes` /
-`--node-prefix` / `--strip-prefix`); `--node_prefix` at prediction time is refused for
-an exported network. `--max-batch-size` is a TensorRT engine's batch limit: larger
+style's default suppression (0.45 for SSD, none for CenterNet and DETR). Node filters can be baked in at export (`--nodes` /
+`--node-prefix` / `--strip-prefix`), so the graph computes only those channels, or
+given at prediction time (`--nodes` / `--node_prefix`), where the full graph runs and
+its per-node outputs keep the selected channels. `--max-batch-size` is a TensorRT engine's batch limit: larger
 crop batches run in chunks of it. A TensorRT engine runs on the CUDA device `--device`
 names (`cuda`: the current one; `cuda:N`: card N). A box detector exported at another size (`--input-height` / `--input-width`, default the training
 size) has that size written to the export's metadata and copied training config; a
