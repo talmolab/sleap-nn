@@ -426,6 +426,7 @@ class _Server:
         self.upload_error = None
         self.preview_error = None
         self.warning = None
+        self.url = "https://share.invalid"
 
 
 @pytest.fixture
@@ -466,8 +467,8 @@ def server(monkeypatch):
             server.uploads.append((name, sha256, sorted(_read(archive))))
             return types.SimpleNamespace(
                 shortcode="aB3xYz",
-                share_url="https://share.invalid/aB3xYz",
-                archive_url="https://share.invalid/aB3xYz/models.zip",
+                share_url=f"{server.url}/aB3xYz",
+                archive_url=f"{server.url}/aB3xYz/models.zip",
                 display_name=f"me/{name}" if name else "aB3xYz",
                 warning=server.warning,
             )
@@ -536,6 +537,16 @@ def test_share(server, model):
         "sleap-nn predict -i video.mp4 -m https://share.invalid/aB3xYz/models.zip",
         f"To pin these exact files, append #sha256={sha256} to the model link.",
     ]
+
+
+def test_share_prints_the_page_link_where_it_loads(server, model):
+    """On SLEAP Share itself the link to the page is all ``-m`` needs."""
+    server.url = "https://slp.sh"
+    result = _share(model, "--name", "animal")
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert "sleap-nn predict -i video.mp4 -m https://slp.sh/aB3xYz" in lines
+    assert "models.zip" not in result.stdout
 
 
 def test_share_without_a_name_suggests_one(server, model):

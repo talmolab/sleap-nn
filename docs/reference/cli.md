@@ -692,12 +692,13 @@ It ends with the link to share and the line that runs the models:
 ```
 talmo/animal-topdown: https://slp.sh/talmo/animal-topdown
 Anyone with this link can download the models. To run them:
-sleap-nn predict -i video.mp4 -m https://slp.sh/talmo/animal-topdown/models.zip
+sleap-nn predict -i video.mp4 -m https://slp.sh/talmo/animal-topdown
 To pin these exact files, append #sha256=<hex> to the model link.
 ```
 
-The link itself also works in `-m`. Without `--name`, the link is a short code
-(`https://slp.sh/<code>`).
+The link to the page is the model link: `-m` loads the archive behind it
+(`<link>/models.zip`, which sleap-nn before 0.4.0a4 has to be given in full).
+Without `--name`, the link is a short code (`https://slp.sh/<code>`).
 
 ---
 
