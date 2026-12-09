@@ -20,8 +20,10 @@ from sleap_nn.training.distillation import (
     Distiller,
     attach_distillation,
     load_teacher_model,
+    node_group_weights,
     shared_node_channels,
 )
+from sleap_nn.training.losses import compute_weighted_mse_loss
 from sleap_nn.training.lightning_modules import LightningModel
 
 requires_transformers = pytest.mark.skipif(
@@ -667,3 +669,375 @@ def test_model_trainer_guards(minimal_instance_centered_instance_ckpt):
     with pytest.raises(ValueError, match="Resuming distillation stage 2"):
         setup(distillation={"stage": 2}, resume_ckpt_path="last.ckpt")
     assert setup(distillation={"teacher": str(ckpt)}).distiller.stage == 1
+
+
+# ------------------------------------------------------------ node weighting
+
+GROUPS_HALF = {"shared/": 0.5, "*": 0.5}
+
+
+def test_node_group_weights():
+    names = ["shared/a", "shared/b"] + [f"set_a/n{i}" for i in range(8)]
+    w = node_group_weights(names, GROUPS_HALF)
+    assert w == pytest.approx([2.5, 2.5] + [0.625] * 8)
+    assert sum(w[:2]) == pytest.approx(sum(w[2:]))  # half each
+    assert sum(w) == pytest.approx(len(names))  # mean 1
+    # The longest matching prefix wins; "*" takes the rest.
+    w = node_group_weights(
+        ["a/x", "a/y", "b/x", "c/x"], {"*": 1.0, "a/": 1.0, "a/x": 1.0, "b/": 1.0}
+    )
+    # Groups: "*" {c/x}, "a/" {a/y}, "a/x" {a/x}, "b/" {b/x}: one node each.
+    assert w == pytest.approx([1.0, 1.0, 1.0, 1.0])
+    w = node_group_weights(["a/x", "a/y", "b/x", "c/x"], {"*": 1.0, "a/": 2.0})
+    assert w == pytest.approx([4 / 3, 4 / 3, 2 / 3, 2 / 3])  # 2/3 vs 1/3 of it
+    # Shares of groups with no distilled node are dropped.
+    w = node_group_weights(["a/x", "b/x"], {"a/": 0.2, "z/": 0.6, "*": 0.2})
+    assert w == pytest.approx([1.0, 1.0])
+    # Shares proportional to the group sizes = every node weighs 1.
+    w = node_group_weights(names, {"shared/": 2, "*": 8})
+    assert w == pytest.approx([1.0] * 10)
+    # Every node must match a group.
+    with pytest.raises(ValueError, match="match no node group"):
+        node_group_weights(["b/x"], {"a/": 1.0})
+    with pytest.raises(ValueError, match="> 0"):
+        node_group_weights(["a/x"], {"a/": 0.0})
+
+
+@pytest.mark.parametrize(
+    "groups, match",
+    [
+        ([{"prefixes": ["a/"], "share": 1.0}], "must map"),
+        ("shared/", "must map"),
+        ({}, "at least one"),
+        ({"a/": -1}, "> 0"),
+        ({"a/": 0}, "> 0"),
+        ({"a/": float("nan")}, "> 0"),
+        ({"a/": "x"}, "node_groups"),
+    ],
+)
+def test_node_groups_validation(groups, match):
+    with pytest.raises(ValueError, match=match):
+        DistillationConfig(teacher="t", node_groups=groups)
+
+
+def test_node_groups_config(config):
+    cfg = DistillationConfig(teacher="t")
+    assert cfg.node_groups is None and cfg.probpose_node_weights is False
+    cfg = DistillationConfig(teacher="t", node_groups=GROUPS_HALF)
+    assert cfg.node_groups == GROUPS_HALF
+    job = config.copy()
+    job.trainer_config.distillation = {
+        "teacher": "x",
+        "mask_unlabeled_nodes": False,
+        "node_groups": GROUPS_HALF,
+        "probpose_node_weights": True,
+    }
+    out = verify_training_cfg(job)
+    assert OmegaConf.to_container(out.trainer_config.distillation.node_groups) == (
+        GROUPS_HALF
+    )
+    assert out.trainer_config.distillation.probpose_node_weights is True
+    job.trainer_config.distillation = {"teacher": "x", "node_groups": {"*": -1.0}}
+    with pytest.raises(ValueError, match="> 0"):
+        verify_training_cfg(job)
+
+
+class _FakeTeacher(torch.nn.Module):
+    """Returns fixed confmaps and ProbPose logits, whatever the input."""
+
+    def __init__(self, cms, pp):
+        super().__init__()
+        self.cms, self.pp = cms, pp
+
+    def forward(self, x, return_backbone_outputs=False, **kwargs):
+        out = {HEAD: self.cms, "ProbPoseHead": self.pp}
+        return out, {"middle_output": torch.zeros(1)}
+
+
+def _fake_kd(n_nodes=4, b=2, seed=0, **kwargs):
+    """A distiller over a fake teacher, the student's outputs and the expectations."""
+    g = torch.Generator().manual_seed(seed)
+    t_cms = torch.rand(b, n_nodes, 8, 8, generator=g)
+    t_pp = torch.randn(b, n_nodes, 3, generator=g)
+    s_out = {
+        HEAD: torch.rand(b, n_nodes, 8, 8, generator=g),
+        "ProbPoseHead": torch.randn(b, n_nodes, 3, generator=g),
+    }
+    d = Distiller(
+        _FakeTeacher(t_cms, t_pp),
+        stage=1,
+        student_head=HEAD,
+        teacher_head=HEAD,
+        student_idx=list(range(n_nodes)),
+        teacher_idx=list(range(n_nodes)),
+        alpha=0.0,
+        probpose_kd_weight=1.0,
+        **kwargs,
+    )
+    hm = ((s_out[HEAD] - t_cms) ** 2).mean(dim=(2, 3))  # (B, K)
+    pp = ((torch.sigmoid(s_out["ProbPoseHead"]) - torch.sigmoid(t_pp)) ** 2).mean(
+        dim=-1
+    )
+    return d, s_out, hm, pp
+
+
+def _terms(d, s_out, node_weights):
+    return d.loss_terms(torch.zeros(2, 1, 16, 16), s_out, {}, {}, node_weights)
+
+
+def _wmean(per, w):
+    w = w.expand_as(per)
+    return (per * w).sum() / w.sum()
+
+
+# Node 3 is unlabeled in sample 0, node 1 in sample 1.
+MASK = torch.tensor([[1.0, 1.0, 1.0, 0.0], [1.0, 0.0, 1.0, 1.0]])
+NAMES = ["shared/a", "shared/b", "set_a/c", "set_a/d"]
+
+
+def test_probpose_term_default_unweighted():
+    """Default: the ProbPose term ignores the mask (as before this option)."""
+    d, s_out, hm, pp = _fake_kd()
+    terms = _terms(d, s_out, MASK)
+    torch.testing.assert_close(terms["heatmap"], _wmean(hm, MASK))
+    torch.testing.assert_close(terms["probpose"], pp.mean())
+
+
+def test_probpose_term_weighted_by_mask():
+    d, s_out, hm, pp = _fake_kd(probpose_node_weights=True)
+    terms = _terms(d, s_out, MASK)
+    torch.testing.assert_close(terms["heatmap"], _wmean(hm, MASK))
+    torch.testing.assert_close(terms["probpose"], _wmean(pp, MASK))
+    # The unlabeled (sample, node) pairs get no gradient through the term.
+    s_pp = s_out["ProbPoseHead"].clone().requires_grad_(True)
+    out = dict(s_out, ProbPoseHead=s_pp)
+    _terms(d, out, MASK)["probpose"].backward()
+    assert s_pp.grad[0, 3].abs().sum() == 0 and s_pp.grad[1, 1].abs().sum() == 0
+    assert s_pp.grad[0, 1].abs().sum() > 0
+    # Mask off: nothing to follow, every node counts.
+    d.mask_unlabeled_nodes = False
+    terms = _terms(d, s_out, MASK)
+    torch.testing.assert_close(terms["heatmap"], hm.mean())
+    torch.testing.assert_close(terms["probpose"], pp.mean())
+    # Without node_weights in the batch.
+    d.mask_unlabeled_nodes = True
+    torch.testing.assert_close(_terms(d, s_out, None)["probpose"], pp.mean())
+
+
+@pytest.mark.parametrize("probpose_node_weights", [False, True])
+@pytest.mark.parametrize("mask_on", [False, True])
+def test_group_weights_with_and_without_mask(mask_on, probpose_node_weights):
+    gw = torch.tensor(node_group_weights(NAMES, GROUPS_HALF))
+    assert gw.tolist() == pytest.approx([1.0, 1.0, 1.0, 1.0])  # 2 + 2 nodes
+    # 1 shared node and 3 others: the shared node carries half on its own.
+    names = ["shared/a", "set_a/b", "set_a/c", "set_b/d"]
+    gw = torch.tensor(node_group_weights(names, GROUPS_HALF))
+    assert gw.tolist() == pytest.approx([2.0, 2 / 3, 2 / 3, 2 / 3])
+    d, s_out, hm, pp = _fake_kd(
+        mask_unlabeled_nodes=mask_on,
+        node_group_weights=gw.tolist(),
+        probpose_node_weights=probpose_node_weights,
+    )
+    terms = _terms(d, s_out, MASK)
+    hm_w = MASK * gw if mask_on else gw
+    pp_w = MASK * gw if (mask_on and probpose_node_weights) else gw
+    torch.testing.assert_close(terms["heatmap"], _wmean(hm, hm_w))
+    torch.testing.assert_close(terms["probpose"], _wmean(pp, pp_w))
+    if not mask_on:
+        # Every channel distilled: the shared node gets half of each term.
+        share = (hm[:, 0] * gw[0]).sum() / (hm * gw).sum()
+        torch.testing.assert_close(
+            share, hm[:, 0].sum() / (hm[:, 0].sum() + hm[:, 1:].sum() / 3)
+        )
+
+
+def test_group_weights_with_kept_indices():
+    """``canonical_node_indices`` keeps nodes in the mask; group weights still apply."""
+    gw = node_group_weights(NAMES, {"shared/": 3, "*": 1})
+    d, s_out, hm, pp = _fake_kd(node_group_weights=gw, canonical_node_indices=[1])
+    kept = MASK.clone()
+    kept[:, 1] = 1.0
+    w = kept * torch.tensor(gw)
+    torch.testing.assert_close(_terms(d, s_out, MASK)["heatmap"], _wmean(hm, w))
+
+
+def test_group_weights_follow_device_and_dtype():
+    d, *_ = _fake_kd(node_group_weights=[1.0, 1.0, 1.0, 1.0])
+    d.to(torch.float64)
+    assert d.node_group_weights.dtype == torch.float64
+    assert "node_group_weights" not in "".join(d.state_dict())
+    with pytest.raises(ValueError, match="4 distilled nodes"):
+        _fake_kd(node_group_weights=[1.0, 1.0])
+
+
+def _release_terms(d, x, out, bb, batch, node_weights):
+    """The heatmap / feature / ProbPose terms as computed before ``node_groups``."""
+    t_out, t_feat = d.run_teacher(x, batch, bb)
+    t_cms = t_out[d.teacher_head][:, d.teacher_idx].float()
+    s_cms = out[d.student_head][:, d.student_idx]
+    w = None
+    if d.mask_unlabeled_nodes and node_weights is not None:
+        w = node_weights[:, d.student_idx]
+    terms = {"heatmap": compute_weighted_mse_loss(s_cms.float(), t_cms, w)}
+    if d.projector is not None:
+        terms["feat"] = F.mse_loss(d.projector(bb["middle_output"]).float(), t_feat)
+    if "ProbPoseHead" in out and "ProbPoseHead" in t_out:
+        terms["probpose"] = F.mse_loss(
+            torch.sigmoid(out["ProbPoseHead"][:, d.student_idx].float()),
+            torch.sigmoid(t_out["ProbPoseHead"][:, d.teacher_idx].float()),
+        )
+    return terms
+
+
+@pytest.mark.parametrize("mask", [True, False])
+def test_default_loss_is_bit_identical(minimal_instance_centered_instance_ckpt, mask):
+    """Without the new options the loss on a fixed batch is exactly as before."""
+    ckpt = minimal_instance_centered_instance_ckpt
+    student = _student(ckpt, part_names=["B", "C", "A"])
+    d = attach_distillation(
+        student, {"teacher": str(ckpt), "alpha": 0.5, "mask_unlabeled_nodes": mask}
+    )
+    assert d.node_group_weights is None and d.probpose_node_weights is False
+    w = torch.tensor([[1.0, 1.0, 0.0], [1.0, 0.0, 1.0]])
+    batch = _batch(3, node_weights=w[:, None, :])
+    x = torch.squeeze(batch["instance_image"], dim=1)
+    out, bb = student.model(x, return_backbone_outputs=True)
+    terms = d.loss_terms(x, out, bb, batch, w)
+    ref = _release_terms(d, x, out, bb, batch, w)
+    assert set(terms) == set(ref)
+    for k in ref:
+        assert torch.equal(terms[k], ref[k]), k
+    # And the ProbPose term, on fixed outputs.
+    fd, s_out, _, _ = _fake_kd(mask_unlabeled_nodes=mask)
+    xs = torch.zeros(2, 1, 16, 16)
+    new = fd.loss_terms(xs, s_out, {}, {}, MASK)
+    ref = _release_terms(fd, xs, s_out, {}, {}, MASK)
+    for k in ("heatmap", "probpose"):
+        assert torch.equal(new[k], ref[k]), k
+
+
+def test_attach_node_groups(minimal_instance_centered_instance_ckpt):
+    ckpt = minimal_instance_centered_instance_ckpt
+    groups = {"A": 0.5, "*": 0.5}
+    student = _student(ckpt, part_names=["B", "C", "A"])
+    d = attach_distillation(
+        student,
+        {
+            "teacher": str(ckpt),
+            "alpha": 0.0,
+            "node_groups": groups,
+            "probpose_node_weights": True,
+        },
+    )
+    # Distilled (shared) student nodes: B (channel 0) and A (channel 2).
+    assert d.node_group_weights.tolist() == pytest.approx([1.0, 1.0])
+    assert d.probpose_node_weights is True
+    student = _student(ckpt, part_names=["B", "C", "A"])
+    d2 = attach_distillation(
+        student, OmegaConf.create({"stage": 2, "node_groups": groups})
+    )
+    # Stage 2 distills all three student nodes: A half, B and C a quarter each.
+    assert d2.node_group_weights.tolist() == pytest.approx([0.75, 0.75, 1.5])
+
+
+def test_supervised_loss_keeps_node_mask(minimal_instance_centered_instance_ckpt):
+    """The student's own loss masks unlabeled nodes whatever the distiller does."""
+    ckpt = minimal_instance_centered_instance_ckpt
+    student = _student(ckpt, part_names=["B", "C", "A"])
+    d = attach_distillation(
+        student,
+        {
+            "teacher": str(ckpt),
+            "alpha": 0.0,
+            "decay": "none",
+            "mask_unlabeled_nodes": False,
+            "node_groups": GROUPS_HALF,
+        },
+    )
+    w = torch.tensor([[1.0, 1.0, 0.0], [1.0, 0.0, 1.0]])
+    batch = _batch(3, node_weights=w[:, None, :])
+    student.log = lambda *a, **k: None
+    supervised = _supervised(student, batch)
+    x = torch.squeeze(batch["instance_image"], dim=1)
+    y = torch.squeeze(batch["confidence_maps"], dim=1)
+    out = student.model(x)
+    torch.testing.assert_close(supervised, compute_weighted_mse_loss(out[HEAD], y, w))
+    out, bb = student.model(x, return_backbone_outputs=True)
+    terms = d.loss_terms(x, out, bb, batch, w)
+    total = student.training_step(batch, 0)
+    torch.testing.assert_close(total, supervised + terms["heatmap"])
+    # The batch's node weights are untouched by the distiller.
+    assert torch.equal(batch["node_weights"][:, 0], w)
+
+
+def test_warns_when_only_the_student_is_view_factored(
+    minimal_instance_centered_instance_ckpt,
+):
+    from loguru import logger
+
+    ckpt = minimal_instance_centered_instance_ckpt
+    messages = []
+    sink = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        student = _student(ckpt, part_names=["B", "C", "A"])
+        attach_distillation(student, {"teacher": str(ckpt), "alpha": 0.0})
+        assert not any("chirality_view_factored" in m for m in messages)
+        student.model.chirality_view_factored = True
+        attach_distillation(student, {"teacher": str(ckpt), "alpha": 0.0})
+    finally:
+        logger.remove(sink)
+    assert any("chirality_view_factored" in m for m in messages)
+
+
+def test_data_group_weights_do_not_reach_the_distiller(
+    minimal_instance_centered_instance_ckpt,
+):
+    """With both group options and the mask on, the distillation terms are weighted
+    by the labeled mask times ``distillation.node_groups`` only."""
+    from sleap_nn.data.node_weights import NodeGroupWeighting
+
+    ckpt = minimal_instance_centered_instance_ckpt
+    student = _student(ckpt, part_names=["B", "C", "A"])
+    # data_config.node_group_weights: B x4, the rest x1 (supervised loss only).
+    student.node_group_weighting = NodeGroupWeighting(
+        ["B", "C", "A"], {"B": 4.0, "*": 1.0}, "fixed"
+    )
+    d = attach_distillation(
+        student,
+        {
+            "teacher": str(ckpt),
+            "alpha": 0.0,
+            "decay": "none",
+            "node_groups": {"A": 0.75, "*": 0.25},
+        },
+    )
+    # Distilled student nodes: B (channel 0), A (channel 2): A 1.5, B 0.5.
+    gw = torch.tensor([0.5, 1.5])
+    assert d.node_group_weights.tolist() == pytest.approx(gw.tolist())
+    mask = torch.tensor([[1.0, 1.0, 0.0], [1.0, 0.0, 1.0]])
+    batch = _batch(3, node_weights=mask[:, None, :])
+    seen = {}
+    orig = d.loss_terms
+
+    def spy(*args, **kwargs):
+        seen["node_weights"] = args[4]
+        seen["terms"] = orig(*args, **kwargs)
+        return seen["terms"]
+
+    d.loss_terms = spy
+    student.log = lambda *a, **k: None
+    total = student.training_step(batch, 0)
+    # The distiller got the plain mask, not the data group weights.
+    assert torch.equal(seen["node_weights"], mask)
+    x = torch.squeeze(batch["instance_image"], dim=1)
+    out = student.model(x)
+    t = d.teacher(x)[HEAD][:, [1, 0]]
+    per = ((out[HEAD][:, [0, 2]] - t) ** 2).mean(dim=(2, 3))
+    w = mask[:, [0, 2]] * gw
+    expected = (per * w).sum() / w.sum()
+    torch.testing.assert_close(seen["terms"]["heatmap"], expected)
+    # The supervised loss still carries the data group weights.
+    y = torch.squeeze(batch["confidence_maps"], dim=1)
+    sup_w = mask * torch.tensor([4.0, 1.0, 1.0])
+    supervised = compute_weighted_mse_loss(out[HEAD], y, sup_w)
+    torch.testing.assert_close(total, supervised + expected)

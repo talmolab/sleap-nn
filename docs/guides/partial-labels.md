@@ -186,8 +186,10 @@ of centered-instance models), so each channel gets its own group's share. They r
 every loss term that uses the weight values: the confidence-map loss (train and
 `val/loss`, and the per-file `val/<name>/loss`), the ProbPose BCE (from its own label
 mask), the image-correlation coordinate loss, the SimCC KL loss, the `decoded`
-coordinate loss, the chain losses' gradient-norm scaling and the distillation heatmap
-term. Terms that only use "labeled or not" (chirality targets, the expected-OKS head,
+coordinate loss and the chain losses' gradient-norm scaling. Distillation terms get
+the labeled mask without them and are weighted by group only by
+`trainer_config.distillation.node_groups` (see
+[Distillation](distillation.md#distilling-every-node-of-a-merged-skeleton)). Terms that only use "labeled or not" (chirality targets, the expected-OKS head,
 `train/confmaps/<node>`) are unchanged. A batch without `node_weights` (every node
 labeled) is weighted as all ones.
 

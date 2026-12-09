@@ -1090,7 +1090,33 @@ class DistillationConfig:
             ``node_weights`` (data_config.node_loss_mask), so nodes the sample's
             source did not label get no teacher signal. ``False`` distills every
             shared node everywhere (DWPose's unmasked logit loss). No effect
-            without ``node_weights`` in the batch. *Default*: ``True``.
+            without ``node_weights`` in the batch. The ProbPose term follows it
+            only with ``probpose_node_weights``. *Default*: ``True``.
+        canonical_node_indices: (List[int]) Student node indices that
+            ``mask_unlabeled_nodes`` keeps at weight 1 on every sample, so they
+            are distilled even where the sample's source did not label them.
+            *Default*: ``None``.
+        node_groups: (Dict[str, float]) Per-node weights of the distillation
+            terms that work per node (heatmap, ProbPose), by node-name group, so a
+            few nodes of one kind keep a set share of the loss next to many of
+            another. The same mapping as ``data_config.node_group_weights.groups``:
+            node-name prefix -> share (> 0); a node belongs to the group of the
+            longest prefix it starts with, ``"*"`` takes every node no other
+            prefix matches, and every distilled node must match one. A group's
+            share is spread equally over its distilled nodes; shares are
+            renormalized over the groups that have one. Applied on every sample
+            whether or not the node is labeled; with ``mask_unlabeled_nodes`` the
+            weight is the ``node_weights`` mask times this. The distillation terms
+            are weighted by this only, never by ``data_config.node_group_weights``.
+            E.g. ``{"shared/": 0.5, "*": 0.5}`` gives the ``shared/*`` nodes half
+            of each term and all other nodes the other half. Not for box
+            detectors. *Default*: ``None`` (every node weighs the same).
+        probpose_node_weights: (bool) With ``mask_unlabeled_nodes``, weight the
+            ProbPose term (``probpose_kd_weight``) by the ``node_weights`` mask
+            as the heatmap term is, so the student is not pulled toward the
+            teacher's visibility on nodes the sample's source did not label.
+            ``False`` keeps the ProbPose term over every shared node (weighted
+            only by ``node_groups``). *Default*: ``False``.
         trainable: (List[str]) Stage 2: selectors (as in
             ``model_config.init_from``) of what is re-initialized and trained;
             everything else is frozen. Use e.g. ``["head", "backbone.vit_dec"]``
@@ -1158,6 +1184,13 @@ class DistillationConfig:
             attr, value
         ),
     )
+    node_groups: Optional[Dict[str, float]] = field(
+        default=None,
+        validator=lambda instance, attr, value: instance.validate_node_groups(
+            attr, value
+        ),
+    )
+    probpose_node_weights: bool = False
     trainable: Optional[List[str]] = None
     teacher_precision: str = field(
         default="bf16", validator=validators.in_(["bf16", "32"])
@@ -1188,6 +1221,30 @@ class DistillationConfig:
                     "trainer_config.distillation.canonical_node_indices entries must be "
                     f"non-negative ints, got {item!r}."
                 )
+
+    def validate_node_groups(self, attr=None, value=None):
+        """``node_groups``: a mapping like ``data_config.node_group_weights.groups``."""
+        if value is None:
+            return
+        from collections.abc import Mapping
+
+        from omegaconf import OmegaConf
+
+        from sleap_nn.config.data_config import _validate_node_groups
+
+        if OmegaConf.is_config(value):
+            value = OmegaConf.to_container(value)
+        try:
+            if not isinstance(value, Mapping):
+                raise ValueError(
+                    "must map node-name prefixes to shares, e.g. "
+                    f'{{"shared/": 0.5, "*": 0.5}}, got {value!r}.'
+                )
+            _validate_node_groups(self, attr, value)
+        except (TypeError, ValueError) as e:
+            message = f"trainer_config.distillation.node_groups: {e}"
+            logger.error(message)
+            raise ValueError(message) from e
 
     def validate_teacher_crop_size(self, attr=None, new=None):
         """`teacher_crop_size`: an int or `[height, width]`, stage 1 only.

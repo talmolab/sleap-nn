@@ -214,6 +214,83 @@ DWPose's choice: the teacher then fills in nodes the annotators left out. To
 keep masking enabled for most nodes while always distilling a specific subset of
 shared nodes, set `canonical_node_indices` to their student node indices.
 
+The ProbPose term (`probpose_kd_weight`) is computed over every shared node
+unless `probpose_node_weights: true`, which weights it by the same mask as the
+heatmap term, so the student is not pulled toward the teacher's visibility
+output on nodes whose heatmaps it is not distilling. It is off by default to
+keep earlier runs reproducible.
+
+### Which terms are weighted per node
+
+| Term | Per node? | `node_weights` mask (`mask_unlabeled_nodes`) | `node_groups` |
+|------|-----------|-----------------------------------------------|---------------|
+| Heatmap (`beta`, stage 2 `gamma`) | yes | yes | yes |
+| ProbPose (`probpose_kd_weight`) | yes | only with `probpose_node_weights` | yes |
+| Feature (`alpha`) and Gram (`gram_kd_weight`) | no (backbone features) | no | no |
+| EOKS (`eoks_kd_weight`) | no (one value per crop) | no | no |
+| Chirality (`chirality_kd_weight`) | no (one logit per crop) | no | no |
+
+The student's own supervised loss always uses the batch's `node_weights`
+(`data_config.node_loss_mask`), whatever the distillation options are.
+
+### Distilling every node of a merged skeleton
+
+When one model is trained on several datasets that each label their own nodes
+(a merged skeleton: a few nodes every dataset shares and many nodes that only
+one dataset labels), the teacher predicts every node on every crop. Set
+`mask_unlabeled_nodes: false` so the student learns the teacher's output for
+every node on every crop, including nodes the crop's own dataset never
+labeled.
+
+An unweighted mean over the channels then gives each group of nodes a share of
+the loss proportional to its size: with 40 shared nodes and 600 others, about
+94% of the heatmap term comes from the others. `node_groups` sets the shares
+instead:
+
+```yaml
+trainer_config:
+  distillation:
+    teacher: /runs/teacher
+    mask_unlabeled_nodes: false   # every node on every crop
+    node_groups:
+      "shared/": 0.5              # nodes whose names start with "shared/"
+      "*": 0.5                    # every other node
+```
+
+Groups are defined as in `data_config.node_group_weights.groups` (see
+[Partially labeled skeletons](partial-labels.md)): a node belongs to the group
+of the longest prefix its name starts with, `"*"` takes every node no other
+prefix matches, every distilled node must match one, and each share is > 0. A
+group's share is spread equally over its distilled nodes and shares are
+renormalized over the groups that have one, so the weights are fixed for the
+run. They apply to the heatmap and ProbPose terms on every sample whether or
+not the node is labeled. With `mask_unlabeled_nodes: true` a node's weight is
+the mask times its group weight: a sample that labels only part of a group
+contributes those nodes at the group's per-node weight. The log lists each
+group's node count and share at setup.
+
+`data_config.node_group_weights` weights the supervised loss only: the
+distillation terms always get the plain labeled mask, so the two options can be
+set together without weighting the distillation terms twice.
+
+### Teacher and student skeletons
+
+Nodes are matched by name. With the same skeleton every node is distilled;
+with a student that has a subset of the teacher's nodes (or a superset), only
+the nodes they share are, and `node_groups` is resolved over those. Teacher
+nodes the student lacks are ignored; student nodes the teacher lacks get only
+the supervised loss.
+
+With view-factored chirality (`chirality_view_factored: true`) the student's
+training targets put the left/right channels of each crop in one handedness
+order. A teacher trained the same way is run with `chirality_prior="negative"`
+and returns its outputs in that order too. A teacher trained without it
+returns anatomical left and right, which disagree with those targets on every
+crop of the other handedness; setup warns about this combination. Teacher and
+student must also be trained with the same
+`data_config.preprocessing.chirality_no_swap_files`, otherwise their left/right
+order disagrees on crops of the exempt files.
+
 ---
 
 ## Teacher resolution
@@ -324,8 +401,10 @@ distillation run (`resume_ckpt_path`) restores it. Resuming stage 2 needs
 | `min_weight` | `0.0` | Lower floor of `r(t)` for `linear` and `cosine` decay, in `[0, 1]` |
 | `teacher_input_scale` | `1.0` | Student crop → teacher input resampling factor (exclusive with `teacher_crop_size`) |
 | `teacher_crop_size` | `null` | Stage 1 with `crop_pipeline: warp`: real high-resolution teacher crop `[height, width]` cut from the same frame |
-| `mask_unlabeled_nodes` | `true` | Weight the heatmap term by `node_weights` |
+| `mask_unlabeled_nodes` | `true` | Weight the heatmap term (and, with `probpose_node_weights`, the ProbPose term) by `node_weights` |
 | `canonical_node_indices` | `null` | Optional student node indices kept unmasked even when `mask_unlabeled_nodes: true` |
+| `node_groups` | `null` | Per-node weights of the heatmap and ProbPose terms by node-name prefix group: `{prefix: share, ..., "*": share}` (see [Distilling every node of a merged skeleton](#distilling-every-node-of-a-merged-skeleton)) |
+| `probpose_node_weights` | `false` | Also weight the ProbPose term by the `node_weights` mask, like the heatmap term |
 | `trainable` | `null` | Stage 2: what is re-initialized and trained (`[head]`) |
 | `teacher_precision` | `bf16` | `bf16` or `32` |
 | `teacher_score_threshold` | `0.5` | Box detectors: teacher detections with at least this score are the distillation targets |

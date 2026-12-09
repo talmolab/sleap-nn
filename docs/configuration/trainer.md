@@ -557,12 +557,17 @@ trainer_config:
     beta: 1.0                 # heatmap loss weight
     teacher_crop_size: [384, 288]  # warp crops: the teacher gets its own 384x288 crop
     # teacher_input_scale: 1.5     # other crop paths: the student crop upsampled
+    # mask_unlabeled_nodes: false  # distill every shared node on every crop
+    # node_groups: {"shared/": 0.5, "*": 0.5}  # per-node weights by name prefix
 ```
 
 The teacher stays frozen and outside the checkpoint; stage-1 distillation weights
 support `linear`, `cosine` (with `min_weight` floor), or `none` decay, and pose
 distillation also supports Gram subspace and auxiliary head KD (`gram_kd_*`,
-`probpose_kd_weight`, `eoks_kd_weight`, `chirality_kd_weight`). Box detectors
+`probpose_kd_weight`, `eoks_kd_weight`, `chirality_kd_weight`). The heatmap and
+ProbPose terms can be weighted per node: by the batch's node mask
+(`mask_unlabeled_nodes`, and `probpose_node_weights` for ProbPose) and by
+node-name groups with a set share each (`node_groups`). Box detectors
 (`bbox_*`, experimental, stage 1) learn from a box-detector teacher's detections
 instead of heatmaps (`teacher_score_threshold`, default `0.5`). See
 [Distillation](../guides/distillation.md).
