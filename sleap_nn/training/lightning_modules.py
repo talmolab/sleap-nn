@@ -707,6 +707,15 @@ class LightningModel(L.LightningModule):
         if model_type == "centered_instance":
             # Experimental `trainer_config.coordinate_losses` (None when unset).
             lightning_model.coord_losses = build_coordinate_losses(config)
+            # Files exempt from the view-factored left/right swap (their samples
+            # carry `chirality_no_swap`); every rank then logs their accuracy.
+            lightning_model._chirality_no_swap_files = bool(
+                OmegaConf.select(
+                    config,
+                    "data_config.preprocessing.chirality_no_swap_files",
+                    default=None,
+                )
+            )
             lightning_model.chain_losses = _build_chain_losses(
                 config, lightning_model.model
             )
@@ -2545,6 +2554,13 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         )
         #: Per-stage ``[[correct pos, neg], [count pos, neg]]`` sums of this epoch.
         self._epoch_chirality: Dict[str, torch.Tensor] = {}
+        #: Per-stage ``[correct, count]`` of the samples exempt from the
+        #: view-factored swap (``chirality_no_swap``) this epoch.
+        self._epoch_chirality_exempt: Dict[str, torch.Tensor] = {}
+        #: Whether training files are exempt from the swap
+        #: (``data_config.preprocessing.chirality_no_swap_files``; set by
+        #: `get_lightning_model_from_config`).
+        self._chirality_no_swap_files = False
         self._chirality_loss_weight = float(
             getattr(cm_cfg, "chirality_loss_weight", 0.0005) or 0.0
         )
@@ -2606,6 +2622,33 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         for li, ri in pairs:
             flip_idx[li], flip_idx[ri] = ri, li
         return ant_idx, post_idx, pairs, flip_idx
+
+    @staticmethod
+    def _chirality_no_swap(
+        batch: Dict,
+        ch_targets: torch.Tensor,
+        ch_valid: torch.Tensor,
+        ch_signed: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Chirality targets with the batch's ``chirality_no_swap`` samples exempt.
+
+        Exempt samples (from files listed in
+        ``data_config.preprocessing.chirality_no_swap_files``) get signed prior
+        ``0`` (no view-factored swap) and the "do not swap" chirality target; see
+        :func:`~sleap_nn.architectures.probpose.apply_chirality_no_swap`. Without
+        the key, returns the inputs and ``None``.
+        """
+        no_swap = batch.get("chirality_no_swap", None)
+        if no_swap is None:
+            return ch_targets, ch_valid, ch_signed, None
+        from sleap_nn.architectures.probpose import apply_chirality_no_swap
+
+        no_swap = torch.as_tensor(no_swap, device=ch_targets.device).reshape(-1)
+        no_swap = no_swap.to(dtype=torch.bool)
+        ch_targets, ch_valid, ch_signed = apply_chirality_no_swap(
+            ch_targets, ch_valid, ch_signed, no_swap
+        )
+        return ch_targets, ch_valid, ch_signed, no_swap
 
     def _apply_view_factored_targets(
         self,
@@ -2887,32 +2930,63 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         """Log the overall chirality accuracy and accumulate the per-class ones.
 
         The per-class sums stay on the device (no host sync per step);
-        `_log_epoch_chirality` logs them at the end of the epoch.
+        `_log_epoch_chirality` logs them at the end of the epoch. With samples
+        exempt from the view-factored swap (``chirality_exempt_*`` metrics), a
+        batch may hold no other sample, so the overall accuracy is pooled over
+        the epoch's samples and logged there instead of per step.
         """
-        self._log_epoch(f"{stage}/chirality_acc", metrics["chirality_acc"])
+        if "chirality_exempt_count" not in metrics:
+            self._log_epoch(f"{stage}/chirality_acc", metrics["chirality_acc"])
         counts = torch.stack([metrics[f"chirality_{c}_count"] for c in ("pos", "neg")])
         accs = torch.stack([metrics[f"chirality_{c}_acc"] for c in ("pos", "neg")])
         # A class missing from the batch has accuracy NaN and count 0.
         sums = torch.stack([torch.nan_to_num(accs, nan=0.0) * counts, counts]).detach()
         total = self._epoch_chirality.get(stage)
         self._epoch_chirality[stage] = sums if total is None else total + sums
+        if "chirality_exempt_count" in metrics:
+            n = metrics["chirality_exempt_count"]
+            ex = torch.stack(
+                [torch.nan_to_num(metrics["chirality_exempt_acc"], nan=0.0) * n, n]
+            ).detach()
+            total = self._epoch_chirality_exempt.get(stage)
+            self._epoch_chirality_exempt[stage] = ex if total is None else total + ex
 
     def _log_epoch_chirality(self, stage: str) -> None:
         """Log ``{stage}/chirality_{pos,neg}_acc`` over the epoch's samples.
 
         A class with no samples this epoch is not logged. A collective under DDP
         (the sums are reduced across ranks), so every rank of a model with a
-        chirality head calls it, and then logs the same keys.
+        chirality head calls it, and then logs the same keys. With files exempt
+        from the view-factored swap, ``{stage}/chirality_exempt_acc`` is the
+        accuracy on their samples (the "do not swap" class), and
+        ``{stage}/chirality_acc`` the accuracy on the other samples.
         """
         if getattr(self.model, "chirality_head", None) is None:
             return
         sums = self._epoch_chirality.pop(stage, None)
         if sums is None:
             sums = torch.zeros(2, 2, device=self.device)
+        exempt = getattr(self, "_epoch_chirality_exempt", {}).pop(stage, None)
+        if getattr(self, "_chirality_no_swap_files", False) or (
+            exempt is not None and self.trainer.world_size == 1
+        ):
+            if exempt is None:
+                exempt = torch.zeros(2, device=self.device)
+            sums = torch.cat([sums, exempt.reshape(2, 1)], dim=1)
         if self.trainer.world_size > 1:
             sums = self.trainer.strategy.reduce(sums, reduce_op="sum")
         correct, counts = sums.tolist()
-        for cls, n_correct, n in zip(("pos", "neg"), correct, counts):
+        if len(counts) == 3 and counts[0] + counts[1] > 0:
+            # With exempt samples: the accuracy over the others, pooled.
+            self.log(
+                f"{stage}/chirality_acc",
+                (correct[0] + correct[1]) / (counts[0] + counts[1]),
+                prog_bar=False,
+                on_step=False,
+                on_epoch=True,
+                sync_dist=False,
+            )
+        for cls, n_correct, n in zip(("pos", "neg", "exempt"), correct, counts):
             if n > 0:
                 self.log(
                     f"{stage}/chirality_{cls}_acc",
@@ -2996,6 +3070,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         dataset_id: Optional[torch.Tensor] = None,
         ch_targets: Optional[torch.Tensor] = None,
         ch_valid: Optional[torch.Tensor] = None,
+        ch_exempt: Optional[torch.Tensor] = None,
     ):
         """``total`` plus the experimental training terms (each absent when off).
 
@@ -3048,6 +3123,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                     ch_targets,
                     ch_valid,
                     pos_weight=getattr(self, "_chirality_pos_weight", 1.0),
+                    exempt=ch_exempt,
                 )
                 self._log_epoch("train/chirality_loss", ch_loss.detach())
                 self._log_chirality_metrics("train", ch_m)
@@ -3196,7 +3272,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         n_nodes = int(self.model.simcc_head.num_nodes)
         prompt = self._prompt_from_batch(batch, X)
 
-        ch_targets = ch_valid = ch_signed = None
+        ch_targets = ch_valid = ch_signed = ch_exempt = None
         need_chirality = (
             getattr(self.model, "chirality_head", None) is not None
             or self._chirality_view_factored
@@ -3217,6 +3293,10 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 self._chirality_post_idx,
                 self._chirality_pairs,
                 metadata_sign=meta_sign,
+            )
+            # Samples of files exempt from the view-factored swap.
+            ch_targets, ch_valid, ch_signed, ch_exempt = self._chirality_no_swap(
+                batch, ch_targets, ch_valid, ch_signed
             )
 
         # Exact algebraic view-factored chirality: permute bilateral GT targets
@@ -3379,6 +3459,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                     ch_targets,
                     ch_valid,
                     pos_weight=getattr(self, "_chirality_pos_weight", 1.0),
+                    exempt=ch_exempt,
                 )
                 self._log_epoch("train/chirality_loss", ch_loss.detach())
                 self._log_chirality_metrics("train", ch_m)
@@ -3475,7 +3556,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 meta_sign = torch.as_tensor(
                     meta_sign, device=X.device, dtype=torch.float32
                 )
-            ch_tg, ch_vm, _ = compute_chirality_targets(
+            ch_tg, ch_vm, ch_sg = compute_chirality_targets(
                 batch["instance"].to(device=X.device),
                 nw,
                 self._chirality_ant_idx,
@@ -3483,11 +3564,13 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 self._chirality_pairs,
                 metadata_sign=meta_sign,
             )
+            ch_tg, ch_vm, _, ch_ex = self._chirality_no_swap(batch, ch_tg, ch_vm, ch_sg)
             _, ch_m = compute_chirality_loss(
                 val_outputs["ChiralityHead"],
                 ch_tg,
                 ch_vm,
                 pos_weight=getattr(self, "_chirality_pos_weight", 1.0),
+                exempt=ch_ex,
             )
             self._log_chirality_metrics("val", ch_m)
 
@@ -3576,7 +3659,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         X = normalize_on_gpu(X)
         prompt = self._prompt_from_batch(batch, X)
 
-        ch_targets = ch_valid = ch_signed = None
+        ch_targets = ch_valid = ch_signed = ch_exempt = None
         need_chirality = (
             getattr(self.model, "chirality_head", None) is not None
             or self._chirality_view_factored
@@ -3597,6 +3680,10 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 self._chirality_post_idx,
                 self._chirality_pairs,
                 metadata_sign=meta_sign,
+            )
+            # Samples of files exempt from the view-factored swap.
+            ch_targets, ch_valid, ch_signed, ch_exempt = self._chirality_no_swap(
+                batch, ch_targets, ch_valid, ch_signed
             )
 
         # Exact algebraic view-factored chirality: permute bilateral GT targets
@@ -3686,6 +3773,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             dataset_id=dataset_id,
             ch_targets=ch_targets,
             ch_valid=ch_valid,
+            ch_exempt=ch_exempt,
         )
         if coord is not None:
             # `loss` / `train/loss` stay the confmap loss; the term is added here.
@@ -3737,7 +3825,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 meta_sign = torch.as_tensor(
                     meta_sign, device=X.device, dtype=torch.float32
                 )
-            ch_tg, ch_vm, _ = compute_chirality_targets(
+            ch_tg, ch_vm, ch_sg = compute_chirality_targets(
                 batch["instance"].to(device=X.device),
                 nw,
                 self._chirality_ant_idx,
@@ -3745,11 +3833,13 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 self._chirality_pairs,
                 metadata_sign=meta_sign,
             )
+            ch_tg, ch_vm, _, ch_ex = self._chirality_no_swap(batch, ch_tg, ch_vm, ch_sg)
             _, ch_m = compute_chirality_loss(
                 val_outputs["ChiralityHead"],
                 ch_tg,
                 ch_vm,
                 pos_weight=getattr(self, "_chirality_pos_weight", 1.0),
+                exempt=ch_ex,
             )
             self._log_chirality_metrics("val", ch_m)
         if coord is not None:

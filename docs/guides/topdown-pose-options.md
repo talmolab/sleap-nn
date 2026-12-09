@@ -256,6 +256,53 @@ model_config:
   skipped during training and ONNX/JIT tracing so exported graphs stay
   static-shape and caller-controllable post-graph.
 
+### Files exempt from the swap
+
+The handedness sign is meaningful when the camera looks down or up at the
+animal: it tells which of the two views a crop shows. When a model trains on a
+merged skeleton across datasets from several camera views, some views do not
+fit that rule. In a side view the left and right landmarks nearly coincide in
+the image, so the sign is set by labelling noise and can change from one frame
+to the next for the same animal; the swap would then present the same image
+with left and right exchanged at random. List such files in
+`data_config.preprocessing.chirality_no_swap_files` (off by default):
+
+```yaml
+data_config:
+  train_labels_path: [top_a.slp, top_b.slp, side_a.slp, side_b.slp]
+  val_labels_path: [top_a.val.slp, side_a.val.slp]
+  preprocessing:
+    crop_pipeline: warp
+    chirality_no_swap_files: [side_a, side_a.val, side_b.slp]
+```
+
+- Entries match training and validation files as `file_scales` keys do: by path,
+  file name, or file name up to the first `.`; a validation split of a training
+  file matches that file. An entry that matches no file, or more than one, is an
+  error. It needs `chirality_view_factored: true` and a `centered_instance`
+  model (warp or legacy crop pipeline).
+- The samples of listed files carry a `chirality_no_swap` flag. Their targets,
+  keypoints, `node_weights` and ProbPose targets stay in labelled order, and
+  the chirality logit is trained towards the "do not swap" class (target `0`)
+  for every one of them, also when their keypoints give no sign. Other files
+  train exactly as before.
+- `{train,val}/chirality_acc` and `chirality_{pos,neg}_acc` leave the exempt
+  samples out; their accuracy is logged as `{train,val}/chirality_exempt_acc`.
+- A horizontal flip (`flip_p`) mirrors the crop and exchanges the symmetric
+  nodes' labels, which leaves the sign of a crop as it was; an exempt crop stays
+  exempt after a flip.
+- Distillation forwards the teacher with `chirality_prior="negative"` (never
+  swap). For exempt crops the student's targets are in labelled order, so the
+  teacher's outputs match them when the teacher was trained with the same files
+  exempt (or without the view-factored swap).
+- Prediction needs no option: with `--chirality_view auto` the logit decides
+  per animal, and for an animal from an exempt kind of view it was trained to
+  leave the predictions as they are. `negative` never swaps, which is also what
+  exempt views trained on; `positive` swaps every animal, which exchanges left
+  and right for animals from exempt views. For a model trained on several kinds
+  of view, use `auto` when a video may show any of them, and `negative` to take
+  the logit out of the decision for a camera of an exempt kind.
+
 ## ViT decoder options
 
 For `vit_decoder: classic` (ViTPose's deconvolution decoder):

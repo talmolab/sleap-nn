@@ -664,6 +664,101 @@ def check_file_scales(
         )
 
 
+def check_chirality_no_swap_files(
+    names: Optional[Sequence[str]], *labels_lists: List[sio.Labels]
+) -> None:
+    """Refuse ``chirality_no_swap_files`` entries that match no file, or several.
+
+    Entries match files as ``file_scales`` keys do (:func:`file_scale_keys`).
+
+    Raises:
+        ValueError: If an entry names no file of ``labels_lists``, or names (by
+            file name, or file name up to the first ``"."``) more than one
+            distinct file.
+    """
+    if not names:
+        return
+    labels = [lb for lbs in labels_lists for lb in lbs or []]
+    unknown, ambiguous = [], {}
+    for key in names:
+        files = {_file_scale_source(lb) for lb in labels if key in file_scale_keys(lb)}
+        if not files:
+            unknown.append(key)
+        elif len(files) > 1:
+            ambiguous[key] = sorted(files)
+    if unknown:
+        raise ValueError(
+            f"preprocessing.chirality_no_swap_files names {sorted(unknown)}, which "
+            "match no training or validation file (entries match a file by its "
+            "path, its file name, or its file name up to the first '.')."
+        )
+    if ambiguous:
+        raise ValueError(
+            "preprocessing.chirality_no_swap_files entries match more than one "
+            "file: "
+            + "; ".join(f"{k!r} -> {v}" for k, v in ambiguous.items())
+            + ". Use the file's path or full file name."
+        )
+
+
+def resolve_chirality_no_swap(
+    labels: List[sio.Labels], names: Optional[Sequence[str]]
+) -> Optional[List[bool]]:
+    """Per labels file, whether it is exempt from the view-factored swap.
+
+    Args:
+        labels: The dataset's labels files.
+        names: ``data_config.preprocessing.chirality_no_swap_files`` (matched by
+            :func:`file_scale_keys`), or ``None``.
+
+    Returns:
+        One flag per file, or ``None`` without ``names`` (the datasets then add
+        no ``chirality_no_swap`` key to their samples).
+    """
+    if not names:
+        return None
+    keys = set(names)
+    out = [any(k in keys for k in file_scale_keys(lb)) for lb in labels]
+    logger.info(
+        "Files exempt from the view-factored left/right swap: "
+        + (
+            ", ".join(
+                (file_scale_keys(lb) or [str(i)])[-1]
+                for i, (lb, ex) in enumerate(zip(labels, out))
+                if ex
+            )
+            or "none"
+        )
+        + f" ({sum(out)} of {len(out)})"
+    )
+    return out
+
+
+def _check_chirality_no_swap_config(config: DictConfig, model_type: str) -> None:
+    """Refuse ``chirality_no_swap_files`` where nothing would read it.
+
+    Raises:
+        ValueError: If it is set for a model type other than
+            ``centered_instance``, or without ``chirality_view_factored``.
+    """
+    if model_type != "centered_instance":
+        raise ValueError(
+            "preprocessing.chirality_no_swap_files is supported for the "
+            f"centered_instance model type only, not {model_type!r}."
+        )
+    if not OmegaConf.select(
+        config,
+        "model_config.head_configs.centered_instance.confmaps."
+        "chirality_view_factored",
+        default=False,
+    ):
+        raise ValueError(
+            "preprocessing.chirality_no_swap_files exempts files from the "
+            "view-factored left/right swap; it needs "
+            "head_configs.centered_instance.confmaps.chirality_view_factored: true."
+        )
+
+
 class BaseDataset(Dataset):
     """Base class for custom torch Datasets.
 
@@ -2099,6 +2194,10 @@ class CenteredInstanceDataset(BaseDataset):
             spec, each instance's box (derived like a detector's ground truth) is
             resized to `crop_size` x `crop_size`, exactly as the top-down inference
             layer crops a detected box.
+        chirality_no_swap: One flag per labels file: samples of a flagged file
+            are exempt from the view-factored left/right swap of the training
+            module. When set, every sample gets a `chirality_no_swap` bool (its
+            file's flag); `None` (default) adds no key.
     """
 
     def __init__(
@@ -2126,6 +2225,7 @@ class CenteredInstanceDataset(BaseDataset):
         node_loss_mask: bool = True,
         unlabeled_points: str = "absent",
         supervise_occluded: bool = True,
+        chirality_no_swap: Optional[Sequence[bool]] = None,
     ) -> None:
         """Initialize class attributes."""
         super().__init__(
@@ -2148,6 +2248,16 @@ class CenteredInstanceDataset(BaseDataset):
             rank=rank,
             parallel_caching=parallel_caching,
             cache_workers=cache_workers,
+        )
+        # Per labels file: exempt from the view-factored left/right swap
+        # (`resolve_chirality_no_swap`); None adds no key to the samples.
+        if chirality_no_swap is not None and len(chirality_no_swap) != len(labels):
+            raise ValueError(
+                f"chirality_no_swap has {len(chirality_no_swap)} entries for "
+                f"{len(labels)} labels files."
+            )
+        self.chirality_no_swap = (
+            None if chirality_no_swap is None else [bool(x) for x in chirality_no_swap]
         )
         self.labels = None
         self.crop_size = crop_size
@@ -2593,6 +2703,8 @@ class CenteredInstanceDataset(BaseDataset):
 
         sample["confidence_maps"] = confidence_maps
         sample["labels_idx"] = labels_idx
+        if self.chirality_no_swap is not None:
+            sample["chirality_no_swap"] = self.chirality_no_swap[labels_idx]
 
         return sample
 
@@ -8392,11 +8504,15 @@ def _get_warp_centered_instance_datasets(
     backbone_type: str,
     node_weight_kwargs: Dict[str, Any],
     teacher_crop_size=None,
+    train_no_swap: Optional[List[bool]] = None,
+    val_no_swap: Optional[List[bool]] = None,
 ):
     """Train/val datasets of ``preprocessing.crop_pipeline="warp"`` (centered instance).
 
     ``teacher_crop_size`` (distillation's dual-resolution crop) goes to the
-    training dataset only.
+    training dataset only. ``train_no_swap`` / ``val_no_swap``: per labels file,
+    whether it is exempt from the view-factored left/right swap
+    (:func:`resolve_chirality_no_swap`).
 
     Raises:
         ValueError: If the config cannot use the warp pipeline (it needs
@@ -8504,10 +8620,11 @@ def _get_warp_centered_instance_datasets(
         ),
         base_seed=OmegaConf.select(config, "trainer_config.seed", default=0) or 0,
         teacher_crop_size=teacher_crop_size,
+        chirality_no_swap=train_no_swap,
         **common,
     )
     val_dataset = WarpCenteredInstanceDataset(
-        labels=val_labels, apply_aug=False, **common
+        labels=val_labels, apply_aug=False, chirality_no_swap=val_no_swap, **common
     )
     return train_dataset, val_dataset
 
@@ -8801,6 +8918,16 @@ def get_train_val_datasets(
             "the teacher's crop); use teacher_input_scale otherwise."
         )
     _check_train_node_mask(model_type, train_labels, config, node_weight_kwargs)
+    no_swap_files = OmegaConf.select(
+        config, "data_config.preprocessing.chirality_no_swap_files", default=None
+    )
+    train_no_swap = val_no_swap = None
+    if no_swap_files:
+        no_swap_files = list(no_swap_files)
+        _check_chirality_no_swap_config(config, model_type)
+        check_chirality_no_swap_files(no_swap_files, train_labels, val_labels)
+        train_no_swap = resolve_chirality_no_swap(train_labels, no_swap_files)
+        val_no_swap = resolve_chirality_no_swap(val_labels, no_swap_files)
     if model_type in (
         "single_instance",
         "centered_instance",
@@ -8995,6 +9122,8 @@ def get_train_val_datasets(
             backbone_type,
             node_weight_kwargs,
             teacher_crop_size=teacher_crop_size,
+            train_no_swap=train_no_swap,
+            val_no_swap=val_no_swap,
         )
 
     elif model_type == "centered_instance":
@@ -9039,6 +9168,7 @@ def get_train_val_datasets(
             parallel_caching=parallel_caching,
             cache_workers=cache_workers,
             bbox_crop=bbox_crop,
+            chirality_no_swap=train_no_swap,
         )
         val_dataset = CenteredInstanceDataset(
             **node_weight_kwargs,
@@ -9067,6 +9197,7 @@ def get_train_val_datasets(
             parallel_caching=parallel_caching,
             cache_workers=cache_workers,
             bbox_crop=bbox_crop,
+            chirality_no_swap=val_no_swap,
         )
 
     elif model_type == "multi_class_topdown":
