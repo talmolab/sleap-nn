@@ -16,6 +16,8 @@ Supported sources:
   standard files are fetched from next to it.
 - ``hf://<org>/<repo>[/<subdir>][@<revision>]`` on the Hugging Face Hub
   (requires ``huggingface_hub``).
+- A SLEAP Share page link (``https://slp.sh/<owner>/<name>`` or
+  ``https://slp.sh/<code>``, the scheme optional): the archive behind it.
 
 Remote models are untrusted input. Only pickle-free files are fetched by
 default (``model.safetensors``, configs, metrics, ONNX graphs): a ``.ckpt``
@@ -30,6 +32,7 @@ import hashlib
 import json
 import lzma
 import os
+import re
 import shutil
 import tarfile
 import time
@@ -55,6 +58,16 @@ REMOTE_SCHEMES = frozenset({"http", "https", "s3", "gs", "gcs", "az", "abfs"})
 
 #: Scheme of a Hugging Face Hub source.
 HF_SCHEME = "hf"
+
+#: Hosts of SLEAP Share, whose page links stand for the archive behind them.
+SHARE_HOSTS = frozenset({"slp.sh", "staging.slp.sh"})
+
+#: The path of a SLEAP Share page: ``/<code>`` or ``/<owner>/<name>`` (and not
+#: ``/<code>/models.zip``, the archive itself).
+_SHARE_PAGE_PATH = re.compile(
+    r"/(?:[A-Za-z0-9]{6}"
+    r"|[A-Za-z0-9-]{1,39}/(?!models\.zip$)[a-z0-9][a-z0-9._-]{0,63})"
+)
 
 #: Environment variable overriding the model cache directory.
 CACHE_ENV_VAR = "SLEAP_NN_MODEL_CACHE"
@@ -111,13 +124,37 @@ class RemoteModelError(ValueError):
     """A remote model source could not be turned into local model directories."""
 
 
+def normalize_model_source(source: str) -> str:
+    """Return the archive URL of a SLEAP Share page link, else ``source``.
+
+    ``https://slp.sh/<owner>/<name>`` and ``https://slp.sh/<code>`` (with or
+    without a trailing ``/``, on any of :data:`SHARE_HOSTS`) become that link +
+    ``/models.zip``, keeping the ``#`` options. Without a scheme, ``slp.sh/...``
+    is taken as ``https://slp.sh/...`` unless a local path of that name exists.
+    """
+    url, sep, fragment = source.partition("#")
+    host = url.split("/", 1)[0].lower()
+    if host in SHARE_HOSTS and not os.path.exists(source):
+        url = f"https://{url}"
+    parts = urlparse(url)
+    path = parts.path.rstrip("/")
+    if (
+        parts.scheme.lower() in ("http", "https")
+        and parts.hostname in SHARE_HOSTS
+        and not parts.query
+        and _SHARE_PAGE_PATH.fullmatch(path)
+    ):
+        url = urlunparse(parts._replace(path=f"{path}/models.zip"))
+    return url + sep + fragment
+
+
 def is_remote_model_source(path: Union[str, os.PathLike]) -> bool:
     """Return ``True`` if ``path`` is a URL this module resolves.
 
     Single-letter schemes (a Windows ``C:`` drive) are not URLs, so absolute
     Windows paths stay local.
     """
-    scheme = urlparse(str(path)).scheme.lower()
+    scheme = urlparse(normalize_model_source(os.fspath(path))).scheme.lower()
     return scheme in REMOTE_SCHEMES or scheme == HF_SCHEME
 
 
@@ -174,6 +211,15 @@ def _split_fragment(source: str) -> Tuple[str, Optional[str], Optional[List[str]
         is_hex = len(value) == 64 and all(c in "0123456789abcdefABCDEF" for c in value)
         if key == "sha256" and is_hex:
             pin = value.lower()
+        elif key == "sha256":
+            n = len(value)
+            problem = f"has {n} characters" if n != 64 else "is not hexadecimal"
+            raise RemoteModelError(
+                f"The sha256 in '{redact_url(url)}#{fragment}' {problem}; it must "
+                "be 64 hexadecimal characters. Copy it again, or "
+                "leave '#sha256=...' off to load the model without pinning its "
+                "checksum."
+            )
         elif key == "models" and names:
             select = names
         else:
@@ -663,6 +709,7 @@ def resolve_model_source(
     text = os.fspath(source)
     if not is_remote_model_source(text):
         return [text]
+    text = normalize_model_source(text)
 
     url, pin, select = _split_fragment(text)
     is_hf = urlparse(url).scheme.lower() == HF_SCHEME

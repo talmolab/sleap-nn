@@ -532,9 +532,17 @@ def test_share(server, model):
     assert "me/animal-topdown: https://share.invalid/aB3xYz\n" in result.output
     # stdout only: an earlier test may have sent the log lines to stderr, which
     # the runner appends after the command's own output.
+    assert result.stdout.rstrip().splitlines()[-2:] == [
+        "sleap-nn predict -i video.mp4 -m https://share.invalid/aB3xYz/models.zip",
+        f"To pin these exact files, append #sha256={sha256} to the model link.",
+    ]
+
+
+def test_share_without_a_name_suggests_one(server, model):
+    result = _share(model)
+    assert result.exit_code == 0, result.output
     assert result.stdout.rstrip().splitlines()[-1] == (
-        "sleap-nn predict -i <video> -m "
-        f'"https://share.invalid/aB3xYz/models.zip#sha256={sha256}"'
+        "Give the upload a --name to get a readable link."
     )
 
 
