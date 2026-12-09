@@ -3342,26 +3342,35 @@ def _refuse_overwriting_input_early(source, output_path, output_format) -> None:
         raise click.UsageError(str(e)) from e
 
 
+def _split_flag_values(values) -> list:
+    """Values of a repeatable flag, each also split on commas, blanks dropped."""
+    if isinstance(values, str):
+        values = (values,)
+    return [v.strip() for arg in values or () for v in arg.split(",") if v.strip()]
+
+
 def _node_filter_kwargs(kwargs: dict) -> dict:
     """``node_filter`` / ``strip_prefix`` predictor kwargs from the CLI flags.
 
-    Empty without ``--nodes`` / ``--node_prefix``.
+    Empty without ``--nodes`` / ``--node_prefix``. Both flags repeat and take
+    comma lists; together they select the union (in model channel order). One
+    prefix alone gives the prefix string, names alone the list of names, else a
+    :class:`~sleap_nn.inference.node_filter.NodeSelection`.
 
     Raises:
-        click.UsageError: For both flags at once, or ``--strip_prefix`` without
-            ``--node_prefix``.
+        click.UsageError: For ``--strip_prefix`` without ``--node_prefix``.
     """
-    names = [n.strip() for arg in kwargs.get("nodes") or () for n in arg.split(",")]
-    names = [n for n in names if n]
-    prefix = kwargs.get("node_prefix")
-    if names and prefix is not None:
-        raise click.UsageError("Pass --nodes or --node_prefix, not both.")
-    if kwargs.get("strip_prefix") and prefix is None:
+    from sleap_nn.inference.node_filter import make_node_filter
+
+    names = _split_flag_values(kwargs.get("nodes"))
+    prefixes = _split_flag_values(kwargs.get("node_prefix"))
+    if kwargs.get("strip_prefix") and not prefixes:
         raise click.UsageError("--strip_prefix needs --node_prefix.")
-    if not names and prefix is None:
+    node_filter = make_node_filter(names, prefixes)
+    if node_filter is None:
         return {}
     return {
-        "node_filter": names or prefix,
+        "node_filter": node_filter,
         "strip_prefix": True if kwargs.get("strip_prefix") else None,
     }
 
@@ -3690,12 +3699,6 @@ def _run_in_memory_new_flow(
         predict_kwargs["filter_config"] = filter_config
 
     if export_dir is not None:
-        if predict_kwargs.get("node_filter") is not None:
-            raise click.UsageError(
-                "--nodes/--node_prefix apply when the model is built from its "
-                "checkpoint; for an exported model, export it filtered "
-                "(`sleap-nn export --nodes/--node-prefix`)."
-            )
         if kwargs.get("flip_test"):
             raise click.UsageError(
                 "--flip_test is not supported for exported ONNX/TensorRT models "
@@ -5019,7 +5022,10 @@ def _common_inference_options(f):
                 "these nodes (repeat the flag or comma-separate names). The "
                 "confmap head is sliced to their channels, so the other confmaps "
                 "are never computed; the output skeleton keeps their edges and "
-                "symmetries."
+                "symmetries. On an exported model (ONNX/TensorRT) the graph runs "
+                "whole and its outputs keep these nodes, with the same "
+                "coordinates and scores as the full prediction. With "
+                "--node_prefix: the union."
             ),
         ),
         click.option(
@@ -5027,10 +5033,14 @@ def _common_inference_options(f):
             "--node-prefix",
             "node_prefix",
             type=str,
-            default=None,
+            multiple=True,
+            default=(),
             help=(
                 "Like --nodes, selecting every node whose name starts with this "
-                "prefix (e.g. 'lab_a/' of a multi-dataset model)."
+                "prefix (e.g. 'lab_a/' of a multi-dataset model). Repeat the flag "
+                "or comma-separate prefixes to select several groups (the union, "
+                "in model order); `sleap-nn info <model>` lists a model's "
+                "prefixes."
             ),
         ),
         click.option(
@@ -5039,7 +5049,11 @@ def _common_inference_options(f):
             "strip_prefix",
             is_flag=True,
             default=False,
-            help="Write the --node_prefix nodes under their names without it.",
+            help=(
+                "Write the --node_prefix nodes under their names without the "
+                "prefix. Refused, with the clashing names listed, when two nodes "
+                "would get the same name."
+            ),
         ),
         click.option(
             "--boxes",

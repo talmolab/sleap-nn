@@ -48,6 +48,7 @@ from loguru import logger
 
 if TYPE_CHECKING:
     from sleap_nn.inference.filters import FilterConfig
+    from sleap_nn.inference.node_filter import NodeFilter
     from sleap_nn.inference.tracking import TrackerConfig
 
 
@@ -729,11 +730,11 @@ def _build_predictor(
         predictor = Predictor.from_model_paths(model_paths, **build_kwargs)
     else:
         if node_filter is not None:
-            raise ValueError(
-                "node_filter is not available for exported (ONNX/TensorRT) models; "
-                "export the filtered model (`sleap-nn export --nodes/--node_prefix`) "
-                "or run the checkpoint directory."
-            )
+            # The exported graph runs whole and keeps the selected channels.
+            build_kwargs["node_filter"] = node_filter
+            build_kwargs["strip_prefix"] = strip_prefix
+        elif strip_prefix not in (None, False):
+            raise ValueError("strip_prefix needs a node_filter.")
         if flip_test:
             raise ValueError(
                 "flip_test is not available for exported (ONNX/TensorRT) models, "
@@ -885,7 +886,7 @@ def predict(
     boxes: Optional[str] = None,
     box_score_threshold: float = 0.0,
     # Node filter (construction-time; single_instance / centered_instance only)
-    node_filter: Optional[Union[str, List[str]]] = None,
+    node_filter: Optional["NodeFilter"] = None,
     strip_prefix: Optional[Union[bool, str]] = None,
     # Part stage: crops from the predicted keypoints (off unless part_model_paths)
     part_streaming: bool = False,
@@ -1083,13 +1084,17 @@ def predict(
             scored by the box. A ``sio.Labels`` source is copied first, so the
             boxes are not attached to the caller's object.
         box_score_threshold: Drop given boxes scoring below this.
-        node_filter: ``single_instance`` / ``centered_instance`` checkpoints only:
-            predict only these nodes, a list of names or a string prefix. The
+        node_filter: ``single_instance`` / ``centered_instance`` models only:
+            predict only these nodes, a list of names, a string prefix, or a
+            :class:`~sleap_nn.inference.node_filter.NodeSelection` (names and/or
+            several prefixes; the union, in model channel order). A checkpoint's
             confmap head is sliced to their channels (see
-            :mod:`sleap_nn.inference.node_filter`). Not available for exported
-            models (export them filtered instead).
+            :mod:`sleap_nn.inference.node_filter`); an exported model (ONNX /
+            TensorRT, also a combined top-down export) runs whole and keeps the
+            selected channels of its outputs, after its left/right swap.
         strip_prefix: Rename the kept nodes: ``True`` strips the ``node_filter``
-            prefix, a string strips that prefix.
+            prefixes, a string strips that prefix. Refused when two written names
+            would be the same.
         part_streaming: Experimental (may change or be removed without a
             deprecation period). Run the part stage on each batch right after the
             pose stage, on the frames already in memory, with a running crop floor
@@ -1465,7 +1470,7 @@ def open_stream(
     upload_batches: Optional[Union[bool, str]] = None,
     tensorrt_wait: bool = False,
     frames_on_gpu: bool = False,
-    node_filter: Optional[Union[str, List[str]]] = None,
+    node_filter: Optional["NodeFilter"] = None,
     strip_prefix: Optional[Union[bool, str]] = None,
     filter_config: Optional[Any] = None,
     part_model_paths: Optional[List[str]] = None,

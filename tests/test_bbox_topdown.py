@@ -1476,7 +1476,7 @@ def test_network_only_exports_in_checkpoint_pipeline(
 
 
 def test_network_only_refusals(trained_pair, tmp_path):
-    """--network-only is for crop models; exported networks take no node filter."""
+    """--network-only is for crop models; exported networks keep selected nodes."""
     pytest.importorskip("onnxruntime")
     from click.testing import CliRunner
 
@@ -1502,13 +1502,13 @@ def test_network_only_refusals(trained_pair, tmp_path):
 
     det = _export(trained_pair["det"], tmp_path / "det")
     ci = _export(trained_pair["ci_bbox"], tmp_path / "ci", "--network-only")
-    with pytest.raises(ValueError, match="cannot slice an exported network"):
-        Predictor.from_model_paths(
-            [det.as_posix(), ci.as_posix()],
-            device="cpu",
-            export_runtime="onnx",
-            node_filter=["A"],
-        )
+    pred = Predictor.from_model_paths(
+        [det.as_posix(), ci.as_posix()],
+        device="cpu",
+        export_runtime="onnx",
+        node_filter=["A"],
+    )
+    assert pred.skeleton.node_names == ["A"]
 
 
 def test_predict_runtime_reaches_every_export_directory(

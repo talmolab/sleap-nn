@@ -101,6 +101,7 @@ if TYPE_CHECKING:
     import sleap_io as sio
 
     from sleap_nn.export.metadata import ExportMetadata
+    from sleap_nn.inference.node_filter import NodeFilter
 
 
 def _safe_len(provider: Any) -> int:
@@ -2071,7 +2072,7 @@ class Predictor:
         flip_test: bool = False,
         boxes: Optional[str] = None,
         box_score_threshold: float = 0.0,
-        node_filter: Optional[Union[str, List[str]]] = None,
+        node_filter: Optional["NodeFilter"] = None,
         strip_prefix: Optional[Union[bool, str]] = None,
         precision: str = "32",
         export_runtime: str = "auto",
@@ -2210,12 +2211,18 @@ class Predictor:
             box_score_threshold: With ``boxes="given"``, drop boxes scoring below
                 this.
             node_filter: ``single_instance`` / ``centered_instance`` models only:
-                predict only these nodes, a list of node names or a string prefix
-                (e.g. ``"lab_a/"``). The confmap head is sliced to their
-                channels, so the other confmaps are never computed, and the output
-                skeleton keeps their edges and symmetries.
+                predict only these nodes, a list of node names, a string prefix
+                (e.g. ``"lab_a/"``), or a
+                :class:`~sleap_nn.inference.node_filter.NodeSelection` (names
+                and/or several prefixes; the union). The confmap head is sliced
+                to their channels, so the other confmaps are never computed, and
+                the output skeleton keeps their edges and symmetries. A
+                network-only export among the model paths runs whole and keeps
+                the selected channels of its outputs (see
+                :meth:`from_export_dir`).
             strip_prefix: Rename the kept nodes in the output: ``True`` strips the
-                ``node_filter`` prefix, a string strips that prefix.
+                ``node_filter`` prefixes, a string strips that prefix. Refused
+                when two written names would be the same.
             export_runtime: Runtime for any entry that is a network-only export
                 directory (``sleap-nn export --network-only``, or any box
                 detector export), which then stands in for that checkpoint:
@@ -2449,6 +2456,8 @@ class Predictor:
         upload_batches: Union[bool, str, None] = False,
         pinned_decode: bool = True,
         tensorrt_wait: bool = False,
+        node_filter: Optional["NodeFilter"] = None,
+        strip_prefix: Optional[Union[bool, str]] = None,
     ) -> "Predictor":
         """Build a :class:`Predictor` from one or more exported ONNX/TensorRT directories.
 
@@ -2495,8 +2504,24 @@ class Predictor:
                 them from the CPU.
             pinned_decode: As for :meth:`from_model_paths`.
             tensorrt_wait: As for :meth:`from_model_paths`.
+            node_filter: Predict only some nodes of a ``single_instance``,
+                ``centered_instance`` or combined top-down export: a list of node
+                names, a name prefix, or a
+                :class:`~sleap_nn.inference.node_filter.NodeSelection` (names
+                and/or several prefixes). The graph runs whole; its per-node
+                outputs keep the selected channels after the host-side left/right
+                swap and before any host-side peak finding, so the kept nodes'
+                coordinates and scores equal the unfiltered prediction's. The
+                output skeleton keeps their edges and symmetries. Needs the
+                training config ``sleap-nn export`` writes next to the graph.
+            strip_prefix: With ``node_filter``: ``True`` writes the nodes without
+                the filter's prefixes, a string strips that prefix. Refused when
+                two written names would be the same.
         """
         from sleap_nn.export.metadata import ExportMetadata
+
+        if node_filter is None and strip_prefix not in (None, False):
+            raise ValueError("strip_prefix needs a node_filter.")
 
         resolved_chirality = _resolve_chirality_prior(
             chirality_prior, chirality_view, default=None
@@ -2611,7 +2636,20 @@ class Predictor:
                             crop_max_hw=crop_max_hw,
                             chirality_prior=resolved_chirality,
                         )
-                        skeleton = _skeleton_from_export(p_dir, p_meta)
+                        if node_filter is not None:
+                            from sleap_nn.inference.node_filter import (
+                                apply_exported_node_filter,
+                            )
+
+                            skeleton = apply_exported_node_filter(
+                                layer,
+                                p_meta.model_type,
+                                p_dir,
+                                node_filter,
+                                strip_prefix,
+                            )
+                        else:
+                            skeleton = _skeleton_from_export(p_dir, p_meta)
                         pair_kwargs: dict = {
                             "layer": layer,
                             "skeleton": skeleton,
@@ -2660,6 +2698,11 @@ class Predictor:
                         upload_batches=upload_batches,
                         pinned_decode=pinned_decode,
                         tensorrt_wait=tensorrt_wait,
+                        **(
+                            {"node_filter": node_filter, "strip_prefix": strip_prefix}
+                            if node_filter is not None
+                            else {}
+                        ),
                     )
                 finally:
                     FORCE_EXPORT_NETWORK.reset(_force_token)
@@ -2706,7 +2749,14 @@ class Predictor:
             return_features=return_features,
         )
 
-        skeleton = _skeleton_from_export(export_dir, metadata)
+        if node_filter is not None:
+            from sleap_nn.inference.node_filter import apply_exported_node_filter
+
+            skeleton = apply_exported_node_filter(
+                layer, metadata.model_type, export_dir, node_filter, strip_prefix
+            )
+        else:
+            skeleton = _skeleton_from_export(export_dir, metadata)
         kwargs: dict = {
             "layer": layer,
             "skeleton": skeleton,

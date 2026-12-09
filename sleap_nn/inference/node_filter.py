@@ -12,17 +12,103 @@ on its own filter ``weight[c]`` and ``bias[c]`` (up to float rounding: a conv
 backend may sum in another order for another channel count, ~1e-7 on macOS CPU;
 bit-identical on Linux CPU).
 
+A filter selects nodes by name, by name prefix, or both
+(:class:`NodeSelection`: the union, in model channel order), so a user can
+pick a shared node set plus one or more dataset groups.
+
+An exported network (ONNX / TensorRT) cannot be sliced: the full graph runs and
+:func:`apply_exported_node_filter` / :meth:`ExportedNetwork.select_nodes
+<sleap_nn.inference.exported_network.ExportedNetwork.select_nodes>` keep the
+selected channels of its per-node outputs, after the graph's host-side
+left/right swap and before any host-side peak finding.
+
 Scope: ``single_instance`` and top-down ``centered_instance`` models.
 """
 
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 from loguru import logger
 from torch import nn
 
-#: A node filter: a list of node names, or a string prefix (``"lab_a/"``).
-NodeFilter = Union[str, Sequence[str]]
+
+@dataclass(frozen=True)
+class NodeSelection:
+    """Nodes selected by name and by name prefix.
+
+    Keeps every node listed in ``nodes`` and every node whose name starts with one
+    of ``prefixes`` (the union), in the model's channel order.
+
+    Attributes:
+        nodes: Node names to keep.
+        prefixes: Name prefixes (e.g. ``("shared/", "dataset_a/")``); every node
+            whose name starts with one of them is kept.
+    """
+
+    nodes: Tuple[str, ...] = ()
+    prefixes: Tuple[str, ...] = ()
+
+    def __post_init__(self):
+        """Store the names and prefixes as tuples."""
+        for name in ("nodes", "prefixes"):
+            value = getattr(self, name)
+            if isinstance(value, str):
+                value = (value,)
+            object.__setattr__(self, name, tuple(value))
+
+
+#: A node filter: a list of node names, a string prefix (``"lab_a/"``), or a
+#: :class:`NodeSelection` (names and/or several prefixes).
+NodeFilter = Union[str, Sequence[str], NodeSelection]
+
+
+def as_node_selection(node_filter: NodeFilter) -> NodeSelection:
+    """A node filter as a :class:`NodeSelection`.
+
+    A string is one prefix; any other sequence is a list of node names.
+    """
+    if isinstance(node_filter, NodeSelection):
+        return node_filter
+    if isinstance(node_filter, str):
+        return NodeSelection(prefixes=(node_filter,))
+    return NodeSelection(nodes=tuple(node_filter))
+
+
+def make_node_filter(
+    nodes: Optional[Sequence[str]] = None,
+    prefixes: Optional[Sequence[str]] = None,
+) -> Optional[NodeFilter]:
+    """The node filter for some node names and prefixes, in its simplest form.
+
+    ``None`` when both are empty, the prefix string for a single prefix, the list
+    of names for names alone, else a :class:`NodeSelection`. Repeated entries are
+    dropped.
+    """
+    nodes = list(dict.fromkeys(nodes or ()))
+    prefixes = list(dict.fromkeys(prefixes or ()))
+    if not nodes and not prefixes:
+        return None
+    if not nodes and len(prefixes) == 1:
+        return prefixes[0]
+    if not prefixes:
+        return nodes
+    return NodeSelection(nodes=tuple(nodes), prefixes=tuple(prefixes))
+
+
+def node_prefix_counts(node_names: Sequence[str]) -> List[Tuple[str, int]]:
+    """Each node-name prefix of a model and how many nodes carry it.
+
+    The prefix is a name's text up to and including its first ``/``
+    (``"dataset_a/nose"`` -> ``"dataset_a/"``), in order of first appearance;
+    names without a ``/`` count under ``""``.
+    """
+    counts: Dict[str, int] = {}
+    for name in node_names:
+        prefix = name.split("/", 1)[0] + "/" if "/" in name else ""
+        counts[prefix] = counts.get(prefix, 0) + 1
+    return list(counts.items())
+
 
 #: Model types whose confmap head the filter can slice, and that head's name.
 NODE_FILTER_HEADS = {
@@ -38,29 +124,39 @@ def resolve_node_filter(
 
     Args:
         node_names: The model's confmap channel names.
-        node_filter: A list of node names, or a string prefix selecting every node
-            whose name starts with it.
+        node_filter: A list of node names, a string prefix selecting every node
+            whose name starts with it, or a :class:`NodeSelection` (the union of
+            its names and of the nodes starting with any of its prefixes).
 
     Raises:
-        ValueError: If a listed node is not a model node, or nothing is selected.
+        ValueError: If a listed node is not a model node, a prefix matches no
+            model node, or nothing is selected.
     """
     names = list(node_names)
-    if isinstance(node_filter, str):
-        idx = [i for i, n in enumerate(names) if n.startswith(node_filter)]
-        if not idx:
-            raise ValueError(
-                f"No model node starts with the prefix {node_filter!r} (model nodes: "
-                f"{names[:10]}{' ...' if len(names) > 10 else ''})."
-            )
-        return idx
-    wanted = list(node_filter)
-    missing = [n for n in wanted if n not in names]
+    sel = as_node_selection(node_filter)
+    shown = f"{names[:10]}{' ...' if len(names) > 10 else ''}"
+    unmatched = [p for p in sel.prefixes if not any(n.startswith(p) for n in names)]
+    if len(unmatched) == 1:
+        raise ValueError(
+            f"No model node starts with the prefix {unmatched[0]!r} (model nodes: "
+            f"{shown})."
+        )
+    if unmatched:
+        raise ValueError(
+            f"No model node starts with the prefixes {unmatched} (model nodes: "
+            f"{shown})."
+        )
+    missing = [n for n in sel.nodes if n not in names]
     if missing:
         raise ValueError(f"Nodes {missing} are not model nodes.")
-    if not wanted:
+    if not sel.nodes and not sel.prefixes:
         raise ValueError("The node filter selects no node.")
-    keep = set(wanted)
-    return [i for i, n in enumerate(names) if n in keep]
+    keep = set(sel.nodes)
+    return [
+        i
+        for i, n in enumerate(names)
+        if n in keep or any(n.startswith(p) for p in sel.prefixes)
+    ]
 
 
 def output_names(
@@ -70,27 +166,52 @@ def output_names(
 ) -> List[str]:
     """Kept node names as written to the output, with ``strip_prefix`` applied.
 
-    ``strip_prefix=True`` strips the filter's own prefix (``node_filter`` must then
-    be a string); a string strips that prefix from every name that starts with it.
+    ``strip_prefix=True`` strips the filter's own prefixes (the filter must then
+    have one: a string or a :class:`NodeSelection` with ``prefixes``); a string
+    strips that prefix. A name that starts with several of the prefixes loses the
+    longest one.
 
     Raises:
-        ValueError: If ``strip_prefix=True`` with a list filter, or stripping
-            leaves an empty or repeated name.
+        ValueError: If ``strip_prefix=True`` with a filter that has no prefix, or
+            stripping leaves an empty name or gives two nodes the same name (the
+            message lists them).
     """
     if strip_prefix is None or strip_prefix is False:
         return list(names)
     if strip_prefix is True:
-        if not isinstance(node_filter, str):
+        prefixes = as_node_selection(node_filter).prefixes
+        if not prefixes:
             raise ValueError(
                 "strip_prefix=True strips the node filter's prefix; with a list of "
                 "nodes, pass the prefix to strip as a string."
             )
-        strip_prefix = node_filter
-    out = [n[len(strip_prefix) :] if n.startswith(strip_prefix) else n for n in names]
-    if any(not n for n in out) or len(set(out)) != len(out):
+    else:
+        prefixes = (strip_prefix,)
+    by_length = sorted(prefixes, key=len, reverse=True)
+
+    def strip(name: str) -> str:
+        for p in by_length:
+            if name.startswith(p):
+                return name[len(p) :]
+        return name
+
+    out = [strip(n) for n in names]
+    sources: Dict[str, List[str]] = {}
+    for old, new in zip(names, out):
+        sources.setdefault(new, []).append(old)
+    empty = [old for old, new in zip(names, out) if not new]
+    repeated = {new: olds for new, olds in sources.items() if new and len(olds) > 1}
+    if empty or repeated:
+        shown = ", ".join(f"{new!r} <- {olds}" for new, olds in repeated.items())
+        parts = []
+        if repeated:
+            parts.append(f"gives several nodes the same name: {shown}")
+        if empty:
+            parts.append(f"leaves an empty name for {empty}")
         raise ValueError(
-            f"Stripping {strip_prefix!r} from {list(names)} leaves empty or repeated "
-            "node names."
+            f"Stripping {list(prefixes) if len(prefixes) > 1 else prefixes[0]!r} "
+            f"{' and '.join(parts)}. Keep the prefixes (no strip_prefix), or select "
+            "groups whose stripped names do not collide."
         )
     return out
 
@@ -304,7 +425,10 @@ def apply_node_filter(
 ) -> List[str]:
     """Restrict loaded inference assets to some confmap channels, in place.
 
-    Slices the confmap head's output conv (:func:`slice_head_conv`), restricts
+    Slices the confmap head's output conv (:func:`slice_head_conv`) or, for an
+    exported network standing in for the checkpoint, has it keep the selected
+    channels of its outputs (:meth:`ExportedNetwork.select_nodes
+    <sleap_nn.inference.exported_network.ExportedNetwork.select_nodes>`); restricts
     ``assets.skeletons[0]`` (:func:`restrict_skeleton`; renamed by
     ``strip_prefix``), updates the head config's ``part_names`` and the head's own,
     and recomputes the flip-test channel permutation for the kept nodes.
@@ -322,14 +446,12 @@ def apply_node_filter(
     """
     from sleap_nn.inference.loaders import _flip_test_idx
 
+    from sleap_nn.inference.exported_network import ExportedNetwork
+
     model_type, module, head_cfg = _head_target(assets, model_types)
-    if not hasattr(module, "model"):
-        # An exported network (`ExportedNetwork`) has no head conv to slice.
-        raise ValueError(
-            "A node filter cannot slice an exported network. Export the model with "
-            "the filter instead (`sleap-nn export --nodes ... / --node-prefix ... "
-            "[--strip-prefix] --network-only`) and predict without it."
-        )
+    exported = isinstance(module, ExportedNetwork)
+    if not exported and not hasattr(module, "model"):
+        raise ValueError(f"The node filter cannot slice a {type(module).__name__}.")
     skeleton = assets.skeletons[0]
     channels = list(head_cfg.part_names or skeleton.node_names)
     idx = resolve_node_filter(channels, node_filter)
@@ -340,10 +462,16 @@ def apply_node_filter(
     if flip:
         check_flip_partners(skeleton, keep)
 
-    slice_model_nodes(module.model, model_type, idx)
-    for head in module.model.heads:
-        if head.name == NODE_FILTER_HEADS[model_type]:
-            head.part_names = list(out_names)
+    if exported:
+        # The graph cannot be sliced: it runs whole and keeps the selected
+        # channels of its outputs (after its left/right swap).
+        _check_exported_channels(module, channels)
+        module.select_nodes(idx)
+    else:
+        slice_model_nodes(module.model, model_type, idx)
+        for head in module.model.heads:
+            if head.name == NODE_FILTER_HEADS[model_type]:
+                head.part_names = list(out_names)
     head_cfg.part_names = list(out_names)
     if hasattr(module, "node_names"):
         module.node_names = list(out_names)
@@ -361,6 +489,163 @@ def apply_node_filter(
         + (f", written as {out_names[:5]}" if out_names != keep else "")
     )
     return keep
+
+
+#: Exported model types whose per-node outputs a node filter can select:
+#: ``topdown`` is a combined centroid + centered-instance graph.
+EXPORTED_NODE_FILTER_TYPES = ("single_instance", "centered_instance", "topdown")
+
+
+def _check_exported_channels(network, channels: Sequence[str]) -> None:
+    """Refuse a selection when the graph's node count is not the config's.
+
+    The channel names come from the training config exported with the graph; a
+    graph with another channel count would be read under the wrong names.
+
+    Raises:
+        ValueError: If the export metadata's ``n_nodes`` differs from the
+            number of channel names.
+    """
+    n = getattr(network, "graph_n_nodes", None)
+    if n is not None and int(n) != len(channels):
+        raise ValueError(
+            f"{getattr(network, 'export_dir', 'The export')}: the graph has {n} "
+            f"node channels but its training config names {len(channels)}; "
+            "re-export the model before selecting nodes."
+        )
+
+
+def exported_channel_skeleton(export_dir, model_type: str) -> Tuple[Any, List[str]]:
+    """The skeleton and confmap channel names of an export, for a node filter.
+
+    Read from the training config written next to the graph by ``sleap-nn
+    export`` (``training_config.yaml``, or ``training_config_centered_instance
+    .yaml`` in a combined top-down bundle): its first skeleton (with its edges
+    and symmetries) and the confmap head's ``part_names`` (else the skeleton's
+    nodes), which are the graph's output channels in order.
+
+    Raises:
+        ValueError: If the model type has no per-node outputs to select, the
+            export has no training config, the config has no skeleton, or the
+            channel names are not skeleton nodes.
+    """
+    from pathlib import Path
+
+    from omegaconf import OmegaConf
+
+    from sleap_nn.config.utils import load_saved_config
+    from sleap_nn.inference.utils import get_skeleton_from_config
+
+    if model_type not in EXPORTED_NODE_FILTER_TYPES:
+        raise ValueError(
+            "Node selection on an exported model is implemented for "
+            f"single_instance, centered_instance and combined top-down exports "
+            f"only, not {model_type!r}."
+        )
+    export_dir = Path(export_dir)
+    head_type = "centered_instance" if model_type == "topdown" else model_type
+    candidates = (
+        ["training_config_centered_instance.yaml", "training_config.yaml"]
+        if model_type == "topdown"
+        else ["training_config.yaml"]
+    )
+    cfg_path = next(
+        (export_dir / c for c in candidates if (export_dir / c).exists()), None
+    )
+    if cfg_path is None:
+        raise ValueError(
+            f"{export_dir}: node selection needs the model's skeleton (node names, "
+            f"edges, symmetries) from the training config exported with the graph "
+            f"({' or '.join(candidates)}), which this export does not have. "
+            "Re-export the model with `sleap-nn export`, or export it with the "
+            "selection (`sleap-nn export --nodes/--node-prefix`)."
+        )
+    cfg = load_saved_config(cfg_path)
+    skeleton_cfg = OmegaConf.select(cfg, "data_config.skeletons", default=None)
+    skeletons = get_skeleton_from_config(skeleton_cfg) if skeleton_cfg else []
+    if not skeletons:
+        raise ValueError(
+            f"{cfg_path} has no skeleton (data_config.skeletons); node selection "
+            "cannot name the graph's output channels. Re-export the model."
+        )
+    skeleton = skeletons[0]
+    part_names = OmegaConf.select(
+        cfg, f"model_config.head_configs.{head_type}.confmaps.part_names", default=None
+    )
+    channels = list(part_names or skeleton.node_names)
+    missing = [n for n in channels if n not in skeleton.node_names]
+    if missing:
+        raise ValueError(
+            f"{cfg_path}: confmap channels {missing} are not skeleton nodes."
+        )
+    return skeleton, channels
+
+
+def apply_exported_node_filter(
+    layer,
+    model_type: str,
+    export_dir,
+    node_filter: NodeFilter,
+    strip_prefix: Union[bool, str, None] = None,
+):
+    """Restrict an exported model's predictions to some nodes.
+
+    The graph runs whole; the selection keeps the chosen channels of every
+    per-node output, so the kept nodes' coordinates and scores are exactly those
+    of the unfiltered prediction of the same graph. Where it applies:
+
+    - a graph that outputs confidence maps or refined peaks and runs inside the
+      checkpoint pipeline (:class:`~sleap_nn.inference.exported_network.
+      ExportedNetwork`): right after the graph and its host-side left/right swap,
+      before host-side peak finding (:meth:`ExportedNetwork.select_nodes
+      <sleap_nn.inference.exported_network.ExportedNetwork.select_nodes>`);
+    - a graph with peak finding inside (the ``Exported*Layer`` adapters): on its
+      ``peaks`` / ``peak_vals`` / ``confmaps`` outputs.
+
+    Args:
+        layer: The layer :meth:`Predictor.from_export_dir
+            <sleap_nn.inference.predictor.Predictor.from_export_dir>` built.
+        model_type: The export's model type.
+        export_dir: The export directory (holding the pose model's config).
+        node_filter: A list of node names, a string prefix, or a
+            :class:`NodeSelection`.
+        strip_prefix: As for :func:`apply_node_filter`.
+
+    Returns:
+        The restricted skeleton (renamed by ``strip_prefix``).
+
+    Raises:
+        ValueError: As for :func:`exported_channel_skeleton` and
+            :func:`resolve_node_filter`, or if the layer has no per-node outputs
+            to select.
+    """
+    from sleap_nn.inference.exported_network import ExportedNetwork
+
+    skeleton, channels = exported_channel_skeleton(export_dir, model_type)
+    idx = resolve_node_filter(channels, node_filter)
+    keep = [channels[i] for i in idx]
+    out_names = output_names(keep, node_filter, strip_prefix)
+
+    target = getattr(layer, "centered_instance_layer", None)
+    if target is None:
+        target = layer
+    network = getattr(getattr(target, "backend", None), "model", None)
+    if isinstance(network, ExportedNetwork):
+        _check_exported_channels(network, channels)
+        network.select_nodes(idx)
+    elif hasattr(target, "node_idx"):
+        target.node_idx = list(idx)
+    else:
+        raise ValueError(
+            f"Node selection is not implemented for a {type(target).__name__}."
+        )
+    new_skeleton = restrict_skeleton(skeleton, keep, dict(zip(keep, out_names)))
+    logger.info(
+        f"Node filter: {len(keep)} of {len(channels)} exported channels "
+        f"({keep[:5]}{' ...' if len(keep) > 5 else ''})"
+        + (f", written as {out_names[:5]}" if out_names != keep else "")
+    )
+    return new_skeleton
 
 
 #: ``data_config.preprocessing`` keys whose entries may be indices into the

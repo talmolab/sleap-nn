@@ -314,8 +314,24 @@ def model_rows(cfg) -> List[Tuple[str, str]]:
         )
         if node_names:
             add("Nodes", ", ".join(node_names))
+        prefix_counts = _node_prefix_summary(node_names)
+        if prefix_counts:
+            add("Node prefixes", prefix_counts)
 
     return rows
+
+
+def _node_prefix_summary(node_names) -> Optional[str]:
+    """``"a/ (12), b/ (3), no prefix (2)"`` for prefixed node names, else ``None``.
+
+    The prefixes are what ``sleap-nn predict --node_prefix`` selects by.
+    """
+    from sleap_nn.inference.node_filter import node_prefix_counts
+
+    counts = node_prefix_counts([str(n) for n in node_names])
+    if not any(prefix for prefix, _ in counts):
+        return None
+    return ", ".join(f"{prefix or 'no prefix'} ({n})" for prefix, n in counts)
 
 
 def data_rows(cfg) -> List[Tuple[str, str]]:
