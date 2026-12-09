@@ -393,6 +393,38 @@ otherwise.
   behaviour: `--tensorrt_wait` (Python: `tensorrt_wait=True`, or
   `TensorRTBackend(wait=True)`). See [Waiting for TensorRT
   engines](inference-performance.md#waiting-for-tensorrt-engines-tensorrt_wait).
+- **`sleap-nn share` prints the page link as the model link from 0.4.0a4.** The line
+  it prints to run the models is `sleap-nn predict -i video.mp4 -m
+  https://slp.sh/<owner>/<name>`, with no `models.zip` and no `#sha256=`; the checksum
+  pin is optional. `-m` and `sleap-nn info` accept such page links, with or without
+  `https://`. Who: anyone sent that line who runs 0.4.0a3 or older, which needs
+  `<link>/models.zip` in full. A `#sha256=` value that is not 64 hexadecimal
+  characters now gets its own error instead of "Unsupported URL fragment". See
+  [`sleap-nn share`](../reference/cli.md#sleap-nn-share).
+- **Node selection works on exported models from 0.4.0a4.** `sleap-nn predict
+  --nodes` / `--node_prefix` on an ONNX or TensorRT export folder used to stop with
+  "export it filtered"; it now runs the whole graph and keeps the chosen nodes, whose
+  coordinates and scores equal the unfiltered prediction. It needs the
+  `training_config.yaml` that `sleap-nn export` writes. `--node_prefix` (and `export
+  --node-prefix`) can be repeated or take a comma list, and `--nodes` together with
+  `--node_prefix` selects the union (it was refused). Without a selection nothing
+  changes. See [Predicting a subset of nodes](inference-guide.md#predicting-a-subset-of-nodes).
+- **Prefixed stage-2 nodes find an unprefixed stage-1 detector from 0.4.0a4.** A
+  centered-instance model with oriented crops or spatial prompts, trained on prefixed
+  node names (`group/head`), paired with a stage-1 keypoint detector whose nodes are
+  unprefixed (`head`), now looks those nodes up by their unprefixed name. Up to
+  0.4.0a3 it found none and silently fell back to axis-aligned crops and empty prompts,
+  so predictions of such pairs change. Exact names still win, and a node is never
+  matched under another prefix. Training is unchanged. No switch.
+- **Distillation configs saved by 0.4.0a4 do not work in 0.4.0a3.** With
+  `trainer_config.distillation` set, the saved config also lists the new
+  `distillation.node_groups` and `probpose_node_weights`, which 0.4.0a3 does not have.
+  Who: anyone who continues a distillation run on a machine with 0.4.0a3. Upgrade
+  both; or, when the options are unused, delete the two keys from a copy of
+  `training_config.yaml`. The other new training options
+  (`data_config.node_group_weights`,
+  `online_hard_keypoint_mining.node_prefixes`,
+  `preprocessing.chirality_no_swap_files`) are saved only when set.
 
 ## Configs saved by other builds
 

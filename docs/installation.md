@@ -211,20 +211,20 @@ the model card before you redistribute a model trained from it.
 
 ## Pre-release Versions
 
-Pre-releases are alphas (`X.Y.ZaN`, for example `0.4.0a3`). Install one by its
+Pre-releases are alphas (`X.Y.ZaN`, for example `0.4.0a4`). Install one by its
 version:
 
 ```bash
 # uv: name sleap-io's pre-release as well. sleap-io is a dependency of sleap-nn, and
 # uv takes a dependency's pre-release only when you ask for it.
-uv tool install "sleap-nn==0.4.0a3" --with "sleap-io>=0.10.0a2" --torch-backend auto
+uv tool install "sleap-nn==0.4.0a4" --with "sleap-io>=0.10.0a2" --torch-backend auto
 
 # uv in an environment
-uv pip install "sleap-nn==0.4.0a3" "sleap-io>=0.10.0a2" --torch-backend auto
+uv pip install "sleap-nn==0.4.0a4" "sleap-io>=0.10.0a2" --torch-backend auto
 
 # pip: the pinned version is enough (pip takes the sleap-io pre-release that
 # sleap-nn's requirement names)
-pip install "sleap-nn==0.4.0a3"
+pip install "sleap-nn==0.4.0a4"
 ```
 
 !!! note "Avoid `--prerelease allow` and `pip --pre`"
