@@ -109,13 +109,19 @@ def _require_names(nodes, what: str) -> None:
 
 
 def resolve_named_points(
-    skeleton_node_names: Sequence[str], entries: Sequence[Sequence[str]]
+    skeleton_node_names: Sequence[str],
+    entries: Sequence[Sequence[str]],
+    *,
+    match_short_query: bool = False,
 ) -> np.ndarray:
     """Index of each entry's node in one skeleton (``-1`` where it has none).
 
     Each entry is a tuple of alternative names; the first alternative the
     skeleton has wins. A name matches a node exactly, or a node's part after
-    ``"/"`` (``"view/node"`` style names).
+    ``"/"`` (``"view/node"`` style names). When ``match_short_query`` is true
+    and no alternative matches directly, a prefixed alternative ``"group/node"``
+    falls back to matching an unprefixed skeleton node ``"node"`` (never a node
+    carrying a different prefix).
     """
     names = list(skeleton_node_names)
     short = [n.split("/", 1)[1] if "/" in n else n for n in names]
@@ -126,6 +132,17 @@ def resolve_named_points(
             if hits:
                 out[i] = hits[0]
                 break
+        if out[i] < 0 and match_short_query:
+            for alt in alts:
+                if "/" not in alt:
+                    continue
+                alt_short = alt.split("/", 1)[1]
+                hits = [
+                    j for j, n in enumerate(names) if "/" not in n and n == alt_short
+                ]
+                if hits:
+                    out[i] = hits[0]
+                    break
     return out
 
 
@@ -376,10 +393,14 @@ class PromptSpec:
             symmetrize_pairs=get("prompt_symmetrize_pairs"),
         )
 
-    def node_index(self, skeleton_node_names: Sequence[str]) -> np.ndarray:
+    def node_index(
+        self, skeleton_node_names: Sequence[str], *, match_short_query: bool = False
+    ) -> np.ndarray:
         """Each prompted node's index in a skeleton (``-1`` where absent)."""
         _require_names(self.nodes, "prompt_nodes")
-        return resolve_named_points(skeleton_node_names, self.nodes)
+        return resolve_named_points(
+            skeleton_node_names, self.nodes, match_short_query=match_short_query
+        )
 
     def flip_idx(self, symmetries: Iterable[Tuple[str, str]]) -> np.ndarray:
         """Prompt-node permutation of a left/right mirror.

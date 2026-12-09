@@ -588,3 +588,53 @@ def test_no_keypoint_stage_1_is_logged():
     hits = [m for m in messages if "predicts no keypoints" in m]
     assert len(hits) == 2
     assert "axis-aligned fallback" in hits[0] and "prompt is empty" in hits[0]
+
+
+def test_prefixed_crop_nodes_match_unprefixed_detector():
+    """Prefixed crop prompts and oriented-crop anchors match an unprefixed stage-1 detector."""
+    from sleap_nn.architectures.prompt_adapter import resolve_named_points
+    from sleap_nn.inference.predictor import _attach_keypoint_crop_options
+
+    # Default resolve_named_points preserves strict prefix matching (training safety).
+    strict = resolve_named_points(["a", "b", "c", "d"], [("shared/a",), ("shared/d",)])
+    assert strict.tolist() == [-1, -1]
+
+    # With match_short_query=True, prefixed queries fall back to unprefixed skeleton nodes.
+    relaxed = resolve_named_points(
+        ["a", "b", "c", "d"],
+        [("shared/a",), ("shared/d",)],
+        match_short_query=True,
+    )
+    assert relaxed.tolist() == [0, 3]
+
+    # Exact prefixed match always wins over an unprefixed node of the same short name.
+    exact_wins = resolve_named_points(
+        ["a", "shared/a"], [("shared/a",)], match_short_query=True
+    )
+    assert exact_wins.tolist() == [1]
+
+    # Never cross-match across two different prefixes.
+    cross_prefix = resolve_named_points(
+        ["other/a", "other/d"],
+        [("shared/a",), ("shared/d",)],
+        match_short_query=True,
+    )
+    assert cross_prefix.tolist() == [-1, -1]
+
+    # End-to-end _attach_keypoint_crop_options with prefixed stage-2 + unprefixed stage-1.
+    pre = {
+        "prompt_mode": "keypoints_neighbors",
+        "prompt_nodes": ["shared/a", "shared/b", "shared/c", "shared/d"],
+        "prompt_edges": [[["shared/a", ["shared/b", "shared/c"]], "shared/d"]],
+        "oriented_crop": True,
+        "oriented_crop_anterior_indices": ["shared/a", ["shared/b", "shared/c"]],
+        "oriented_crop_posterior_indices": ["shared/d"],
+    }
+    cfg = OmegaConf.create({"data_config": {"preprocessing": pre}})
+    detector = SimpleNamespace(
+        skeletons=[SimpleNamespace(node_names=["a", "b", "c", "d"])]
+    )
+    layer = SimpleNamespace()
+    _attach_keypoint_crop_options(layer, cfg, detector)
+    assert layer.prompt_point_idx.tolist() == [0, 1, 2, 3]
+    assert layer.oriented_point_idx.tolist() == [0, 1, 2, 3]
