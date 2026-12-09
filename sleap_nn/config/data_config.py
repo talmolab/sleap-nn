@@ -1098,6 +1098,50 @@ class InstanceFilterConfig:
     min_bbox_size: float = field(default=0.0, validator=validators.ge(0))
 
 
+def _validate_node_groups(instance, attribute, value):
+    """Node groups: at least one, shares > 0."""
+    if not value:
+        raise ValueError("node_group_weights.groups needs at least one group.")
+    bad = {k: v for k, v in dict(value).items() if not float(v) > 0}
+    if bad:
+        raise ValueError(f"node_group_weights.groups shares must be > 0, got {bad}.")
+
+
+@define
+class NodeGroupWeightsConfig:
+    """Loss weights by node group, for skeletons merged across datasets.
+
+    Groups are defined by node-name prefix (a node belongs to the group of the
+    longest prefix it starts with; ``"*"`` takes every node no prefix matches).
+    The weights apply on top of the per-node masking (``node_loss_mask``) to every
+    loss term that reads per-node weights (single-instance, centered-instance and
+    bottom-up confidence maps; see the partial-labels guide for the list), at loss
+    time, after flips and channel permutations. Online hard keypoint mining is not
+    reweighted (it ranks nodes by their own loss; restrict it with
+    ``trainer_config.online_hard_keypoint_mining.node_prefixes``).
+
+    Attributes:
+        mode: (str) ``"fixed"``: every node's weight is multiplied by its group's
+            value. ``"balanced"``: per sample (crop or frame), the groups with at
+            least one labeled node share the sample's total weight (its number of
+            labeled nodes) in proportion to their values, renormalized over the
+            groups present, and spread equally over each group's labeled nodes. A
+            sample that labels a single group keeps exactly its weights.
+            *Default*: ``"balanced"``.
+        groups: (Dict[str, float]) Node-name prefix -> share (``balanced``) or
+            factor (``fixed``), each > 0. Every node must match a prefix or the
+            catch-all ``"*"``. Example: ``{"shared/": 0.5, "*": 0.5}``.
+            *Default*: ``None`` (must be set).
+    """
+
+    mode: str = field(
+        default="balanced", validator=validators.in_(("fixed", "balanced"))
+    )
+    groups: Optional[Dict[str, float]] = field(
+        default=None, validator=_validate_node_groups
+    )
+
+
 @define
 class DataConfig:
     """Data configuration.
@@ -1178,6 +1222,12 @@ class DataConfig:
             estimated coordinates (sleap-io >= 0.10; COCO ``v=1``) are trained as
             Gaussians at those coordinates; if ``False`` they get zero loss. Crop sizes,
             crop boxes and centroids use them either way. *Default*: ``True``.
+        node_group_weights: (NodeGroupWeightsConfig) Loss weights by node-name
+            group on top of the per-node masking, e.g. so that the nodes every
+            dataset of a merged skeleton shares and each dataset's own nodes carry
+            half of the loss each on every sample. See `NodeGroupWeightsConfig`.
+            Not written to ``training_config.yaml`` while ``None``.
+            *Default*: ``None`` (off).
         skeletons: skeleton configuration for the `.slp` file. This will be pulled from the train dataset and saved to the `training_config.yaml`
         split: (Optional[SplitConfig]) Group-aware train/val split decided before training.
             When set and `val_labels_path` is not provided, the trainer
@@ -1258,6 +1308,7 @@ class DataConfig:
         default="absent", validator=validators.in_(("absent", "ignore"))
     )
     supervise_occluded: bool = True
+    node_group_weights: Optional[NodeGroupWeightsConfig] = None
     skeletons: Optional[list] = None
     identity: Optional[IdentityConfig] = None
     split: Optional[SplitConfig] = None

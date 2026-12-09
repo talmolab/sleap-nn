@@ -599,6 +599,7 @@ trainer_config:
     max_hard_keypoints: null
     loss_scale: 5.0
     per_sample: true   # rank hard keypoints per sample (false: pre-0.4 batch ranking)
+    node_prefixes: null  # e.g. "shared/": rank only the nodes with these name prefixes
 ```
 
 With `per_sample: true` (the default) each sample's nodes are ranked separately, only
@@ -607,6 +608,11 @@ over nodes with nonzero loss weight (see
 mean loss of the selected (sample, node) pairs times `loss_scale`. For batch size > 1
 this differs from the pre-0.4 behavior (`per_sample: false`), which ranks nodes on
 losses summed over the batch.
+
+`node_prefixes` (a prefix or a list, `per_sample: true` only) restricts mining to the
+nodes whose names start with one of them: other nodes are never hard and do not count
+toward `min_hard_keypoints` / `max_hard_keypoints`. See
+[Loss weights by node group](../guides/partial-labels.md#loss-weights-by-node-group).
 
 ---
 

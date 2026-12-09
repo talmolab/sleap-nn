@@ -249,6 +249,90 @@ def _bbox_crop_points_to_frame(points, batch: dict, i: int) -> np.ndarray:
     return (frame / float(batch["eff_scale"][i])).numpy()
 
 
+#: Model types whose confidence-map head channels are the nodes the batch's
+#: ``node_weights`` describe, so node-group loss weights and node-restricted hard
+#: keypoint mining apply to them.
+NODE_GROUP_MODEL_TYPES = ("single_instance", "centered_instance", "bottomup")
+
+
+def _batch_size(batch: Dict) -> int:
+    """Number of samples of a batch, from its image or keypoint tensor."""
+    for key in ("instance_image", "image", "instance", "confidence_maps"):
+        value = batch.get(key, None)
+        if torch.is_tensor(value):
+            return int(value.shape[0])
+    raise ValueError("Cannot tell the batch size: the batch has no image tensor.")
+
+
+def _setup_node_group_options(lightning_model, config: DictConfig) -> None:
+    """Set ``node_group_weighting`` / ``ohkm_node_mask`` from the config.
+
+    ``data_config.node_group_weights`` becomes a
+    :class:`~sleap_nn.data.node_weights.NodeGroupWeighting` over the head's
+    ``part_names``, and ``trainer_config.online_hard_keypoint_mining.node_prefixes``
+    a ``(n_nodes,)`` bool mask of the nodes mining may rank. Both stay ``None``
+    when unset.
+
+    Raises:
+        ValueError: For a model type that does not train per-node weighted
+            confidence maps, a head without ``part_names``, or ``node_prefixes``
+            with ``per_sample: false``.
+    """
+    from sleap_nn.data.node_weights import NodeGroupWeighting, node_prefix_mask
+
+    groups_cfg = OmegaConf.select(
+        config, "data_config.node_group_weights", default=None
+    )
+    prefixes = OmegaConf.select(
+        config, "trainer_config.online_hard_keypoint_mining.node_prefixes", default=None
+    )
+    if groups_cfg is None and prefixes is None:
+        return
+    model_type = lightning_model.model_type
+    what = (
+        "data_config.node_group_weights"
+        if groups_cfg is not None
+        else "trainer_config.online_hard_keypoint_mining.node_prefixes"
+    )
+    if model_type not in NODE_GROUP_MODEL_TYPES:
+        raise ValueError(
+            f"{what} applies to the {list(NODE_GROUP_MODEL_TYPES)} model types, not "
+            f"{model_type!r}."
+        )
+    names = OmegaConf.select(
+        config,
+        f"model_config.head_configs.{model_type}.confmaps.part_names",
+        default=None,
+    )
+    if not names:
+        raise ValueError(f"{what} needs the confidence-map head's part_names.")
+    names = [str(n) for n in names]
+    if groups_cfg is not None:
+        weighting = NodeGroupWeighting(
+            names,
+            OmegaConf.to_container(groups_cfg.groups),
+            mode=str(groups_cfg.mode),
+        )
+        lightning_model.node_group_weighting = weighting
+        logger.info(
+            f"Node group loss weights ({weighting.mode}): {weighting.summary()}"
+        )
+    if prefixes is not None:
+        if not lightning_model.ohkm_per_sample:
+            raise ValueError(
+                "trainer_config.online_hard_keypoint_mining.node_prefixes needs "
+                "per_sample: true."
+            )
+        if not isinstance(prefixes, str):
+            prefixes = [str(p) for p in prefixes]
+        mask = node_prefix_mask(names, prefixes)
+        lightning_model.ohkm_node_mask = torch.from_numpy(mask)
+        logger.info(
+            f"Hard keypoint mining ranks {int(mask.sum())} of {len(names)} nodes "
+            f"(prefixes {prefixes})."
+        )
+
+
 class LightningModel(L.LightningModule):
     """Base PyTorch Lightning Module for all sleap-nn models.
 
@@ -325,6 +409,13 @@ class LightningModel(L.LightningModule):
     # `compute_ohkm_loss`. Set from `trainer_config.online_hard_keypoint_mining.
     # per_sample` by `get_lightning_model_from_config`.
     ohkm_per_sample: bool = True
+    # Node-group loss weights (`data_config.node_group_weights`): a
+    # `sleap_nn.data.node_weights.NodeGroupWeighting` applied to the confmap
+    # node weights by `_get_node_weights`; None = off.
+    node_group_weighting: Optional[Any] = None
+    # `(n_nodes,)` bool: the nodes hard keypoint mining may rank
+    # (`online_hard_keypoint_mining.node_prefixes`); None = every node.
+    ohkm_node_mask: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -699,6 +790,7 @@ class LightningModel(L.LightningModule):
                 config.trainer_config.online_hard_keypoint_mining, "per_sample", True
             )
         )
+        _setup_node_group_options(lightning_model, config)
 
         if model_type == "embedding":
             # Make `data_config.preprocessing.burn_in` live (mask-on vs centroid-crop).
@@ -1215,6 +1307,7 @@ class LightningModel(L.LightningModule):
         n_channels: int,
         device: torch.device,
         weights_key: str = "node_weights",
+        group_weighted: bool = True,
     ) -> Optional[torch.Tensor]:
         """Return the batch's ``(B, n_channels)`` per-channel loss weights, or ``None``.
 
@@ -1225,12 +1318,31 @@ class LightningModel(L.LightningModule):
         with ``weights_key="edge_weights"`` each is repeated over its edge's two
         PAF channels (``2e`` and ``2e + 1``).
 
+        With ``data_config.node_group_weights`` (:attr:`node_group_weighting`),
+        node weights are rescaled by group here, from the batch as it is when this
+        is called (after any channel permutation of the step), and a batch without
+        ``node_weights`` is weighted as fully labeled (left unweighted when that
+        gives every node weight 1). ``group_weighted=False``
+        returns the batch's weights unchanged (the labeled mask), as hard keypoint
+        mining uses them.
+
         Raises:
             ValueError: If the weights do not have one entry per head channel.
         """
         node_weights = batch.get(weights_key, None)
+        grouping = (
+            getattr(self, "node_group_weighting", None)
+            if group_weighted and weights_key == "node_weights"
+            else None
+        )
+        if grouping is not None and grouping.n_nodes != n_channels:
+            grouping = None  # Not this head's nodes (e.g. a centroid channel).
         if node_weights is None:
-            return None
+            if grouping is None or grouping.unit_when_fully_labeled:
+                return None
+            node_weights = torch.ones(
+                _batch_size(batch), n_channels, device=device, dtype=torch.float32
+            )
         node_weights = node_weights.reshape(node_weights.shape[0], -1)
         if weights_key == "edge_weights":
             node_weights = node_weights.repeat_interleave(2, dim=1)
@@ -1239,7 +1351,10 @@ class LightningModel(L.LightningModule):
                 f"{weights_key} has {node_weights.shape[1]} channel weights per "
                 f"sample but the head has {n_channels} channels."
             )
-        return node_weights.to(device=device, dtype=torch.float32)
+        node_weights = node_weights.to(device=device, dtype=torch.float32)
+        if grouping is not None:
+            node_weights = grouping(node_weights)
+        return node_weights
 
     def _compute_masked_confmap_loss(
         self,
@@ -1298,10 +1413,22 @@ class LightningModel(L.LightningModule):
 
         Per-sample and node-weight aware (:func:`compute_weighted_ohkm_loss`) by
         default; ``ohkm_per_sample = False`` uses the batch-level
-        :func:`compute_ohkm_loss`, which cannot see ``node_weights``.
+        :func:`compute_ohkm_loss`, which cannot see ``node_weights``. Nodes are
+        ranked on their own loss: node-group weights do not apply here (the
+        weights only tell labeled from unlabeled), and with
+        :attr:`ohkm_node_mask` only those nodes are ranked.
         """
         node_w = self._get_node_weights(
-            batch, y_preds.shape[1], y_preds.device, weights_key=weights_key
+            batch,
+            y_preds.shape[1],
+            y_preds.device,
+            weights_key=weights_key,
+            group_weighted=False,
+        )
+        node_mask = (
+            getattr(self, "ohkm_node_mask", None)
+            if weights_key == "node_weights"
+            else None
         )
         if self.ohkm_per_sample:
             return compute_weighted_ohkm_loss(
@@ -1312,6 +1439,7 @@ class LightningModel(L.LightningModule):
                 min_hard_keypoints=self.min_hard_keypoints,
                 max_hard_keypoints=self.max_hard_keypoints,
                 loss_scale=self.loss_scale,
+                node_mask=node_mask,
             )
         if node_w is not None and not getattr(self, "_warned_legacy_ohkm", False):
             logger.warning(
@@ -2866,7 +2994,25 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         )
 
     def _coordinate_term(self, y_preds, batch, stage: str) -> torch.Tensor:
-        """The unweighted coordinate term, logged as ``{stage}/coord_<term>``."""
+        """The unweighted coordinate term, logged as ``{stage}/coord_<term>``.
+
+        With node-group weights, the term sees the group-weighted ``node_weights``.
+        """
+        grouping = getattr(self, "node_group_weighting", None)
+        instance = batch.get("instance", None)
+        if (
+            grouping is not None
+            and torch.is_tensor(instance)
+            and instance.shape[-2] == grouping.n_nodes
+        ):
+            raw = batch.get("node_weights", None)
+            raw = (
+                torch.ones(instance.shape[0], grouping.n_nodes)
+                if raw is None
+                else raw.reshape(raw.shape[0], -1)
+            )
+            batch = dict(batch)
+            batch["node_weights"] = grouping(raw.to(y_preds.device))
         term = self.coord_losses(y_preds, batch)
         self.log(
             f"{stage}/{self.coord_losses.log_name}",
@@ -2952,7 +3098,10 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             logits = outputs["ProbPoseHead"]
             if "probpose_targets" in batch:
                 pp_loss, metrics = compute_probpose_loss(
-                    logits, batch["probpose_targets"], batch["probpose_mask"]
+                    logits,
+                    batch["probpose_targets"],
+                    batch["probpose_mask"],
+                    weights=self._probpose_group_weights(batch, logits.device),
                 )
                 self._log_epoch(f"{stage}/probpose_loss", pp_loss)
                 self._log_epoch(f"{stage}/probpose_in_crop_acc", metrics["in_crop_acc"])
@@ -3129,6 +3278,56 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             )
         return loss
 
+    def _probpose_group_weights(
+        self, batch: Dict, device: torch.device
+    ) -> Optional[torch.Tensor]:
+        """Node-group weights of the ProbPose BCE, or ``None`` when grouping is off.
+
+        Computed from the batch's ``probpose_mask`` (the nodes the source labels),
+        so a node keeps its ProbPose target where ``unlabeled_points: ignore``
+        zeroed its confmap weight.
+        """
+        grouping = getattr(self, "node_group_weighting", None)
+        mask = batch.get("probpose_mask", None)
+        if grouping is None or mask is None:
+            return None
+        mask = mask.reshape(mask.shape[0], -1).to(device=device, dtype=torch.float32)
+        if mask.shape[1] != grouping.n_nodes:
+            return None
+        return grouping((mask > 0).float())
+
+    def _simcc_ohkm_weights(
+        self,
+        valid_w: torch.Tensor,
+        batch: Dict,
+        n_nodes: int,
+        crop_hw: Tuple[int, int],
+    ) -> torch.Tensor:
+        """Per-node weights SimCC hard keypoint mining ranks with.
+
+        ``valid_w`` (the KL loss weights) when no node option is set. With
+        node-group weights, the in-crop labeled mask without them (mining ranks
+        nodes on their own loss); with ``ohkm_node_mask``, zero outside it.
+        """
+        grouping = getattr(self, "node_group_weighting", None)
+        node_mask = getattr(self, "ohkm_node_mask", None)
+        if grouping is None and node_mask is None:
+            return valid_w
+        from sleap_nn.architectures.simcc_head import valid_simcc_node_mask
+
+        w = valid_w
+        if grouping is not None:
+            w = valid_simcc_node_mask(
+                batch["instance"].to(device=valid_w.device),
+                img_hw=crop_hw,
+                node_weights=self._get_node_weights(
+                    batch, n_nodes, valid_w.device, group_weighted=False
+                ),
+            )
+        if node_mask is not None:
+            w = w * node_mask.to(device=w.device, dtype=w.dtype)
+        return w
+
     def _accumulate_simcc_node_loss(
         self, kl_per_node: torch.Tensor, valid_w: torch.Tensor
     ) -> None:
@@ -3285,7 +3484,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         if self.online_mining is not None and self.online_mining:
             loss = loss + compute_simcc_ohkm_loss(
                 kl_node,
-                valid_w,
+                self._simcc_ohkm_weights(valid_w, train_batch, n_nodes, crop_hw),
                 hard_to_easy_ratio=self.hard_to_easy_ratio,
                 min_hard_keypoints=self.min_hard_keypoints,
                 max_hard_keypoints=self.max_hard_keypoints,
@@ -3341,6 +3540,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                     pp_logits,
                     train_batch["probpose_targets"],
                     train_batch["probpose_mask"],
+                    weights=self._probpose_group_weights(train_batch, X.device),
                 )
                 self._log_epoch("train/probpose_loss", pp_loss.detach())
                 self._log_epoch("train/probpose_in_crop_acc", pp_metrics["in_crop_acc"])
@@ -3434,7 +3634,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         if self.online_mining is not None and self.online_mining:
             val_loss = val_loss + compute_simcc_ohkm_loss(
                 kl_node,
-                valid_w,
+                self._simcc_ohkm_weights(valid_w, batch, n_nodes, crop_hw),
                 hard_to_easy_ratio=self.hard_to_easy_ratio,
                 min_hard_keypoints=self.min_hard_keypoints,
                 max_hard_keypoints=self.max_hard_keypoints,
@@ -3448,6 +3648,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 val_outputs["ProbPoseHead"],
                 batch["probpose_targets"],
                 batch["probpose_mask"],
+                weights=self._probpose_group_weights(batch, X.device),
             )
             self._log_epoch("val/probpose_loss", pp_loss.detach())
             self._log_epoch("val/probpose_in_crop_acc", pp_metrics["in_crop_acc"])

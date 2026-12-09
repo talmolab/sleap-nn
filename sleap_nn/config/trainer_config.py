@@ -684,6 +684,13 @@ class HardKeypointMiningConfig:
             which cannot see node weights). Applies to the single-instance,
             centered-instance and bottom-up confmap heads; results differ from
             `False` for batch size > 1. *Default*: `True`.
+        node_prefixes: (str or List[str]) Rank only the nodes whose names start
+            with one of these prefixes (e.g. `"shared/"`): other nodes are never
+            hard, keep their plain loss weight and do not count toward
+            `min_hard_keypoints` / `max_hard_keypoints`. Confidence-map nodes only
+            (bottom-up PAFs are mined as before). Requires `per_sample: true`.
+            Not written to `training_config.yaml` while `None`. *Default*: `None`
+            (every node).
     """
 
     online_mining: bool = False
@@ -692,6 +699,7 @@ class HardKeypointMiningConfig:
     max_hard_keypoints: Optional[int] = None
     loss_scale: float = 5.0
     per_sample: bool = True
+    node_prefixes: Optional[Any] = None
 
 
 @define
