@@ -18,11 +18,13 @@ import pytest
 import sleap_io as sio
 
 from sleap_nn.checkpoints import export_safetensors
+from sleap_nn import model_sources
 from sleap_nn.cli import cli
 from sleap_nn.model_sources import (
     RemoteModelError,
     is_remote_model_source,
     model_cache_dir,
+    normalize_model_source,
     redact_url,
     resolve_model_paths,
     resolve_model_source,
@@ -84,6 +86,65 @@ def test_is_remote_model_source():
     assert not is_remote_model_source("models/centroid")
     assert not is_remote_model_source(r"C:\models\centroid")
     assert not is_remote_model_source(Path("models") / "centroid")
+
+
+@pytest.mark.parametrize(
+    "source, archive",
+    [
+        ("https://slp.sh/talmo/mouse-topdown", "https://slp.sh/talmo/mouse-topdown"),
+        ("https://slp.sh/talmo/mouse-topdown/", "https://slp.sh/talmo/mouse-topdown"),
+        ("https://slp.sh/aB3xYz", "https://slp.sh/aB3xYz"),
+        ("https://staging.slp.sh/aB3xYz/", "https://staging.slp.sh/aB3xYz"),
+        ("slp.sh/talmo/mouse-topdown", "https://slp.sh/talmo/mouse-topdown"),
+    ],
+)
+def test_share_page_link_is_its_archive(source, archive):
+    assert normalize_model_source(source) == f"{archive}/models.zip"
+    options = "#sha256=" + "0" * 64 + "&models=centroid"
+    assert normalize_model_source(source + options) == f"{archive}/models.zip{options}"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "https://slp.sh/aB3xYz/models.zip",
+        "https://slp.sh/talmo/mouse-topdown/models.zip",
+        "https://slp.sh/talmo/mouse-topdown/models/centroid.zip",
+        "https://slp.sh/talmo",
+        "https://slp.sh/talmo/Mouse",
+        "https://example.com/talmo/mouse-topdown",
+        "models/centroid",
+    ],
+)
+def test_other_sources_are_not_normalized(source):
+    assert normalize_model_source(source) == source
+
+
+def test_share_link_without_scheme(tmp_path, monkeypatch):
+    assert is_remote_model_source("slp.sh/talmo/mouse-topdown")
+    # A local path of that name wins.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "slp.sh" / "talmo" / "mouse-topdown").mkdir(parents=True)
+    assert not is_remote_model_source("slp.sh/talmo/mouse-topdown")
+    assert resolve_model_source("slp.sh/talmo/mouse-topdown") == [
+        "slp.sh/talmo/mouse-topdown"
+    ]
+
+
+def test_share_page_link_loads_the_archive(tmp_path, served, bundles, monkeypatch):
+    root, base, requests = served
+    monkeypatch.setattr(model_sources, "SHARE_HOSTS", frozenset({"127.0.0.1"}))
+    (root / "me" / "animal").mkdir(parents=True)
+    _zip_dir(bundles, root / "me" / "animal" / "models.zip")
+    cache = tmp_path / "cache"
+
+    dirs = resolve_model_source(f"{base}/me/animal", cache_dir=cache, progress=False)
+    assert [Path(d).name for d in dirs] == ["centered_instance", "centroid"]
+    assert requests == ["/me/animal/models.zip"]
+    # The page link and the archive URL are one cache entry.
+    again = resolve_model_source(f"{base}/me/animal/models.zip", cache_dir=cache)
+    assert again == dirs
+    assert len(requests) == 1
 
 
 def test_redact_url_drops_secrets():
@@ -360,6 +421,10 @@ def test_sha256_pin(tmp_path, served, bundles):
 
     with pytest.raises(RemoteModelError, match="Unsupported URL fragment"):
         resolve_model_source(f"{base}/m.zip#md5=abc", cache_dir=cache)
+    with pytest.raises(RemoteModelError, match="has 65 characters; it must be 64"):
+        resolve_model_source(f"{base}/m.zip#sha256={digest}0", cache_dir=cache)
+    with pytest.raises(RemoteModelError, match="is not hexadecimal"):
+        resolve_model_source(f"{base}/m.zip#sha256={'g' * 64}", cache_dir=cache)
 
 
 @pytest.mark.parametrize("suffix", ["/", "/model.safetensors", "/training_config.yaml"])

@@ -688,5 +688,10 @@ def share_models(
             echo("")
             echo(f"{info.display_name}: {info.share_url}")
             echo("Anyone with this link can download the models. To run them:")
-            echo(f'sleap-nn predict -i <video> -m "{info.archive_url}#sha256={sha256}"')
+            echo(f"sleap-nn predict -i video.mp4 -m {info.archive_url}")
+            echo(
+                f"To pin these exact files, append #sha256={sha256} to the model link."
+            )
+            if name is None:
+                echo("Give the upload a --name to get a readable link.")
     return info

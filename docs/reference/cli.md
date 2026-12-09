@@ -131,11 +131,12 @@ local cache and the URL is replaced by the model directories found there, so one
 URL can stand for a whole model set (e.g. a centroid + centered-instance pair):
 
 ```bash
-uvx sleap-nn predict -i video.mp4 -m https://example.com/animal_topdown.zip
+uvx sleap-nn predict -i video.mp4 -m https://slp.sh/talmo/mouse-topdown
 ```
 
 | Source | Form |
 |--------|------|
+| A [SLEAP Share](#sleap-nn-share) link | `https://slp.sh/<owner>/<name>` or `https://slp.sh/<code>` (`https://` optional): the models of that upload |
 | Archive of one or more model directories | `https://…/models.zip` (`.zip`, `.tar`, `.tar.gz`; detected by content, so a link without a file extension works). Also `s3://`, `gs://`, `gcs://`, `az://`, `abfs://` |
 | One model directory served as plain files | A URL ending in `/`, or pointing at its `model.safetensors` / `training_config.yaml` |
 | Hugging Face Hub | `hf://<org>/<repo>[/<subdir>][@<revision>]` (needs `huggingface_hub`) |
@@ -159,8 +160,9 @@ variants), pick them by directory name with `#models=`, in the order to load:
 uvx sleap-nn predict -i video.mp4 -m "https://example.com/animal_models.zip#models=detector,pose_fast"
 ```
 
-Append `#sha256=<hex>` to an archive URL to pin its checksum (join options with
-`&`: `#sha256=<hex>&models=detector,pose_fast`). A cached copy with a file changed
+Optionally, append `#sha256=<hex>` (64 hexadecimal characters) to an archive URL
+or SLEAP Share link to pin its checksum (join options with `&`:
+`#sha256=<hex>&models=detector,pose_fast`). A cached copy with a file changed
 since it was downloaded fails the pin too. The cache is `~/.sleap/models`. Set
 `SLEAP_NN_MODEL_CACHE` to move it, or `SLEAP_HOME` to move the whole per-user SLEAP
 folder (the cache is then `$SLEAP_HOME/models`).
@@ -685,11 +687,17 @@ uploaded.
 sleap-nn share models/centroid models/centered_instance --name animal-topdown
 ```
 
-The last line it prints runs the models. They are pinned to this exact upload:
+It ends with the link to share and the line that runs the models:
 
-```bash
-sleap-nn predict -i <video> -m "https://slp.sh/<code>/models.zip#sha256=<hex>"
 ```
+talmo/animal-topdown: https://slp.sh/talmo/animal-topdown
+Anyone with this link can download the models. To run them:
+sleap-nn predict -i video.mp4 -m https://slp.sh/talmo/animal-topdown/models.zip
+To pin these exact files, append #sha256=<hex> to the model link.
+```
+
+The link itself also works in `-m`. Without `--name`, the link is a short code
+(`https://slp.sh/<code>`).
 
 ---
 
