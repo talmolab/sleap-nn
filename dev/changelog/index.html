@@ -9806,6 +9806,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#v040a4" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v0.4.0a4
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#v040a3" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10142,6 +10153,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#v040a4" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v0.4.0a4
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#v040a3" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10434,6 +10456,54 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="v040a4"><a href="https://github.com/talmolab/sleap-nn/releases/tag/v0.4.0a4">v0.4.0a4</a><a class="headerlink" href="#v040a4" title="Permanent link">&para;</a></h2>
+<h2>Overview</h2>
+<p><code>sleap-nn</code> <code>v0.4.0a4</code> is the fifth pre-release of the 0.4.0 series. Shared models now run straight from their SLEAP Share page link, node selection works on exported models, and new opt-in options help when you train one model on a skeleton merged from several datasets.</p>
+<h2>Installation</h2>
+<p>Plain <code>pip install sleap-nn</code> keeps installing the stable 0.3 line. To get this pre-release:</p>
+<div class="highlight highlight-source-shell notranslate position-relative overflow-auto" data-snippet-clipboard-copy-content="# uv: name sleap-io's pre-release as well (0.10.0a2 or newer is required)
+uv tool install &quot;sleap-nn==0.4.0a4&quot; --with &quot;sleap-io&gt;=0.10.0a2&quot; --torch-backend auto
+
+# pip
+pip install &quot;sleap-nn==0.4.0a4&quot;"><pre><span class="pl-c"><span class="pl-c">#</span> uv: name sleap-io's pre-release as well (0.10.0a2 or newer is required)</span>
+uv tool install <span class="pl-s"><span class="pl-pds">"</span>sleap-nn==0.4.0a4<span class="pl-pds">"</span></span> --with <span class="pl-s"><span class="pl-pds">"</span>sleap-io&gt;=0.10.0a2<span class="pl-pds">"</span></span> --torch-backend auto
+
+<span class="pl-c"><span class="pl-c">#</span> pip</span>
+pip install <span class="pl-s"><span class="pl-pds">"</span>sleap-nn==0.4.0a4<span class="pl-pds">"</span></span></pre></div>
+<h2>Highlights</h2>
+<ul>
+<li><strong>Shared models by their link (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6886822740" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/951" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/951/hovercard" href="https://github.com/talmolab/sleap-nn/pull/951">#951</a>, <a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6887414533" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/952" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/952/hovercard" href="https://github.com/talmolab/sleap-nn/pull/952">#952</a>).</strong> <code>sleap-nn predict -m</code> and <code>sleap-nn info</code> take a SLEAP Share page link (<code>https://slp.sh/&lt;owner&gt;/&lt;name&gt;</code>, also without <code>https://</code>), and <code>sleap-nn share</code> prints that link as the way to run the models. The <code>#sha256=</code> pin is now optional.</li>
+<li><strong>Node selection on exported models (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6889019642" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/956" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/956/hovercard" href="https://github.com/talmolab/sleap-nn/pull/956">#956</a>).</strong> <code>sleap-nn predict --nodes</code> / <code>--node_prefix</code> runs on ONNX and TensorRT export folders, including refined-peaks exports, combined top-down bundles and <code>--network-only</code> graphs. The kept nodes match the unfiltered prediction exactly. <code>--node_prefix</code> (and <code>export --node-prefix</code>) can be repeated or take a comma list, and combines with <code>--nodes</code>.</li>
+<li><strong>Training on merged skeletons (experimental, <a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6888830785" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/953" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/953/hovercard" href="https://github.com/talmolab/sleap-nn/pull/953">#953</a>, <a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6888871683" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/954" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/954/hovercard" href="https://github.com/talmolab/sleap-nn/pull/954">#954</a>, <a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6888888626" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/955" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/955/hovercard" href="https://github.com/talmolab/sleap-nn/pull/955">#955</a>).</strong> All off by default; with them unset, training is unchanged.
+<ul>
+<li><code>data_config.node_group_weights</code> sets how the loss splits between groups of nodes (by name prefix), so a dataset with many landmarks of its own no longer takes most of each sample's loss (<code>fixed</code> or <code>balanced</code>).</li>
+<li><code>online_hard_keypoint_mining.node_prefixes</code> restricts hard keypoint mining to some nodes.</li>
+<li><code>preprocessing.chirality_no_swap_files</code> exempts files, such as side views, from the view-factored left/right swap of <code>centered_instance</code> models.</li>
+<li>Distillation can weight its per-node terms by node group (<code>distillation.node_groups</code>), and the ProbPose term can follow the node mask (<code>probpose_node_weights</code>).</li>
+</ul>
+</li>
+</ul>
+<h2>Enhancements</h2>
+<ul>
+<li><code>sleap-nn info</code> shows a <code>Node prefixes</code> row when node names carry <code>/</code> prefixes (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6889019642" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/956" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/956/hovercard" href="https://github.com/talmolab/sleap-nn/pull/956">#956</a>).</li>
+<li><code>--strip_prefix</code> strips the longest matching prefix, and refuses (listing the clashes) when two kept nodes would get the same name (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6889019642" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/956" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/956/hovercard" href="https://github.com/talmolab/sleap-nn/pull/956">#956</a>).</li>
+<li>A <code>#sha256=</code> value of the wrong length gets its own error instead of "Unsupported URL fragment" (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6886822740" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/951" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/951/hovercard" href="https://github.com/talmolab/sleap-nn/pull/951">#951</a>).</li>
+<li>Distillation warns at setup when the student is view-factored and the teacher is not (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6888830785" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/953" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/953/hovercard" href="https://github.com/talmolab/sleap-nn/pull/953">#953</a>).</li>
+</ul>
+<h2>Changes to note</h2>
+<p>Full list: <a href="https://nn.sleap.ai/v0.4.0a4/guides/upgrading-0.4/#between-04-pre-releases" rel="nofollow">Between 0.4 pre-releases</a>.</p>
+<ul>
+<li><strong>The run line <code>sleap-nn share</code> prints needs 0.4.0a4</strong> (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6887414533" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/952" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/952/hovercard" href="https://github.com/talmolab/sleap-nn/pull/952">#952</a>). On 0.4.0a3 or older, append <code>/models.zip</code> to the link.</li>
+<li><strong><code>--nodes</code> together with <code>--node_prefix</code> selects the union</strong> (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6889019642" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/956" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/956/hovercard" href="https://github.com/talmolab/sleap-nn/pull/956">#956</a>). It used to be refused.</li>
+<li><strong>Some top-down pairs predict differently</strong> (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6900628354" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/958" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/958/hovercard" href="https://github.com/talmolab/sleap-nn/pull/958">#958</a>): a crop model with oriented crops or spatial prompts, trained on prefixed node names, run after a stage-1 detector with unprefixed names. See the bug fix below.</li>
+<li><strong>Distillation configs saved by 0.4.0a4 do not work in 0.4.0a3</strong> (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6888830785" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/953" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/953/hovercard" href="https://github.com/talmolab/sleap-nn/pull/953">#953</a>): they list two new keys. The other new training options are saved only when set.</li>
+<li><strong>The sleap-io requirement is unchanged</strong> (<code>&gt;=0.10.0a2,&lt;0.11.0</code>).</li>
+</ul>
+<h2>Bug fixes</h2>
+<ul>
+<li>A stage-2 crop model trained on prefixed node names (<code>group/head</code>) found none of an unprefixed stage-1 detector's nodes (<code>head</code>) and silently fell back to axis-aligned crops and empty prompts. It now matches them by the unprefixed name; exact names still win (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6900628354" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/958" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/958/hovercard" href="https://github.com/talmolab/sleap-nn/pull/958">#958</a>).</li>
+</ul>
+<p><strong>Full Changelog</strong>: <a class="commit-link" href="https://github.com/talmolab/sleap-nn/compare/v0.4.0a3...v0.4.0a4"><tt>v0.4.0a3...v0.4.0a4</tt></a></p>
 <h2 id="v040a3"><a href="https://github.com/talmolab/sleap-nn/releases/tag/v0.4.0a3">v0.4.0a3</a><a class="headerlink" href="#v040a3" title="Permanent link">&para;</a></h2>
 <h2>Overview</h2>
 <p><code>sleap-nn</code> <code>v0.4.0a3</code> is the fourth pre-release of the 0.4.0 series. It runs models straight from a URL, uploads models to SLEAP Share, predicts faster on NVIDIA GPUs, and adds new pose and detector architectures, lower-precision TensorRT export and quantization-aware training.</p>
