@@ -1474,6 +1474,10 @@ class WarpCenteredInstanceDataset(Dataset):
             (from its GT points, jittered and sometimes forced to the axis-aligned
             fallback in training), flips mirror across that axis, and validation
             samples carry ``crop_affine_inv`` ``(1, 2, 3)`` (crop -> frame).
+        chirality_no_swap: Experimental. One flag per labels file: samples of a
+            flagged file are exempt from the view-factored left/right swap of the
+            training module. When set, every sample gets a ``chirality_no_swap``
+            bool (its file's flag); ``None`` (default) adds no key.
     """
 
     def __init__(
@@ -1516,6 +1520,7 @@ class WarpCenteredInstanceDataset(Dataset):
         crop_truncate_scale_min: float = 0.55,
         crop_truncate_scale_max: float = 0.85,
         crop_truncate_shift: float = 0.25,
+        chirality_no_swap: Optional[Sequence[bool]] = None,
     ):
         """Initialize."""
         if cv2 is None:  # pragma: no cover
@@ -1570,6 +1575,18 @@ class WarpCenteredInstanceDataset(Dataset):
             (not apply_aug) if return_geometry is None else return_geometry
         )
         self.base_seed = base_seed
+        # Per labels file: exempt from the view-factored left/right swap; samples
+        # carry `chirality_no_swap` only when this is set.
+        if chirality_no_swap is not None and len(chirality_no_swap) != len(labels):
+            raise ValueError(
+                f"chirality_no_swap has {len(chirality_no_swap)} entries for "
+                f"{len(labels)} labels files."
+            )
+        self.chirality_no_swap = (
+            None
+            if chirality_no_swap is None
+            else np.asarray([bool(x) for x in chirality_no_swap], dtype=bool)
+        )
         # Global DDP rank, mixed into the augmentation seed (set by the loader
         # builder): every rank seeds torch identically, so without it all ranks
         # would draw the same augmentation stream.
@@ -2150,6 +2167,8 @@ class WarpCenteredInstanceDataset(Dataset):
             "video_idx": int(t.video_idx[i]),
             "frame_idx": int(t.frame_idx[i]),
         }
+        if self.chirality_no_swap is not None:
+            sample["chirality_no_swap"] = bool(self.chirality_no_swap[t.labels_idx[i]])
         if probpose is not None:
             sample["probpose_targets"] = torch.from_numpy(probpose)  # (3, K)
             sample["probpose_mask"] = torch.from_numpy(probpose_mask)  # (K,)

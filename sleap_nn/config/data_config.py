@@ -273,6 +273,19 @@ class PreprocessingConfig:
             a frame that is still larger is shrunk to fit. Files not listed keep
             scale 1. Training only: prediction scales every frame by `scale`.
             Written to `training_config.yaml` only when set. *Default*: `None`.
+        chirality_no_swap_files: (list of str) **Experimental.** Training or
+            validation files whose crops are exempt from the view-factored
+            left/right swap of a `centered_instance` model
+            (`chirality_view_factored: true`), for files from cameras for which
+            the keypoints' handedness sign is not meaningful (for example a side
+            view, where left and right landmarks nearly coincide in the image).
+            Entries match files as `file_scales` keys do (path, file name, or file
+            name up to the first `"."`; a validation split of a file matches that
+            file; an entry matching no file, or more than one, is an error). An
+            exempt crop keeps its targets, keypoints, node weights and ProbPose
+            targets in labelled order, and its chirality logit is trained towards
+            the "do not swap" class. Training only. Written to
+            `training_config.yaml` only when set. *Default*: `None`.
         crop_truncate_p: (float) **Experimental.** `crop_pipeline: warp` training
             only: probability of a border-truncating crop, zoomed in by
             `1 / U(crop_truncate_scale_min, crop_truncate_scale_max)` and shifted
@@ -490,6 +503,29 @@ class PreprocessingConfig:
         default=None,
         validator=lambda instance, attr, value: instance.validate_file_scales(),
     )
+    chirality_no_swap_files: Optional[List[str]] = field(
+        default=None,
+        validator=lambda instance, attr, value: (
+            instance.validate_chirality_no_swap_files()
+        ),
+    )
+
+    def validate_chirality_no_swap_files(self):
+        """`chirality_no_swap_files`: a list of non-empty file names."""
+        names = self.chirality_no_swap_files
+        if names is None:
+            return
+        if isinstance(names, str):
+            raise ValueError(
+                "chirality_no_swap_files must be a list of file names, got the "
+                f"string {names!r}."
+            )
+        for name in names:
+            if not isinstance(name, str) or not name:
+                raise ValueError(
+                    "chirality_no_swap_files entries must be non-empty file names, "
+                    f"got {name!r}."
+                )
 
     def validate_file_scales(self):
         """`file_scales`: every scale must be a positive number."""

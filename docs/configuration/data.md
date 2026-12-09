@@ -336,6 +336,7 @@ Used by the `embedding` model type (see the [embedding tracking guide](../guides
 | `background_fill` | str | `black` | `embedding` with `burn_in` only: `black`, `grey`, `mean` or `noise` |
 | `crop_centering` | str | `auto` | `embedding` (mask mode) only: crop center: `auto` (mask center of mass), `mask_com` or `bbox` (mask box midpoint) |
 | `file_scales` | dict | `null` | **Experimental.** `bottomup`, `centroid` and `single_instance` (no tiling) only: one input scale per training or validation file, `{file name: scale}`; a key matches a file by its path, its file name, or its file name up to the first `.` (a key matching more than one file is an error). Frames are resized by it, then padded (not stretched) to `max_height` x `max_width`. Training only; saved only when set. See [Frame models on several skeletons](../guides/multi-skeleton-pool.md#one-input-scale-per-file) |
+| `chirality_no_swap_files` | list | `null` | **Experimental.** `centered_instance` with `chirality_view_factored: true` only: training or validation files whose crops are exempt from the view-factored left/right swap (for example side views, where the handedness sign is not meaningful); entries match files as `file_scales` keys do. Their targets stay in labelled order and the chirality logit learns "do not swap" for them. Training only; saved only when set. See [Top-down pose options](../guides/topdown-pose-options.md#files-exempt-from-the-swap) |
 
 ### IntensityConfig (augmentation_config.intensity)
 

@@ -473,11 +473,49 @@ def compute_chirality_targets(
     return targets, valid, signed
 
 
+def apply_chirality_no_swap(
+    targets: torch.Tensor,
+    valid_mask: torch.Tensor,
+    signed_prior: torch.Tensor,
+    no_swap: Optional[torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exempt samples from the view-factored left/right swap.
+
+    An exempt sample (``no_swap`` true) keeps its targets in labelled order: its
+    signed prior becomes ``0`` (so the training-time swap, which acts on a
+    positive prior, leaves it alone), and the :class:`ChiralityHead` learns the
+    "do not swap" class for it (target ``0``, the class
+    :func:`apply_view_factored_chirality_swap` does not swap under ``"auto"``),
+    whether or not its keypoints define a handedness. Other samples are returned
+    unchanged.
+
+    Args:
+        targets: ``(B,)`` handedness targets from :func:`compute_chirality_targets`.
+        valid_mask: ``(B,)`` boolean mask of samples with valid targets.
+        signed_prior: ``(B,)`` signed prior in ``{-1, 0, +1}``.
+        no_swap: ``(B,)`` boolean exemption flags, or ``None`` (nothing exempt;
+            the inputs are returned as they are).
+
+    Returns:
+        ``(targets, valid_mask, signed_prior)`` with the exempt samples set to
+        ``(0, True, 0)``.
+    """
+    if no_swap is None:
+        return targets, valid_mask, signed_prior
+    ex = no_swap.to(device=targets.device, dtype=torch.bool).reshape(-1)
+    return (
+        torch.where(ex, torch.zeros_like(targets), targets),
+        valid_mask | ex.to(device=valid_mask.device),
+        torch.where(ex, torch.zeros_like(signed_prior), signed_prior),
+    )
+
+
 def compute_chirality_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
     valid_mask: torch.Tensor,
     pos_weight: float = 1.0,
+    exempt: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     """Compute masked BCE loss for :class:`ChiralityHead`.
 
@@ -488,6 +526,12 @@ def compute_chirality_loss(
         pos_weight: Positive-class BCE weight (>0), for data in which one
             handedness (one sign of the keypoints' cross product, see
             :func:`compute_chirality_targets`) is rarer. Default ``1.0``.
+        exempt: Optional ``(B,)`` boolean mask of samples exempt from the
+            view-factored swap (:func:`apply_chirality_no_swap`). They count in
+            the loss but not in the accuracy metrics above, which keep their
+            meaning (handedness from the keypoints); their own accuracy is
+            reported as ``chirality_exempt_acc`` / ``chirality_exempt_count``.
+            ``None`` (default) adds no keys.
 
     Returns:
         ``(loss, metrics)`` with detached ``chirality_acc``, and the accuracy and
@@ -500,17 +544,26 @@ def compute_chirality_loss(
         lg = logits.float().reshape(-1)
         tg = targets.to(device=device, dtype=torch.float32).reshape(-1)
         vm = valid_mask.to(device=device, dtype=torch.bool).reshape(-1)
+        ex = (
+            exempt.to(device=device, dtype=torch.bool).reshape(-1)
+            if exempt is not None
+            else None
+        )
         if not bool(vm.any()):
             z = lg.sum() * 0.0
             nan = torch.tensor(float("nan"), device=device)
             none = torch.tensor(0.0, device=device)
-            return z, {
+            out = {
                 "chirality_acc": z.detach(),
                 "chirality_pos_acc": nan,
                 "chirality_neg_acc": nan,
                 "chirality_pos_count": none,
                 "chirality_neg_count": none,
             }
+            if ex is not None:
+                out["chirality_exempt_acc"] = nan
+                out["chirality_exempt_count"] = none
+            return z, out
         pw = torch.tensor(float(pos_weight), device=device, dtype=torch.float32)
         bce = F.binary_cross_entropy_with_logits(
             lg, tg, pos_weight=pw, reduction="none"
@@ -521,20 +574,28 @@ def compute_chirality_loss(
         loss = (bce * wf).sum() / eff_w.sum().clamp_min(1.0)
         with torch.no_grad():
             pred = (lg >= 0.0).float()
-            acc = ((pred == tg).float() * wf).sum() / wf.sum().clamp_min(1.0)
             correct = (pred == tg).float()
-            pos_w = (vm & (tg > 0.5)).float()
-            neg_w = (vm & (tg <= 0.5)).float()
+            # Exempt samples are left out of the handedness metrics.
+            vm_m = vm if ex is None else vm & ~ex
+            wm = vm_m.float()
+            acc = (correct * wm).sum() / wm.sum().clamp_min(1.0)
+            pos_w = (vm_m & (tg > 0.5)).float()
+            neg_w = (vm_m & (tg <= 0.5)).float()
             # 0 / 0 = NaN for a class with no samples.
             pos_acc = (correct * pos_w).sum() / pos_w.sum()
             neg_acc = (correct * neg_w).sum() / neg_w.sum()
-        return loss, {
-            "chirality_acc": acc,
-            "chirality_pos_acc": pos_acc,
-            "chirality_neg_acc": neg_acc,
-            "chirality_pos_count": pos_w.sum(),
-            "chirality_neg_count": neg_w.sum(),
-        }
+            metrics = {
+                "chirality_acc": acc,
+                "chirality_pos_acc": pos_acc,
+                "chirality_neg_acc": neg_acc,
+                "chirality_pos_count": pos_w.sum(),
+                "chirality_neg_count": neg_w.sum(),
+            }
+            if ex is not None:
+                ex_w = (vm & ex).float()
+                metrics["chirality_exempt_acc"] = (correct * ex_w).sum() / ex_w.sum()
+                metrics["chirality_exempt_count"] = ex_w.sum()
+        return loss, metrics
 
 
 def apply_view_factored_chirality_swap(
