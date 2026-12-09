@@ -66,7 +66,11 @@ Files with different skeletons train one model. The model's nodes are
 skeleton gets every edge and left/right symmetry the files define on those nodes.
 A node a file does not have, or does not label (`provenance["labeled_nodes"]`, see
 [Partially Labeled Skeletons](partial-labels.md)), gets zero loss for that file's
-instances.
+instances. When the merged nodes form groups, such as landmarks every file shares and
+landmarks only one file has, `data_config.node_group_weights` sets how a crop's loss
+splits between the groups, and `online_hard_keypoint_mining.node_prefixes` restricts
+hard keypoint mining to some of them (see
+[Loss weights by node group](partial-labels.md#loss-weights-by-node-group)).
 
 `trainer_config.balanced_sampler` fixes how many samples of each training file go in
 every batch, so a small dataset is not drowned by a large one:

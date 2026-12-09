@@ -31,6 +31,7 @@ data_config:
 | `merge_skeletons` | **Experimental.** Bottom-up, centroid and single-instance models on files with different skeletons, merged by node name (see [guide](../guides/multi-skeleton-pool.md)) | `false` |
 | `unlabeled_points` | Points with no location (NaN, or outside the image/crop after augmentation): `absent` trains them as absent, `ignore` gives them zero loss | `absent` |
 | `supervise_occluded` | Train occluded points that have estimated coordinates (labeled, not visible; COCO `v=1`) at those coordinates; `false` gives them zero loss | `true` |
+| `node_group_weights` | Loss weights by node-name group on top of `node_loss_mask`: `mode` `fixed` (constant factor per group) or `balanced` (each sample's total weight split between the groups it labels by share) and `groups` (prefix -> share, `"*"` = every other node). See [Loss weights by node group](../guides/partial-labels.md#loss-weights-by-node-group) | `null` |
 
 ---
 

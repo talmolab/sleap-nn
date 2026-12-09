@@ -83,6 +83,8 @@ Files with no unlabeled point and no `labeled_nodes` behave as if every node is 
 | `data_config.unlabeled_points` | str | `absent` | `absent`: a point with no location trains as absent (weight 1). `ignore`: it gets weight 0, as in mmpose. |
 | `data_config.supervise_occluded` | bool | `true` | Train occluded points that have estimated coordinates (labeled, not visible, finite coordinates; COCO `v=1`) as Gaussians at those coordinates; `false` gives them weight 0. Crops and centroids use them either way. |
 | `trainer_config.online_hard_keypoint_mining.per_sample` | bool | `true` | Rank hard keypoints per sample over weighted nodes (see below). |
+| `data_config.node_group_weights` | NodeGroupWeightsConfig | `null` | Loss weights by node-name group on top of the masking: `mode` (`fixed` or `balanced`) and `groups` (prefix -> share). See [Loss weights by node group](#loss-weights-by-node-group). |
+| `trainer_config.online_hard_keypoint_mining.node_prefixes` | str or list | `null` | Rank only the nodes whose names start with these prefixes. See [Loss weights by node group](#loss-weights-by-node-group). |
 
 "No location" means the target point is NaN, or outside the model input (image for
 single-instance / bottom-up, crop for centered-instance) after augmentation.
@@ -136,6 +138,68 @@ nonzero weight only, and averages the selected (sample, node) losses. The pre-0.
 behavior (`per_sample: false`) ranks nodes on losses summed over the batch: it cannot
 see the weights and will mine unlabeled nodes from other datasets in the batch.
 `per_sample: true` is the default, so OHKM results change for batch size > 1.
+
+### Loss weights by node group
+
+When datasets with different landmark sets are merged into one skeleton, the nodes are
+often of two kinds: landmarks every dataset shares, and landmarks only one dataset
+annotates. A sample's loss then splits between the two kinds in the ratio of their
+labeled counts, which differs from dataset to dataset: a source with many landmarks
+of its own puts most of each sample's loss on them, a source with few almost none.
+`data_config.node_group_weights` sets that split instead. Groups are defined by
+node-name prefix (the longest matching prefix wins; `"*"` takes every node no prefix
+matches, and every node must belong to a group):
+
+```yaml
+data_config:
+  node_group_weights:
+    mode: balanced          # or fixed
+    groups:
+      "shared/": 0.5        # nodes named shared/...
+      "*": 0.5              # every other node
+trainer_config:
+  online_hard_keypoint_mining:
+    online_mining: true
+    node_prefixes: shared/  # mine the shared nodes only
+```
+
+- `fixed`: each node's weight is multiplied by its group's value.
+- `balanced`: per sample (a crop for centered-instance, a frame for single-instance and
+  bottom-up), the groups that have at least one labeled node (weight > 0 after the
+  masking above) share the sample's total weight in proportion to their values,
+  renormalized over the groups present; inside a group the weight goes to its labeled
+  nodes equally. With `w` the masked weights, `T_b` the sample's total and `R_bg` the
+  total of group `g`:
+
+  ```
+  w'_bc = w_bc · (T_b / R_bg) · (s_g / Σ_{h present in b} s_h),   g = group of c
+  ```
+
+  The sample's total weight is unchanged (its number of labeled nodes), so the loss
+  keeps its scale and samples keep their relative weight in the batch-normalized loss
+  above. A sample that labels a single group keeps exactly its weights, and unlabeled
+  nodes stay at 0.
+
+The group weights are applied at loss time, to the weights as the training step has
+them, after flips and any channel permutation (e.g. the view-factored left/right swap
+of centered-instance models), so each channel gets its own group's share. They reach
+every loss term that uses the weight values: the confidence-map loss (train and
+`val/loss`, and the per-file `val/<name>/loss`), the ProbPose BCE (from its own label
+mask), the image-correlation coordinate loss, the SimCC KL loss, the `decoded`
+coordinate loss, the chain losses' gradient-norm scaling and the distillation heatmap
+term. Terms that only use "labeled or not" (chirality targets, the expected-OKS head,
+`train/confmaps/<node>`) are unchanged. A batch without `node_weights` (every node
+labeled) is weighted as all ones.
+
+Online hard keypoint mining does **not** use the group weights: it ranks nodes on their
+own loss over the labeled nodes. `node_prefixes` restricts it to some nodes: the other
+nodes are never hard, keep their normal loss weight, and do not count toward
+`min_hard_keypoints` / `max_hard_keypoints`. It needs `per_sample: true` and applies to
+confidence-map nodes (bottom-up PAF mining is unchanged).
+
+Both options are off by default and are left out of the saved `training_config.yaml`
+while unset. Supported model types: `single_instance`, `centered_instance`,
+`bottomup`.
 
 ### Logged metrics
 

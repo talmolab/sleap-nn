@@ -131,6 +131,8 @@ UNSAVED_DEFAULT_KEYS = (
     ("data_config", "ignore_box_category", None),
     ("data_config", "ignore_box_min_cover", 0.5),
     ("trainer_config.balanced_sampler", "frame_weight_key", None),
+    ("data_config", "node_group_weights", None),
+    ("trainer_config.online_hard_keypoint_mining", "node_prefixes", None),
 )
 
 

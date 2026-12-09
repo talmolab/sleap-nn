@@ -293,6 +293,7 @@ def compute_probpose_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
     mask: torch.Tensor,
+    weights: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     """Compute schema-masked calibrated BCE loss for ProbPose logits.
 
@@ -300,6 +301,10 @@ def compute_probpose_loss(
         logits: ``(B, K, 3)`` raw logits ``[in_crop, visible, oob]``.
         targets: ``(B, 3, K)`` float32 binary targets in ``{0, 1}``.
         mask: ``(B, K)`` float32 schema mask (1 where node is labeled, 0 else).
+        weights: Optional ``(B, K)`` per-node loss weights (e.g. node-group
+            weights) applied to the masked nodes; the loss is then normalized by
+            their sum instead of the node count. ``None`` (default): every masked
+            node weighs 1. The metrics stay unweighted.
 
     Returns:
         ``(loss, metrics)`` where ``metrics`` holds detached diagnostics
@@ -316,7 +321,13 @@ def compute_probpose_loss(
     in_crop_bce = (bce[:, 0] * mask_f).sum() / denom
     vis_bce = (bce[:, 1] * mask_f).sum() / denom
     oob_bce = (bce[:, 2] * mask_f).sum() / denom
-    loss = (bce * w).sum() / (denom * 3.0)
+    if weights is None:
+        loss = (bce * w).sum() / (denom * 3.0)
+    else:
+        lw = mask_f * weights.to(device=logits.device, dtype=torch.float32).reshape(
+            mask_f.shape
+        )
+        loss = (bce * lw.unsqueeze(1)).sum() / (lw.sum().clamp_min(1e-8) * 3.0)
 
     with torch.no_grad():
         pred_in = (logits_f[:, 0] >= 0.0).float()

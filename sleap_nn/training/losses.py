@@ -138,11 +138,13 @@ def compute_weighted_ohkm_loss(
     max_hard_keypoints: Optional[int] = None,
     loss_scale: float = 5.0,
     eps: float = 1e-8,
+    node_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Online hard keypoint mining ranked per sample over weighted node losses.
 
     For each sample ``b`` the weighted per-node losses ``w_bc * mse_bc`` are
-    ranked over the nodes with ``w_bc > 0`` only. A node is hard when its loss
+    ranked over the nodes with ``w_bc > 0`` only (and, with ``node_mask``, only
+    over the nodes it selects). A node is hard when its loss
     is at least ``hard_to_easy_ratio`` times the sample's easiest node loss
     (``+ eps``); ``k_b = clip(n_hard, min_hard_keypoints, max_hard_keypoints)``,
     capped at the number of weighted nodes. The result is
@@ -160,6 +162,9 @@ def compute_weighted_ohkm_loss(
         max_hard_keypoints: Maximum hard nodes per sample (``None``: all).
         loss_scale: Scale applied to the hard-node losses.
         eps: Added to the easiest loss before taking ratios.
+        node_mask: ``(C,)`` bool, the nodes that may be ranked (``None``: all).
+            Other nodes are never selected, never the easiest node, and do not
+            count toward ``min_hard_keypoints`` / ``max_hard_keypoints``.
 
     Returns:
         Scalar loss (0 if no sample has a weighted node).
@@ -171,6 +176,8 @@ def compute_weighted_ohkm_loss(
     else:
         w = node_weights.to(device=mse.device, dtype=mse.dtype).reshape(B, C)
     valid = w > 0
+    if node_mask is not None:
+        valid = valid & node_mask.to(device=valid.device, dtype=torch.bool)[None]
     l = w * mse
     n_valid = valid.sum(dim=1)  # (B,)
 
@@ -623,7 +630,8 @@ def compute_imcorr_loss(
     Args:
         refined_xy: ``(B, K, 2)`` refined coordinates in crop pixels.
         gt_kpts: ``(B, K, 2)`` or ``(B, 1, K, 2)`` ground-truth keypoints.
-        node_weights: Optional ``(B, K)`` or ``(B, 1, K)`` per-node weights.
+        node_weights: Optional ``(B, K)`` or ``(B, 1, K)`` per-node weights;
+            keypoints with weight 0 are left out, the others weighted by it.
         crop_hw: ``(crop_h, crop_w)`` crop spatial dimensions.
         beta: Smooth-L1 transition threshold in normalized crop units.
 
@@ -661,7 +669,10 @@ def compute_imcorr_loss(
             dim=-1
         )  # (B, K)
         wf = valid.float()
-        loss = (err * wf).sum() / wf.sum().clamp_min(1.0)
+        # Weighted by the node weights (equal to `valid` for 0/1 weights); the
+        # pixel-error metric stays an unweighted mean.
+        lw = wf * nw
+        loss = (err * lw).sum() / lw.sum().clamp_min(1.0)
         with torch.no_grad():
             px_err = torch.linalg.vector_norm(pred_f - gt_safe, dim=-1)
             mean_px = (px_err * wf).sum() / wf.sum().clamp_min(1.0)
