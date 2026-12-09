@@ -1854,7 +1854,11 @@ class LightningModel(L.LightningModule):
         if distiller is None:
             return loss
         n_nodes = outputs[distiller.student_head].shape[1]
-        node_weights = self._get_node_weights(batch, n_nodes, X.device)
+        # The labeled mask only: the distillation terms are weighted by group by
+        # `distillation.node_groups`, not `data_config.node_group_weights`.
+        node_weights = self._get_node_weights(
+            batch, n_nodes, X.device, group_weighted=False
+        )
         terms = distiller.loss_terms(
             X,
             outputs,

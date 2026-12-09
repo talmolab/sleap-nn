@@ -15,7 +15,8 @@ Distillation", 2023, arXiv 2307.15880), configured by
    * ``L_heatmap``: MSE between teacher and student confidence maps over the
      nodes they share BY NAME (a COCO-17 teacher can supervise a larger union
      skeleton), weighted by the batch's ``node_weights`` unless
-     ``mask_unlabeled_nodes`` is off.
+     ``mask_unlabeled_nodes`` is off, and by per-node group weights when
+     ``node_groups`` is set (`node_group_weights`).
    * ``r(t) = 1 - t / T`` decays both terms to 0 over the run (per optimizer
      step; DWPose Eq. 5).
 
@@ -243,6 +244,60 @@ def shared_node_channels(
     return list(s_idx), list(t_idx)
 
 
+def node_group_weights(
+    node_names: Sequence[str], groups: Mapping[str, float]
+) -> List[float]:
+    """Fixed per-node weights that give each group of node names a set share.
+
+    Groups are resolved as for ``data_config.node_group_weights``
+    (`sleap_nn.data.node_weights.resolve_node_groups`: the longest matching
+    prefix wins, ``"*"`` takes the rest, every node must match). Each group's
+    share is spread equally over its nodes, shares are renormalized over the
+    groups that have a node in ``node_names``, and the weights average 1, so a
+    weighted mean over all nodes keeps the scale of a plain mean. This is the
+    ``"balanced"`` rule applied to a sample with every node labeled.
+
+    For example, ``{"shared/": 0.5, "*": 0.5}`` over 2 ``shared/*`` nodes and 8
+    others gives each ``shared/*`` node weight 2.5 and every other node 0.625:
+    each group carries half of the loss.
+
+    Args:
+        node_names: Node names in channel order.
+        groups: Node-name prefix -> share (> 0).
+
+    Returns:
+        One weight per node name.
+
+    Raises:
+        ValueError: If a share is not > 0 or a node matches no group.
+    """
+    from sleap_nn.data.node_weights import NodeGroupWeighting
+
+    weighting = NodeGroupWeighting(node_names, dict(groups), "balanced")
+    return weighting(torch.ones(1, weighting.n_nodes))[0].tolist()
+
+
+def _log_node_groups(node_names: Sequence[str], groups: Mapping[str, float]) -> None:
+    """Log each ``node_groups`` group's node count and share of the weight."""
+    from sleap_nn.data.node_weights import resolve_node_groups
+
+    prefixes = list(groups)
+    group_of = resolve_node_groups(node_names, prefixes)
+    weights = node_group_weights(node_names, groups)
+    total = sum(weights)
+    lines = []
+    for g, prefix in enumerate(prefixes):
+        nodes = [n for n in range(len(node_names)) if group_of[n] == g]
+        if not nodes:
+            logger.warning(
+                f"distillation.node_groups {prefix!r} matches no distilled node; "
+                "its share goes to the other groups."
+            )
+        share = sum(weights[n] for n in nodes) / total
+        lines.append(f"{prefix!r}: {len(nodes)} nodes, {share:.3f} of the weight")
+    logger.info("Distillation node groups: " + "; ".join(lines) + ".")
+
+
 def backbone_feature(backbone_outputs: Any) -> torch.Tensor:
     """The distilled feature: a plain ViT's last tap, else the bottleneck.
 
@@ -286,6 +341,15 @@ class Distiller(nn.Module):
             (dual-resolution crops), which every training batch must then carry;
             ``None`` without.
         mask_unlabeled_nodes: Weight the heatmap term by ``node_weights``.
+        canonical_node_indices: Student node indices kept at weight 1 by the
+            ``node_weights`` mask.
+        node_group_weights: ``(len(student_idx),)`` per-node weights of the
+            shared channels from ``node_groups`` (`node_group_weights`), applied
+            to every per-node term (heatmap, ProbPose) whether or not the node is
+            labeled; ``None`` without.
+        probpose_node_weights: Also weight the ProbPose term by the
+            ``node_weights`` mask (as the heatmap term), not only by
+            ``node_group_weights``.
         teacher_bf16: Run the teacher under bf16 autocast on CUDA.
         student_head: Name of the student's confmap head.
         teacher_head: Name of the teacher's confmap head.
@@ -322,6 +386,8 @@ class Distiller(nn.Module):
         teacher_crop_size: Optional[Tuple[int, int]] = None,
         mask_unlabeled_nodes: bool = True,
         canonical_node_indices: Optional[Sequence[int]] = None,
+        node_group_weights: Optional[Sequence[float]] = None,
+        probpose_node_weights: bool = False,
         teacher_bf16: bool = True,
         projector: Optional[nn.Module] = None,
         shared_features: bool = False,
@@ -375,6 +441,20 @@ class Distiller(nn.Module):
         else:
             self.canonical_node_indices = None
             self._canonical_shared_pos = []
+        if node_group_weights is None:
+            self.node_group_weights: Optional[torch.Tensor] = None
+        else:
+            weights = torch.as_tensor(
+                [float(v) for v in node_group_weights], dtype=torch.float32
+            )
+            if weights.numel() != len(self.student_idx):
+                raise ValueError(
+                    f"node_group_weights has {weights.numel()} entries for "
+                    f"{len(self.student_idx)} distilled nodes."
+                )
+            # A plain tensor, not a buffer: checkpoints keep their keys.
+            self.node_group_weights = weights
+        self.probpose_node_weights = bool(probpose_node_weights)
         self.teacher_bf16 = bool(teacher_bf16)
         self.projector = projector
         self.shared_features = bool(shared_features)
@@ -391,6 +471,8 @@ class Distiller(nn.Module):
     def _apply(self, fn, *args, **kwargs):
         """Move/cast the (unregistered) teacher along with the student."""
         self.teacher._apply(fn, *args, **kwargs)
+        if self.node_group_weights is not None:
+            self.node_group_weights = fn(self.node_group_weights)
         return super()._apply(fn, *args, **kwargs)
 
     # ------------------------------------------------------------- schedule
@@ -587,12 +669,18 @@ class Distiller(nn.Module):
             t_cms = F.interpolate(
                 t_cms, size=s_cms.shape[-2:], mode="bilinear", align_corners=False
             )
-        w = None
+        mask = None
         if self.mask_unlabeled_nodes and node_weights is not None:
-            w = node_weights[:, self.student_idx]
+            mask = node_weights[:, self.student_idx]
             if self._canonical_shared_pos:
-                w = w.clone()
-                w[:, self._canonical_shared_pos] = 1.0
+                mask = mask.clone()
+                mask[:, self._canonical_shared_pos] = 1.0
+        group_w = None
+        if self.node_group_weights is not None:
+            group_w = self.node_group_weights.to(
+                device=s_cms.device, dtype=torch.float32
+            ).expand(s_cms.shape[0], -1)
+        w = _combine_weights(mask, group_w)
         terms = {"heatmap": compute_weighted_mse_loss(s_cms.float(), t_cms, w)}
         if self.projector is not None and t_feat is not None:
             s_feat = backbone_feature(backbone_outputs)
@@ -615,7 +703,13 @@ class Distiller(nn.Module):
         ):
             s_pp = torch.sigmoid(outputs["ProbPoseHead"][:, self.student_idx].float())
             t_pp = torch.sigmoid(t_out["ProbPoseHead"][:, self.teacher_idx].float())
-            terms["probpose"] = F.mse_loss(s_pp, t_pp)
+            pp_w = _combine_weights(
+                mask if self.probpose_node_weights else None, group_w
+            )
+            if pp_w is None:
+                terms["probpose"] = F.mse_loss(s_pp, t_pp)
+            else:
+                terms["probpose"] = _weighted_node_mse(s_pp, t_pp, pp_w)
         if (
             self.eoks_kd_weight > 0.0
             and "ProbPoseEOKS" in outputs
@@ -675,6 +769,30 @@ class Distiller(nn.Module):
         saved = (checkpoint.get(CHECKPOINT_KEY) or {}).get("state_dict") or {}
         for k, v in self.state_dict(prefix=prefix_root).items():
             sd[k] = saved.get(k, v)
+
+
+def _combine_weights(
+    mask: Optional[torch.Tensor], group_w: Optional[torch.Tensor]
+) -> Optional[torch.Tensor]:
+    """``mask * group_w`` (each ``(B, K)`` or ``None``; ``None`` if both are)."""
+    if mask is None:
+        return group_w
+    if group_w is None:
+        return mask
+    return mask.to(dtype=group_w.dtype) * group_w
+
+
+def _weighted_node_mse(
+    s: torch.Tensor, t: torch.Tensor, w: torch.Tensor, eps: float = 1e-8
+) -> torch.Tensor:
+    """``sum(w * mse) / sum(w)`` of ``(B, K, ...)`` outputs, ``mse`` per (sample, node).
+
+    With all weights equal this is ``F.mse_loss(s, t)``; nodes of weight 0 give
+    neither loss nor gradient.
+    """
+    per = ((s - t) ** 2).reshape(s.shape[0], s.shape[1], -1).mean(dim=-1)
+    w = w.to(device=per.device, dtype=per.dtype).reshape(per.shape)
+    return (w * per).sum() / w.sum().clamp(min=eps)
 
 
 def drop_distiller_keys(checkpoint: Dict[str, Any]) -> None:
@@ -1162,6 +1280,16 @@ def attach_distillation(
     stage = int(get("stage", 1))
     s_head = _confmap_head_index(student)
     s_heads = model_head_channels(student)
+    node_groups = get("node_groups")
+
+    def group_weights(s_idx: Sequence[int]) -> Optional[List[float]]:
+        """``node_groups`` weights of the distilled student nodes (or ``None``)."""
+        if node_groups is None:
+            return None
+        names = [s_heads[s_head]["channel_names"][i] for i in s_idx]
+        weights = node_group_weights(names, node_groups)
+        _log_node_groups(names, node_groups)
+        return weights
 
     if stage == 1:
         teacher, teacher_cfg = load_teacher_model(get("teacher"))
@@ -1192,6 +1320,15 @@ def attach_distillation(
             scale = teacher_crop[0] / student_hw[0] if student_hw[0] else None
         if scale is not None:
             _check_sigma(student, teacher_cfg, scale)
+        if getattr(student.model, "chirality_view_factored", False) and not getattr(
+            teacher, "chirality_view_factored", False
+        ):
+            logger.warning(
+                "Distillation: the student trains with chirality_view_factored but "
+                "the teacher was not, so the teacher's left/right channels follow "
+                "the anatomy while the student's targets follow one handedness "
+                "order: the two disagree on crops of the other handedness."
+            )
         projector = None
         alpha = float(get("alpha", 1.0))
         if alpha > 0:
@@ -1218,6 +1355,8 @@ def attach_distillation(
             teacher_crop_size=teacher_crop,
             mask_unlabeled_nodes=get("mask_unlabeled_nodes", True),
             canonical_node_indices=get("canonical_node_indices"),
+            node_group_weights=group_weights(s_idx),
+            probpose_node_weights=bool(get("probpose_node_weights", False)),
             teacher_bf16=get("teacher_precision", "bf16") == "bf16",
             projector=projector,
             probpose_kd_weight=float(get("probpose_kd_weight", 0.0) or 0.0),
@@ -1282,6 +1421,7 @@ def attach_distillation(
             min_weight=float(get("min_weight", 0.0) or 0.0),
             mask_unlabeled_nodes=get("mask_unlabeled_nodes", True),
             canonical_node_indices=get("canonical_node_indices"),
+            node_group_weights=group_weights(range(len(names))),
             teacher_bf16=get("teacher_precision", "bf16") == "bf16",
             shared_features=frozen_backbone,
             frozen_backbone=frozen_backbone,
