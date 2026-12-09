@@ -190,7 +190,9 @@ class OrientedCropSpec:
 
         return replace(self, nodes=tuple(node_ref(n, part_names) for n in self.nodes))
 
-    def node_index(self, skeleton_node_names: Sequence[str]) -> np.ndarray:
+    def node_index(
+        self, skeleton_node_names: Sequence[str], *, match_short_query: bool = False
+    ) -> np.ndarray:
         """Each of ``nodes``' index in a skeleton (``-1`` where absent)."""
         from sleap_nn.architectures.prompt_adapter import (
             _require_names,
@@ -199,7 +201,9 @@ class OrientedCropSpec:
 
         entries = [(n,) for n in self.nodes]
         _require_names(entries, "oriented_crop")
-        return resolve_named_points(skeleton_node_names, entries)
+        return resolve_named_points(
+            skeleton_node_names, entries, match_short_query=match_short_query
+        )
 
 
 def _affine_from_frame(

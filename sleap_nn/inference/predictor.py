@@ -749,7 +749,7 @@ def _attach_keypoint_crop_options(layer: TopDownLayer, cfg: Any, detector: Any) 
         )
         return
     if oriented is not None:
-        idx = oriented.node_index(names)
+        idx = oriented.node_index(names, match_short_query=True)
         if (idx < 0).all():
             logger.warning(
                 "The detector predicts none of the oriented-crop nodes "
@@ -757,7 +757,7 @@ def _attach_keypoint_crop_options(layer: TopDownLayer, cfg: Any, detector: Any) 
             )
         layer.oriented_point_idx = torch.as_tensor(idx)
     if prompts is not None:
-        idx = prompts.node_index(names)
+        idx = prompts.node_index(names, match_short_query=True)
         if (idx < 0).all():
             logger.warning(
                 f"The detector predicts none of the prompt nodes "
