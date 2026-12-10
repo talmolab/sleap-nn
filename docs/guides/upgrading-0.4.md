@@ -10,7 +10,7 @@ otherwise.
 
 !!! warning "Requirements & Platform Notes"
     - **Python 3.11–3.13** is required (`>=3.11,<3.14`; Python 3.10 is no longer supported, and Python 3.14 is not yet supported).
-    - **`sleap-io >= 0.10.0a2, < 0.11.0`** is required for SLP format 3.0 support.
+    - **`sleap-io >= 0.10.0a3, < 0.11.0`** is required for SLP format 3.0 support.
     - **macOS (Apple Silicon) and PyAV:** `sleap-io[pyav]` pins `av >= 18.1.1` (avoiding `av 19.0.0–19.0.2`), whose prebuilt Apple Silicon (`arm64`) wheels target **macOS 14 (Sonoma) or newer** (`macosx_14_0_arm64`). On **macOS 13 (Ventura) or older on Apple Silicon**, `sleap-nn` automatically skips the `pyav` extra and installs cleanly using OpenCV for local video decoding—no OS upgrade or source build is required. If you need PyAV on macOS 13 or older on Apple Silicon (for AV1 decoding or remote HTTP/S3 video streaming), either install FFmpeg and build PyAV from source (`brew install ffmpeg pkg-config && pip install "sleap-io[pyav]>=0.10.0a2"`), or upgrade to macOS 14+. Intel Macs (`x86_64`), Linux, and Windows include `pyav` automatically.
 
 ## Files and dependencies
@@ -425,6 +425,19 @@ otherwise.
   (`data_config.node_group_weights`,
   `online_hard_keypoint_mining.node_prefixes`,
   `preprocessing.chirality_no_swap_files`) are saved only when set.
+- **sleap-io 0.10.0a3 is required from 0.4.0a5, and its format 3.0 files need it to
+  be read.** From sleap-io 0.10.0a3, a format 3.0 `.slp` file stores its skeletons in
+  a `/skeletons_json` dataset. Who: anyone who opens format 3.0 files written by
+  0.4.0a5 with 0.4.0a4 or older, or with sleap-io 0.10.0a2 or older, which stop with
+  "requires SLP features this version of sleap-io doesn't support (skeletons_json)".
+  Upgrade the reader; files in the 2.x layout, the default for predictions, are not
+  affected. 0.4.0a5 reads every file the older pre-releases wrote, and the format 3.0
+  files the SLEAP app saves with sleap-io.js 0.6.0-alpha.6 or newer.
+- **Predictions with very large skeletons can be saved from 0.4.0a5.** A skeleton of
+  a few hundred nodes with many edges did not fit the 2.x layout, and saving stopped
+  with "Unable to fit Labels metadata within HDF5's 64000-byte attribute limit". Such
+  predictions are now saved in format 3.0, with a warning; `--slp_version v2` is
+  refused for them with a message that says to save as format 3.0.
 
 ## Configs saved by other builds
 
