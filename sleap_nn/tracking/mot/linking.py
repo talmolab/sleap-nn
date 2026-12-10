@@ -1868,6 +1868,7 @@ def link_tracklets(
     time_base: str = "auto",
     body_size: Optional[float] = None,
     track_objects: Optional[Dict[int, sio.Track]] = None,
+    detections: Optional[Sequence[Optional[FrameDetections]]] = None,
 ) -> LinkingResult:
     """Link a tracked video's identities across gaps and crossings, in place.
 
@@ -1933,6 +1934,14 @@ def link_tracklets(
             size, duplicate and gate scale (default: the calibration's).
         track_objects: The tracker's ``{public_id: sio.Track}``; updated to drop
             merged-away / untracked identities when given.
+        detections: Per frame of ``frames``, its detections when the caller has
+            already extracted them EXACTLY as this function would (the same
+            objects in order, ``extract_detections`` with ``carrier``,
+            ``box_padding`` and ``score_mode``, the body-size pseudo box, no
+            ``min_box_size``, scores not yet normalized), else ``None``; a
+            ``None`` entry is extracted here. Used only with a given
+            ``calibration`` (the trackers pass their ``prepare()`` extraction;
+            the entries are not modified).
 
     Returns:
         A :class:`LinkingResult`. Merged identities keep the EARLIER identity's
@@ -1949,18 +1958,18 @@ def link_tracklets(
     if body_size is not None and not (np.isfinite(body_size) and body_size > 0):
         body_size = None
 
+    def extract_frame(f: int, objs: list, pseudo: Optional[float]) -> FrameDetections:
+        return extract_detections(
+            objs,
+            f,
+            carrier=carrier,
+            box_padding=box_padding,
+            pseudo_box_size=pseudo,
+            score_mode=score_mode,
+        )
+
     def extract(pseudo: Optional[float]) -> List[FrameDetections]:
-        return [
-            extract_detections(
-                objs,
-                f,
-                carrier=carrier,
-                box_padding=box_padding,
-                pseudo_box_size=pseudo,
-                score_mode=score_mode,
-            )
-            for f, objs in frames
-        ]
+        return [extract_frame(f, objs, pseudo) for f, objs in frames]
 
     if calibration is None:
         # Raw geometry and scores, as the trackers' `prepare` calibrates them.
@@ -1976,9 +1985,17 @@ def link_tracklets(
             # in the trackers, so overlap tests see a realistic extent.
             dets = extract(float(calibration.body_size))
     else:
-        dets = extract(
-            float(calibration.body_size) if body_size is None else float(body_size)
-        )
+        pseudo = float(calibration.body_size) if body_size is None else float(body_size)
+        given = [None] * len(frames) if detections is None else list(detections)
+        if len(given) != len(frames):
+            raise ValueError(
+                f"detections has {len(given)} entries for {len(frames)} frames."
+            )
+        # Shallow copies: `normalize_scores` below reassigns `scores`.
+        dets = [
+            extract_frame(f, objs, pseudo) if d is None else attrs.evolve(d)
+            for (f, objs), d in zip(frames, given)
+        ]
     for d in dets:
         normalize_scores(d, score_normalizer)
 

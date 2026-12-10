@@ -18,12 +18,15 @@ If a change is MEANT to change tracking output, re-record with
 """
 
 import hashlib
+import json
 
+import attrs
 import numpy as np
 import pytest
+import sleap_io as sio
 
 from conftest import build_tracker, make_scene, run_tracker
-from sleap_nn.tracking.mot import MOT_TRACKER_NAMES
+from sleap_nn.tracking.mot import MOT_TRACKER_NAMES, base, linking
 
 N_ANIMALS = 4
 N_FRAMES = 60
@@ -143,6 +146,79 @@ EXPECTED = {
 def test_output_hash(name, carrier, link):
     """Track names and scores are unchanged for every tracker and linking mode."""
     assert output_hash(name, carrier, link) == EXPECTED[(name, carrier, link)]
+
+
+def _link_run(name, carrier, monkeypatch, reuse, mixed_dims):
+    """Track with closed-set linking; record the frames the linker extracts."""
+    scene = _scene(carrier)
+    if mixed_dims:
+        # A frame whose FIRST vector has another dimension than the video's.
+        scene.frames[20][1][0].identity_embedding = sio.Embedding(
+            np.ones(8, dtype=np.float32)
+        )
+    tracker = build_tracker(name, carrier=carrier, max_tracks=N_ANIMALS)
+    calls = []
+    extract = linking.extract_detections
+    link = base.link_tracklets
+
+    def spy(objs, frame_idx, **kwargs):
+        calls.append(frame_idx)
+        return extract(objs, frame_idx, **kwargs)
+
+    def check_given(frames, *, detections=None, **kwargs):
+        # Every handed-over extraction equals the linker's own, array for array.
+        p = tracker.params
+        pseudo = float(kwargs["calibration"].body_size)
+        for (f, objs), given in zip(frames, detections or [None] * len(frames)):
+            if given is None:
+                continue
+            want = extract(
+                objs,
+                f,
+                carrier=carrier,
+                box_padding=p.box_padding,
+                pseudo_box_size=pseudo,
+                score_mode=p.score_mode,
+            )
+            for field in attrs.fields(type(want)):
+                a, b = getattr(given, field.name), getattr(want, field.name)
+                if field.name == "sources":
+                    assert all(x is y for x, y in zip(a, b)) and len(a) == len(b)
+                elif a is None or b is None:
+                    assert a is b, field.name
+                else:
+                    assert np.asarray(a).tobytes() == np.asarray(b).tobytes()
+                    assert np.asarray(a).shape == np.asarray(b).shape, field.name
+        return link(frames, detections=detections, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(linking, "extract_detections", spy)
+        m.setattr(base, "link_tracklets", check_given)
+        if not reuse:
+            m.setattr(type(tracker), "_keep_for_linking", lambda self, dets: False)
+        names = run_tracker(tracker, scene.frames)
+    scores = [repr(o.tracking_score) for o in scene.objects()]
+    record = json.dumps(tracker.resolved["linking"], sort_keys=True)
+    return (names, scores, record), calls
+
+
+@pytest.mark.parametrize("mixed_dims", [False, True])
+@pytest.mark.parametrize("carrier", ["pose", "mask"])
+@pytest.mark.parametrize("name", ["sort", "deepsort"])
+def test_linking_reuses_prepare_extraction(name, carrier, mixed_dims, monkeypatch):
+    """Linking reuses prepare()'s extraction: same result as re-extracting.
+
+    Only frames prepare() could not hand over are extracted again: those with
+    a degenerate (single-node) pose, and one holding a vector of another
+    dimension than the video's (prepare drops it, the linker would not).
+    """
+    reused, calls = _link_run(name, carrier, monkeypatch, True, mixed_dims)
+    fresh, all_calls = _link_run(name, carrier, monkeypatch, False, mixed_dims)
+    assert reused == fresh
+    assert len(all_calls) == N_FRAMES
+    assert len(calls) < N_FRAMES // 4
+    assert (carrier == "pose") == bool(set(calls) - {20})  # degenerate poses
+    assert (20 in calls) == mixed_dims
 
 
 if __name__ == "__main__":
