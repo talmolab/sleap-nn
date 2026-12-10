@@ -99,6 +99,12 @@ def distance_to_similarity(scores: np.ndarray, scale: float) -> np.ndarray:
         return np.exp(scores / float(scale))
 
 
+# Cap on (detections x candidates x feature elements) for the batched scoring
+# path, whose (F, M, ...) pair arrays hold several float64 copies of this many
+# elements: 2**23 is 64 MB per copy.
+_BATCHED_SCORES_MAX_ELEMENTS = 1 << 23
+
+
 def _same_float64_arrays(*groups: list) -> bool:
     """True if every item is a float64 ``np.ndarray`` and all share one shape.
 
@@ -138,7 +144,12 @@ def _nanquantile_last_axis(values: np.ndarray, q: float) -> np.ndarray:
 
     Returns:
         ``values.shape[:-1]`` quantiles.
+
+    Raises:
+        ValueError: ``q`` outside ``[0, 1]`` (or NaN), as ``np.nanquantile`` raises.
     """
+    if not 0 <= q <= 1:
+        raise ValueError("Quantiles must be in the range [0, 1]")
     ordered = np.sort(values, axis=-1)  # NaNs sort to the end
     n = (~np.isnan(values)).sum(axis=-1)
     virtual = (n - 1) * q
@@ -396,6 +407,11 @@ class Tracker:
     # candidates scored on the previous frame. A candidate stays in the window for
     # up to `window_size` frames; this counts it once instead of once per frame.
     _candidate_support: Dict[int, tuple] = attrs.field(init=False, factory=dict)
+
+    @property
+    def needs_image(self) -> bool:
+        """Whether `track` reads the frame's pixels (only optical flow does)."""
+        return False
 
     @classmethod
     def from_config(
@@ -828,7 +844,7 @@ class Tracker:
             Dictionary with keys as track IDs and values as the list of `TrackedInstanceFeature`.
         """
         if isinstance(self.candidate, FixedWindowCandidates):
-            # One pass over the window instead of one scan per track.
+            # Gathers every track's candidates in one pass over the window.
             return defaultdict(
                 list,
                 self.candidate.get_features_by_track(
@@ -917,7 +933,8 @@ class Tracker:
         # segmentation masks). The filter does not depend on the detection, so it
         # runs once per frame rather than once per (detection, track) pair, and a
         # candidate's count is reused while it stays in the window (the cache holds
-        # the source object, so its id cannot be recycled while cached).
+        # the source object, so its id cannot be recycled while cached). This
+        # assumes a candidate's points do not change while it is in the window.
         previous_support = self._candidate_support
         support = {}
         candidate_features = []
@@ -969,8 +986,10 @@ class Tracker:
         feature ``(M, ...)``, scores all pairs at once, and reduces each track's
         block of columns. Returns exactly what the per-pair loop returns, bit for
         bit, or ``None`` when the inputs fall outside the cases this covers
-        (masks, embeddings, ragged or non-float64 features, or non-finite boxes for
-        ``iou``) so the caller runs the per-pair loop instead.
+        (masks, embeddings, ragged or non-float64 features, non-finite boxes for
+        ``iou``, or more than ``_BATCHED_SCORES_MAX_ELEMENTS`` pair elements) so the
+        caller runs the per-pair loop instead. ``FlowShiftTracker`` candidates
+        always take the per-pair loop: cv2 optical flow returns float32 points.
 
         Bit-identity rests on: ``compute_oks`` broadcasting the same per-pair
         arithmetic over ``(F, M)``; the euclidean sum of squares going through the
@@ -1002,6 +1021,10 @@ class Tracker:
             return scores
         flat = [x for c in candidate_features for x in c]
         if not _same_float64_arrays(current_features, flat):
+            return None
+        if n_rows * len(flat) * current_features[0].size > _BATCHED_SCORES_MAX_ELEMENTS:
+            # The pair arrays would be large (the per-pair loop runs in constant
+            # memory); the loop gives the same scores.
             return None
         queries = np.stack(current_features)
         gallery = np.stack(flat)
@@ -1392,6 +1415,11 @@ class FlowShiftTracker(Tracker):
     of_window_size: int = 21
     of_max_levels: int = 3
 
+    @property
+    def needs_image(self) -> bool:
+        """Optical flow reads the frame's pixels."""
+        return True
+
     def _compute_optical_flow(
         self, ref_pts: np.ndarray, ref_img: np.ndarray, new_img: np.ndarray
     ):
@@ -1586,11 +1614,17 @@ def _filter_update_params(kf) -> Optional[tuple]:
     `filter_update` resolves them with no per-call overrides, and
     :func:`_filter_update` then runs the same predict / correct steps.
 
+    These are pykalman private helpers, so the result is checked before use: one
+    predict-only and one predict + correct step from the filter's initial state
+    must equal `kf.filter_update` on the same inputs bit for bit. Any exception or
+    difference (a pykalman release that changed the helpers) returns ``None``.
+    Runs once per fitted filter.
+
     Returns:
         ``(predict, correct, transition_matrix, transition_covariance,
         transition_offset, observation_matrix, observation_covariance,
-        observation_offset)``, or ``None`` if this pykalman lacks the helpers
-        (the caller then uses `kf.filter_update` itself).
+        observation_offset)``, or ``None`` (the caller then uses
+        `kf.filter_update` itself).
     """
     try:
         from pykalman.standard import _arg_or_default, _filter_correct, _filter_predict
@@ -1602,21 +1636,36 @@ def _filter_update_params(kf) -> Optional[tuple]:
             observation_matrices,
             observation_offsets,
             observation_cov,
-            _,
-            _,
+            initial_mean,
+            initial_cov,
         ) = kf._initialize_parameters()
-    except (ImportError, AttributeError):  # pragma: no cover - pykalman change
+        params = (
+            _filter_predict,
+            _filter_correct,
+            _arg_or_default(None, transition_matrices, 2, "transition_matrix"),
+            _arg_or_default(None, transition_cov, 2, "transition_covariance"),
+            _arg_or_default(None, transition_offsets, 1, "transition_offset"),
+            _arg_or_default(None, observation_matrices, 2, "observation_matrix"),
+            _arg_or_default(None, observation_cov, 2, "observation_covariance"),
+            _arg_or_default(None, observation_offsets, 1, "observation_offset"),
+        )
+        observation = np.ma.asarray(params[5].dot(initial_mean) + params[7] + 1.0)
+        for obs in (np.ma.masked, observation):
+            want = kf.filter_update(initial_mean, initial_cov, observation=obs)
+            got = _filter_update(kf, params, initial_mean, initial_cov, obs)
+            if len(got) != len(want) or not all(
+                _identical_arrays(g, w) for g, w in zip(got, want)
+            ):
+                return None
+    except Exception:  # pykalman changed its private helpers
         return None
-    return (
-        _filter_predict,
-        _filter_correct,
-        _arg_or_default(None, transition_matrices, 2, "transition_matrix"),
-        _arg_or_default(None, transition_cov, 2, "transition_covariance"),
-        _arg_or_default(None, transition_offsets, 1, "transition_offset"),
-        _arg_or_default(None, observation_matrices, 2, "observation_matrix"),
-        _arg_or_default(None, observation_cov, 2, "observation_covariance"),
-        _arg_or_default(None, observation_offsets, 1, "observation_offset"),
-    )
+    return params
+
+
+def _identical_arrays(a, b) -> bool:
+    """Same dtype, shape and bytes."""
+    a, b = np.asarray(a), np.asarray(b)
+    return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
 
 
 def _filter_update(kf, params: Optional[tuple], mean, covariance, observation):
@@ -2215,6 +2264,7 @@ class KalmanShiftTracker(Tracker):
         ]
         for track_id in stale:
             self._kalman_filters.pop(track_id, None)
+            self._filter_params.pop(track_id, None)
             self._last_results.pop(track_id, None)
             self._last_frame_for_track.pop(track_id, None)
             self._last_corrected_frame.pop(track_id, None)
@@ -2525,7 +2575,6 @@ def run_tracker(
             tracked_lfs = []
             # Only optical flow reads pixels: decoding (and queueing) every frame
             # for any other tracker is pure overhead.
-            needs_image = isinstance(tracker, FlowShiftTracker)
             for lf in untracked_frames:
                 # prefer user instances over predicted instance
                 instances = []
@@ -2540,7 +2589,7 @@ def run_tracker(
                     tracker.track(
                         untracked_instances=instances_to_track,
                         frame_idx=lf.frame_idx,
-                        image=lf.image if needs_image else None,
+                        image=lf.image if tracker.needs_image else None,
                     )
                 )
                 tracked_lfs.append(

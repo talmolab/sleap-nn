@@ -8,11 +8,12 @@ scoring / reduction / matching / candidate / motion-model path the classic track
 batches or shortcuts, and compares a hash of every frame's track names and
 tracking scores with the one recorded from the per-pair implementation.
 
-Scores enter the hash at 13 significant digits rather than as raw bits so a
-platform's libm (``exp`` in OKS) cannot fail it; track names enter exactly. Bit
-exactness is checked separately and platform-independently: the batched score
-matrix is compared bit for bit with the per-pair loop on the same clip, in
-process.
+Scores enter the hash at 12 significant digits rather than as raw bits, so a
+last-bit difference in a platform's libm (``exp`` in OKS) is unlikely to change
+it (a score within an ulp of a rounding boundary still could); track names enter
+exactly. Bit exactness is checked separately and platform-independently: the
+batched score matrix is compared bit for bit with the per-pair loop on the same
+clip, in process.
 """
 
 import hashlib
@@ -22,6 +23,7 @@ import numpy as np
 import pytest
 import sleap_io as sio
 
+import sleap_nn.tracking.tracker as tracker_module
 from sleap_nn.tracking.tracker import Tracker, _nanquantile_last_axis, run_tracker
 from sleap_nn.tracking.utils import get_centroid, greedy_matching
 
@@ -62,21 +64,21 @@ CONFIGS = {
     "appearance_blend": {"appearance_weight": 0.3},
 }
 
-# Recorded from the per-pair implementation (sleap-nn 0.4.0a4, 20ed2efe).
+# Recorded from the per-pair implementation (sleap-nn 0.4.0a4, origin/main 20ed2efe).
 EXPECTED = {
-    "default": "8aa929a718879068eed8c0c6eaca6239bf2841a7130582053817c1b433ea05dd",
-    "local_queues": "fe6ab92759c8abb503c8822368533497f21580e76a4bcf7fd08fcf9654e42789",
-    "local_queues_max_tracks": "273a50c668ad8d4df976e8db53e308130a6007f335fb48ae689d01d632d2f537",
-    "centroids_euclidean": "2087e76997e0b26d12c4c71b86a0623022ad1b2e425636791aa6ac5eb3fda133",
-    "keypoints_euclidean": "d252fdb88e3dc53ec1d868c256770aa64309e36a9776d15becd1d2c48093fad7",
-    "bboxes_iou": "69080bebe4c9fe642ffc77afd2c67c188094ea9d4d8e8a438f83aac94d35f4d7",
-    "robust_quantile": "e455822744715310b0a1cd6786f8cabdad87b703945d6eec43cd446f094053c1",
-    "max": "91d45b94a5aba740d4c6cae17ccb2787fa21d11988c12f5b2ba031473efc2b07",
-    "greedy": "98899551da2a4dcb74f93d86489fe27628c563f2c33ca55aa435de07083001a5",
-    "window10_min_match": "08886f9e4d076066777fa91ad888eed204dd365a3f44e27013de3e0a7a7687ef",
-    "kalman": "e5375834e4cbb45d370262a12e046960f1b51dfe51460c32de9dcf9f6dc3b6f4",
-    "kalman_local_queues": "49c99275726e3f11a704d3a6d2df5e851d3745179019d07d9a657c48eda6a3bf",
-    "appearance_blend": "b99bcdfa7b71aa53fc11ee2857004cf17d9ff99058fae73c4f4356a00407ce39",
+    "default": "a265ba97673fea130f86af9be54c91d10c22693f2b2ccd35d4654026bdc60230",
+    "local_queues": "c0d10966171dfd4680cf5e6815b123019e9fc28668e41449abfc5a011c48d89b",
+    "local_queues_max_tracks": "118474980611aeb732d502ce86216f1c730b83c6aa07c805b3e7b4075ccf43ea",
+    "centroids_euclidean": "04c1f3fb1f9af1b972489bf3fa7c1eb74a8983ff7ebf4b0ec5179e1623c513b6",
+    "keypoints_euclidean": "3245d6f8f7ca579e448013c1221e9e40439e345fa34948f4f39b21696f4ae0de",
+    "bboxes_iou": "17cf8194a99a396529e9ddf538054c31b51c24ca3f746df474ac38b3c22d95cf",
+    "robust_quantile": "f8dc92ec6e7ced36311fc0aa1cc508d63d023aa1445efb0fb29910946795510d",
+    "max": "43c0d8cf8e1456c8724a29b76beeeb4da8bf8f8b36b15244d041fae1917ebbd5",
+    "greedy": "cecee07f94f942a60c4f9f60d37654a3a1d804ca8eb96a49a7fa2f09a789587a",
+    "window10_min_match": "f60c840b0559a03a8d55e72ebd529e4fcb9f59cfbf95b3ef8de70a4fb0bcc006",
+    "kalman": "9170c37f2d5342d98f9d81dcd0fb92da18b1ec802865bfcb684f86c3f8c232aa",
+    "kalman_local_queues": "1c339c3c82e679ce86fc285a31c2ca49a0d8f1b92c4e27e5ff5d07a9ddad501b",
+    "appearance_blend": "ea9514ad8457b17f25995f15f0ec3feef3db922cc83c9949a574d866ce52eb43",
 }
 
 
@@ -133,7 +135,7 @@ def _signature(config: str) -> str:
             for inst in insts:
                 name = inst.track.name if inst.track is not None else None
                 score = inst.tracking_score
-                score = "None" if score is None else f"{float(score):.12e}"
+                score = "None" if score is None else f"{float(score):.11e}"
                 digest.update(f"{name},{score};".encode())
     return digest.hexdigest()
 
@@ -195,6 +197,70 @@ def test_batched_scores_match_per_pair_loop(config, monkeypatch):
         for frame_idx, insts in enumerate(_make_frames()[:40]):  # per-pair is slow
             tracker.track(insts, frame_idx, image=None)
     assert n_batched[0] > 20  # the batched path did most of the scoring
+
+
+def _exact_run(config: str, n_frames: int = 30, trackers: list = None) -> list:
+    """Every frame's track names and exact scores (``float.hex``)."""
+    tracker = Tracker.from_config(**CONFIGS[config])
+    if trackers is not None:
+        trackers.append(tracker)
+    out = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for frame_idx, insts in enumerate(_make_frames()[:n_frames]):
+            tracker.track(insts, frame_idx, image=None)
+            for inst in insts:
+                score = inst.tracking_score
+                out.append(
+                    (
+                        inst.track.name if inst.track is not None else None,
+                        None if score is None else float(score).hex(),
+                    )
+                )
+    return out
+
+
+@pytest.mark.parametrize("config", ["default", "bboxes_iou"])
+def test_batched_scores_memory_cap_falls_back_to_per_pair(config, monkeypatch):
+    """Past the size cap the per-pair loop scores the frame, with the same result."""
+    want = _exact_run(config)
+    batched = Tracker._batched_scores
+    results = []
+
+    def recording_batched(self, *args):
+        out = batched(self, *args)
+        results.append(out)
+        return out
+
+    monkeypatch.setattr(tracker_module, "_BATCHED_SCORES_MAX_ELEMENTS", 0)
+    monkeypatch.setattr(Tracker, "_batched_scores", recording_batched)
+    assert _exact_run(config) == want
+    assert sum(r is None for r in results) > 20
+
+
+@pytest.mark.parametrize("q", [-0.2, 1.5, float("nan")])
+@pytest.mark.parametrize("path", ["batched", "per_pair", "embeddings"])
+def test_robust_quantile_out_of_range_raises(q, path, monkeypatch):
+    """An out-of-range quantile raises on the first scored frame, as on main.
+
+    The same on every scoring path, so the error does not depend on the feature.
+    """
+    kwargs = {}
+    if path == "per_pair":
+        monkeypatch.setattr(tracker_module, "_BATCHED_SCORES_MAX_ELEMENTS", 0)
+    elif path == "embeddings":
+        kwargs = {"features": "embeddings", "scoring_method": "cosine_sim"}
+    tracker = Tracker.from_config(
+        **kwargs, scoring_reduction="robust_quantile", robust_best_instance=q
+    )
+    frames = _make_frames()
+    tracker.track(frames[0], 0, image=None)  # no tracks yet: nothing to reduce
+    with pytest.raises(ValueError, match="Quantiles must be in the range"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tracker.track(frames[1], 1, image=None)
+    with pytest.raises(ValueError, match="Quantiles must be in the range"):
+        _nanquantile_last_axis(np.array([[0.2, 0.9, 0.5, np.nan]]), q)
 
 
 def _same_bits(a, b) -> bool:
@@ -297,6 +363,36 @@ def test_kalman_step_matches_pykalman_filter_update():
                 ref_mean, ref_cov, observation=observation
             )
             assert _same_bits(mean, ref_mean) and _same_bits(cov, ref_cov)
+
+
+@pytest.mark.parametrize("failure", ["mismatch", "raises"])
+def test_kalman_fast_step_checks_itself_against_pykalman(failure, monkeypatch):
+    """The cached-parameter step is used only if it reproduces `filter_update`.
+
+    A pykalman release that changes its private helpers (simulated by a step
+    that is off by a little, or that raises) must fall back to the public
+    `filter_update`, with output unchanged.
+    """
+    step = tracker_module._filter_update
+
+    def broken_step(kf, params, mean, covariance, observation):
+        if params is None:
+            return step(kf, params, mean, covariance, observation)
+        if failure == "raises":
+            raise ValueError("not enough values to unpack")
+        mean, covariance = step(kf, params, mean, covariance, observation)
+        return mean + 1e-9, covariance
+
+    trackers = []
+    want = _exact_run("kalman", trackers=trackers)
+    params = [cached[1] for cached in trackers[0]._filter_params.values()]
+    assert params and all(p is not None for p in params)  # the fast path ran
+
+    monkeypatch.setattr(tracker_module, "_filter_update", broken_step)
+    trackers = []
+    assert _exact_run("kalman", trackers=trackers) == want
+    params = [cached[1] for cached in trackers[0]._filter_params.values()]
+    assert params and all(p is None for p in params)
 
 
 def test_contiguous_fresh_window_matches_full_scan():

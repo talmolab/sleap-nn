@@ -67,7 +67,6 @@ from sleap_nn.inference.topdown import (
 )
 from sleap_nn.inference.utils import get_skeleton_from_config
 from sleap_nn.tracking.tracker import (
-    FlowShiftTracker,
     Tracker,
     run_tracker,
     connect_single_breaks,
@@ -1647,11 +1646,10 @@ class TopDownPredictor(Predictor):
 
             if self.tracker:
                 # Only optical flow reads pixels; skip the frame decode otherwise.
-                needs_image = isinstance(self.tracker, FlowShiftTracker)
                 lf.instances = self.tracker.track(
                     untracked_instances=inst,
                     frame_idx=frame_idx,
-                    image=lf.image if needs_image else None,
+                    image=lf.image if self.tracker.needs_image else None,
                 )
 
             predicted_frames.append(lf)
@@ -2658,11 +2656,10 @@ class BottomUpPredictor(Predictor):
 
             if self.tracker:
                 # Only optical flow reads pixels; skip the frame decode otherwise.
-                needs_image = isinstance(self.tracker, FlowShiftTracker)
                 lf.instances = self.tracker.track(
                     untracked_instances=predicted_instances,
                     frame_idx=frame_idx,
-                    image=lf.image if needs_image else None,
+                    image=lf.image if self.tracker.needs_image else None,
                 )
 
             predicted_frames.append(lf)
