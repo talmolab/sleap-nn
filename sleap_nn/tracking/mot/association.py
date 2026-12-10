@@ -249,13 +249,22 @@ def fuse_score(sim: np.ndarray, det_scores: np.ndarray) -> np.ndarray:
 def _assignment_result(
     rows: np.ndarray, cols: np.ndarray, n: int, m: int
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Pack kept ``(row, col)`` pairs as ``(matches, unmatched_rows, unmatched_cols)``."""
+    """Pack kept ``(row, col)`` pairs as ``(matches, unmatched_rows, unmatched_cols)``.
+
+    ``rows`` / ``cols`` are indices into ``range(n)`` / ``range(m)`` (solver
+    output); the unmatched ones come back in increasing order.
+    """
     rows = np.asarray(rows, dtype=np.int64)
     cols = np.asarray(cols, dtype=np.int64)
     order = np.argsort(rows, kind="stable")
     matches = np.stack([rows[order], cols[order]], axis=1).reshape(-1, 2)
-    unmatched_rows = np.setdiff1d(np.arange(n, dtype=np.int64), rows)
-    unmatched_cols = np.setdiff1d(np.arange(m, dtype=np.int64), cols)
+    # Boolean masks: the sorted complement, as `np.setdiff1d` gave, faster.
+    free_rows = np.ones(n, dtype=bool)
+    free_rows[rows] = False
+    free_cols = np.ones(m, dtype=bool)
+    free_cols[cols] = False
+    unmatched_rows = np.flatnonzero(free_rows).astype(np.int64, copy=False)
+    unmatched_cols = np.flatnonzero(free_cols).astype(np.int64, copy=False)
     return matches, unmatched_rows, unmatched_cols
 
 

@@ -306,6 +306,24 @@ def test_linear_assignment_keeps_confident_match():
     assert ur.tolist() == [1] and uc.tolist() == [1]
 
 
+def test_assignment_result_unmatched_equal_setdiff1d():
+    """Unmatched rows / columns: the sorted complement, as np.setdiff1d gives."""
+    from sleap_nn.tracking.mot.association import _assignment_result
+
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        n, m = rng.integers(0, 9, 2)
+        k = int(rng.integers(0, min(n, m) + 1))
+        rows = rng.permutation(n)[:k]
+        cols = rng.permutation(m)[:k]
+        matches, ur, uc = _assignment_result(rows, cols, n, m)
+        want_r = np.setdiff1d(np.arange(n, dtype=np.int64), rows)
+        want_c = np.setdiff1d(np.arange(m, dtype=np.int64), cols)
+        assert ur.dtype == want_r.dtype and ur.tolist() == want_r.tolist()
+        assert uc.dtype == want_c.dtype and uc.tolist() == want_c.tolist()
+        assert matches.dtype == np.int64 and matches.shape == (k, 2)
+
+
 def test_linear_assignment_edge_cases():
     """Empty, all-infeasible, inclusive cap, determinism, infinite cap."""
     for shape in ((0, 3), (3, 0), (0, 0)):
