@@ -1,6 +1,6 @@
 """Module to generate Fixed window candidates."""
 
-from typing import Optional, List, Deque, Union
+from typing import Dict, Optional, List, Deque, Union
 from sleap_nn.tracking.track_instance import TrackInstances, TrackedInstanceFeature
 from sleap_nn.tracking.utils import count_valid_points
 import sleap_io as sio
@@ -85,6 +85,37 @@ class FixedWindowCandidates:
                 output.append(tracked_instance_feature)
         return output
 
+    def get_features_by_track(
+        self, track_ids: List, candidates_list: Optional[Deque] = None
+    ) -> Dict:
+        """`get_features_from_track_id` for every id in `track_ids`, in one pass.
+
+        Returns a dict with one entry per id in `track_ids` (in that order) holding
+        exactly the list `get_features_from_track_id(track_id, candidates_list)`
+        returns, built by walking the queue once instead of once per track.
+        """
+        output = {track_id: [] for track_id in track_ids}
+        tracked_candidates = (
+            candidates_list if candidates_list is not None else self.tracker_queue
+        )
+        for t in tracked_candidates:
+            seen = set()
+            for track_idx, track_id in enumerate(t.track_ids):
+                # `list.index` takes an id's first occurrence in a frame.
+                if track_id in seen or track_id not in output:
+                    continue
+                seen.add(track_id)
+                output[track_id].append(
+                    TrackedInstanceFeature(
+                        feature=t.features[track_idx],
+                        src_predicted_instance=t.src_instances[track_idx],
+                        frame_idx=t.frame_idx,
+                        tracking_score=t.tracking_scores[track_idx],
+                        shifted_keypoints=None,
+                    )
+                )
+        return output
+
     def get_new_track_id(self) -> int:
         """Return a new track_id."""
         if not self.all_tracks:
@@ -148,8 +179,11 @@ class FixedWindowCandidates:
         """
         add_to_queue = True
         if row_inds is not None and col_inds is not None:
+            # `current_tracks` is rebuilt on every access; the queue does not
+            # change inside this loop, so read it once.
+            current_tracks = self.current_tracks
             for idx, (row, col) in enumerate(zip(row_inds, col_inds)):
-                current_instances.track_ids[row] = self.current_tracks[col]
+                current_instances.track_ids[row] = current_tracks[col]
                 current_instances.tracking_scores[row] = tracking_scores[idx]
 
             # update tracks to queue
@@ -157,8 +191,11 @@ class FixedWindowCandidates:
             add_to_queue = False
 
             # Create new tracks for instances with unassigned tracks from track matching
+            matched_rows = set(row_inds)
             new_current_instances_inds = [
-                x for x in range(len(current_instances.features)) if x not in row_inds
+                x
+                for x in range(len(current_instances.features))
+                if x not in matched_rows
             ]
             if new_current_instances_inds:
                 current_instances = self.add_new_tracks(

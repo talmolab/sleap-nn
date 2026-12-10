@@ -823,6 +823,14 @@ class Tracker:
         Returns:
             Dictionary with keys as track IDs and values as the list of `TrackedInstanceFeature`.
         """
+        if isinstance(self.candidate, FixedWindowCandidates):
+            # One pass over the window instead of one scan per track.
+            return defaultdict(
+                list,
+                self.candidate.get_features_by_track(
+                    self.candidate.current_tracks, candidates_list
+                ),
+            )
         candidates_feature_dict = defaultdict(list)
         for track_id in self.candidate.current_tracks:
             candidates_feature_dict[track_id].extend(

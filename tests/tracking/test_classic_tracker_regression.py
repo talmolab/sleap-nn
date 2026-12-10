@@ -23,7 +23,7 @@ import pytest
 import sleap_io as sio
 
 from sleap_nn.tracking.tracker import Tracker, _nanquantile_last_axis, run_tracker
-from sleap_nn.tracking.utils import get_centroid
+from sleap_nn.tracking.utils import get_centroid, greedy_matching
 
 N_ANIMALS = 4
 N_NODES = 12
@@ -317,3 +317,48 @@ def test_contiguous_fresh_window_matches_full_scan():
                 break
             window.insert(0, h)
         assert tracker._contiguous_fresh_window(0) == window
+
+
+def _greedy_matching_reference(cost_matrix):
+    """The original O(E^2) greedy matcher (pop the cheapest edge, drop conflicts)."""
+    rows, cols = np.unravel_index(np.argsort(cost_matrix, axis=None), cost_matrix.shape)
+    edges = list(zip(rows, cols))
+    row_inds, col_inds = [], []
+    while edges:
+        row, col = edges.pop(0)
+        row_inds.append(row)
+        col_inds.append(col)
+        edges = [e for e in edges if e[0] != row and e[1] != col]
+    return row_inds, col_inds
+
+
+def test_greedy_matching_matches_reference():
+    """One-pass greedy matching picks the same pairs, in the same order."""
+    rng = np.random.default_rng(0)
+    for _ in range(300):
+        cost = rng.normal(size=(int(rng.integers(0, 9)), int(rng.integers(0, 9))))
+        if rng.random() < 0.5:
+            cost = np.round(cost)  # ties
+        cost[rng.random(cost.shape) < 0.2] = np.inf
+        got = greedy_matching(cost)
+        want = _greedy_matching_reference(cost)
+        assert [list(map(int, x)) for x in got] == [list(map(int, x)) for x in want]
+
+
+def test_fixed_window_features_by_track_matches_per_track_scan():
+    """The one-pass gather equals `get_features_from_track_id` per track."""
+    tracker = Tracker.from_config(min_new_track_points=9)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for frame_idx, insts in enumerate(_make_frames()[:30]):
+            tracker.track(insts, frame_idx, image=None)
+            candidate = tracker.candidate
+            track_ids = candidate.current_tracks
+            got = candidate.get_features_by_track(track_ids)
+            assert list(got) == track_ids
+            for track_id in track_ids:
+                want = candidate.get_features_from_track_id(track_id)
+                assert [
+                    (x.src_predicted_instance, x.frame_idx) for x in got[track_id]
+                ] == [(x.src_predicted_instance, x.frame_idx) for x in want]
+    assert None in track_ids  # a detection that could not spawn is in the queue

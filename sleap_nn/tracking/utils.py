@@ -28,20 +28,20 @@ def greedy_matching(cost_matrix: np.ndarray) -> List[Tuple[int, int]]:
     """Match new instances to existing tracks using greedy bipartite matching."""
     # Sort edges by ascending cost.
     rows, cols = np.unravel_index(np.argsort(cost_matrix, axis=None), cost_matrix.shape)
-    unassigned_edges = list(zip(rows, cols))
 
-    # Greedily assign edges.
+    # Greedily assign edges: walk them from the lowest cost and take every edge
+    # whose row and column are both still free. One pass, the same assignments in
+    # the same order as repeatedly taking the cheapest edge and deleting the edges
+    # it conflicts with.
+    row_used = np.zeros(cost_matrix.shape[0], dtype=bool)
+    col_used = np.zeros(cost_matrix.shape[1], dtype=bool)
     row_inds, col_inds = [], []
-    while len(unassigned_edges) > 0:
-        # Assign the lowest cost edge.
-        row_ind, col_ind = unassigned_edges.pop(0)
-        row_inds.append(row_ind)
-        col_inds.append(col_ind)
-
-        # Remove all other edges that contain either node (in reverse order).
-        for i in range(len(unassigned_edges) - 1, -1, -1):
-            if unassigned_edges[i][0] == row_ind or unassigned_edges[i][1] == col_ind:
-                del unassigned_edges[i]
+    for k, (row, col) in enumerate(zip(rows.tolist(), cols.tolist())):
+        if row_used[row] or col_used[col]:
+            continue
+        row_used[row] = col_used[col] = True
+        row_inds.append(rows[k])
+        col_inds.append(cols[k])
 
     return row_inds, col_inds
 
