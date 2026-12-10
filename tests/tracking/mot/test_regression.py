@@ -4,14 +4,19 @@ Perf refactors of the trackers must not change their output. Each case tracks
 one fixed, seeded scene (random-walk animals that cross, leave and come back;
 missing and single-node poses, duplicates, false positives, low scores,
 appearance vectors, shuffled detection order) with one tracker, with linking
-off, on (``link_tracklets``) and closed-set (``max_tracks``), and compares a
-hash of every detection's track name and ``tracking_score`` with the value
-recorded from the code before the refactor.
+off, on (``link_tracklets``) and closed-set (``max_tracks``). The track names
+and the ``tracking_score`` values of every frame are hashed separately and
+compared with the values in ``tests/assets/mot_regression_hashes.json``, so a
+failure says which of the two changed and in which frames.
+
+One animal is missing for longer than the track buffer, so each tracker starts
+a new track for it and open-set linking has a gap to bridge: for every tracker
+and carrier, linking changes the output (asserted).
 
 Names are hashed exactly; scores at 10 significant digits, so the hashes hold
-on every CI platform (BLAS builds may differ in the last bits). Bit-for-bit
-identity on one machine is checked separately, with ``repr`` scores, by the
-before/after benchmarks of the perf change.
+on every CI platform (BLAS builds may differ in the last bits). Hashing
+``repr`` scores instead (``frame_digests(..., exact=True)``) checks bit-for-bit
+identity on one machine.
 
 If a change is MEANT to change tracking output, re-record with
 ``python tests/tracking/mot/test_regression.py`` and say why in the PR.
@@ -19,6 +24,7 @@ If a change is MEANT to change tracking output, re-record with
 
 import hashlib
 import json
+from pathlib import Path
 
 import attrs
 import numpy as np
@@ -30,6 +36,9 @@ from sleap_nn.tracking.mot import MOT_TRACKER_NAMES, base, linking
 
 N_ANIMALS = 4
 N_FRAMES = 60
+# Animal 1 is missing for 18 frames (22..39): longer than the track buffer, so
+# the tracker cannot bridge the gap and re-identifying it is linking's job.
+TRACK_BUFFER = 6
 
 # Linking modes: off, open-set linking, closed-set linking.
 LINK_MODES = {
@@ -37,6 +46,11 @@ LINK_MODES = {
     "link": {"link_tracklets": True},
     "closed": {"max_tracks": N_ANIMALS},
 }
+CARRIERS = ("pose", "mask")
+
+EXPECTED_PATH = Path(__file__).parents[2] / "assets" / "mot_regression_hashes.json"
+# Hex digits kept per frame digest (enough to locate a changed frame).
+FRAME_DIGEST_LEN = 4
 
 
 def _trajectories(seed: int = 7) -> np.ndarray:
@@ -49,9 +63,9 @@ def _trajectories(seed: int = 7) -> np.ndarray:
         vel = 0.9 * vel + rng.normal(0, 1.2, (N_ANIMALS, 2))
         pos = np.clip(pos + vel, [20, 20], [300, 220])
         traj[t] = pos
-    # Absences: short misses and one long gap (re-ID by linking).
+    # Absences: short misses and one gap longer than the track buffer.
     traj[10:13, 0] = np.nan
-    traj[25:40, 1] = np.nan
+    traj[22:40, 1] = np.nan
     traj[rng.random((N_FRAMES, N_ANIMALS)) < 0.04] = np.nan
     return traj
 
@@ -75,77 +89,97 @@ def _scene(carrier: str):
     )
 
 
-def output_hash(name: str, carrier: str, link: str, exact: bool = False) -> str:
-    """Hash of the track names and scores of one tracker run.
+def _build(name: str, carrier: str, link: str, **overrides):
+    params = {"track_buffer": TRACK_BUFFER, **LINK_MODES[link], **overrides}
+    return build_tracker(name, carrier=carrier, **params)
 
-    ``exact=True`` hashes the scores' ``repr`` (bit for bit, one machine).
+
+def track_scene(name: str, carrier: str, link: str, exact: bool = False):
+    """Track the scene; per frame: ``(frame_idx, names, scores)``.
+
+    Scores are strings: ``.10g``, or ``repr`` when ``exact`` (bit for bit).
     """
     scene = _scene(carrier)
-    tracker = build_tracker(name, carrier=carrier, **LINK_MODES[link])
-    names = run_tracker(tracker, scene.frames)
-    h = hashlib.sha256()
+    names = run_tracker(_build(name, carrier, link), scene.frames)
+    out = []
     for (fi, objs), row in zip(scene.frames, names):
-        for j, (obj, track) in enumerate(zip(objs, row)):
-            score = obj.tracking_score
-            if score is not None:
-                score = repr(score) if exact else f"{score:.10g}"
-            h.update(f"{fi}|{j}|{track}|{score};".encode())
-    return h.hexdigest()[:16]
+        scores = []
+        for obj in objs:
+            s = obj.tracking_score
+            scores.append(None if s is None else (repr(s) if exact else f"{s:.10g}"))
+        out.append((int(fi), list(row), scores))
+    return out
 
 
-# Recorded from the code before the MOT perf refactor (origin/main 20ed2efe).
-EXPECTED = {
-    ("sort", "pose", "off"): "cf617374292d7eab",
-    ("sort", "pose", "link"): "8c5a5dbb2ce44011",
-    ("sort", "pose", "closed"): "a6b63f02d438c1f9",
-    ("sort", "mask", "off"): "fa36b9f4a6b32693",
-    ("sort", "mask", "link"): "fa36b9f4a6b32693",
-    ("sort", "mask", "closed"): "1b627a7bb82e6b7a",
-    ("deepsort", "pose", "off"): "f988ea078c9a867f",
-    ("deepsort", "pose", "link"): "e7d7af12e25bdbcc",
-    ("deepsort", "pose", "closed"): "fa66a3a268b4a525",
-    ("deepsort", "mask", "off"): "e6cf59a99f6ffe6f",
-    ("deepsort", "mask", "link"): "e6cf59a99f6ffe6f",
-    ("deepsort", "mask", "closed"): "7ed05d77f3a20aa5",
-    ("strongsort", "pose", "off"): "ba63281f07eeba49",
-    ("strongsort", "pose", "link"): "ba63281f07eeba49",
-    ("strongsort", "pose", "closed"): "ff60a42b021f5ebe",
-    ("strongsort", "mask", "off"): "375165ec481f5823",
-    ("strongsort", "mask", "link"): "375165ec481f5823",
-    ("strongsort", "mask", "closed"): "2ba69faa8f0cef91",
-    ("bytetrack", "pose", "off"): "5f5f85c3e30c984b",
-    ("bytetrack", "pose", "link"): "5f5f85c3e30c984b",
-    ("bytetrack", "pose", "closed"): "e7a128d4df46c0fe",
-    ("bytetrack", "mask", "off"): "03cf7854bafa14bc",
-    ("bytetrack", "mask", "link"): "03cf7854bafa14bc",
-    ("bytetrack", "mask", "closed"): "1c90c5b98eb11e98",
-    ("botsort", "pose", "off"): "b946ba2083ed09f2",
-    ("botsort", "pose", "link"): "b946ba2083ed09f2",
-    ("botsort", "pose", "closed"): "66deffa33b4e857d",
-    ("botsort", "mask", "off"): "d3842a44a2b1f574",
-    ("botsort", "mask", "link"): "d3842a44a2b1f574",
-    ("botsort", "mask", "closed"): "3c290ad1e4e70abe",
-    ("ocsort", "pose", "off"): "7d9a5cd4385523fd",
-    ("ocsort", "pose", "link"): "7d9a5cd4385523fd",
-    ("ocsort", "pose", "closed"): "7d9a5cd4385523fd",
-    ("ocsort", "mask", "off"): "1d4eb04cdb4cf178",
-    ("ocsort", "mask", "link"): "1d4eb04cdb4cf178",
-    ("ocsort", "mask", "closed"): "c52be20156e18b1e",
-    ("deepocsort", "pose", "off"): "686dd6089b1a5d08",
-    ("deepocsort", "pose", "link"): "686dd6089b1a5d08",
-    ("deepocsort", "pose", "closed"): "686dd6089b1a5d08",
-    ("deepocsort", "mask", "off"): "feee26cc9fed59ec",
-    ("deepocsort", "mask", "link"): "feee26cc9fed59ec",
-    ("deepocsort", "mask", "closed"): "707757ae5d407dcf",
-}
+def _digest(value) -> str:
+    return hashlib.sha256(json.dumps(value).encode()).hexdigest()
 
 
-@pytest.mark.parametrize("link", list(LINK_MODES))
-@pytest.mark.parametrize("carrier", ["pose", "mask"])
-@pytest.mark.parametrize("name", MOT_TRACKER_NAMES)
+def frame_digests(name: str, carrier: str, link: str, exact: bool = False) -> dict:
+    """Whole-run and per-frame digests of the track names and scores."""
+    frames = track_scene(name, carrier, link, exact=exact)
+    out = {}
+    for kind, col in (("names", 1), ("scores", 2)):
+        per_frame = [_digest([f[0], f[col]]) for f in frames]
+        out[kind] = _digest(per_frame)[:16]
+        out[f"{kind}_frames"] = "".join(d[:FRAME_DIGEST_LEN] for d in per_frame)
+    return out
+
+
+def _key(name: str, carrier: str, link: str) -> str:
+    return f"{name}/{carrier}/{link}"
+
+
+def _load_expected() -> dict:
+    return json.loads(EXPECTED_PATH.read_text())
+
+
+CASES = [
+    (name, carrier, link)
+    for name in MOT_TRACKER_NAMES
+    for carrier in CARRIERS
+    for link in LINK_MODES
+]
+
+
+@pytest.mark.parametrize("name,carrier,link", CASES, ids=[_key(*c) for c in CASES])
 def test_output_hash(name, carrier, link):
     """Track names and scores are unchanged for every tracker and linking mode."""
-    assert output_hash(name, carrier, link) == EXPECTED[(name, carrier, link)]
+    want = _load_expected()[_key(name, carrier, link)]
+    got = frame_digests(name, carrier, link)
+    if all(got[k] == want[k] for k in ("names", "scores")):
+        return
+    frames = track_scene(name, carrier, link)
+    n = FRAME_DIGEST_LEN
+    problems = []
+    for kind, col in (("names", 1), ("scores", 2)):
+        if got[kind] == want[kind]:
+            continue
+        a, b = got[f"{kind}_frames"], want[f"{kind}_frames"]
+        changed = [
+            i
+            for i in range(len(a) // n)
+            if a[i * n : (i + 1) * n] != b[i * n : (i + 1) * n]
+        ]
+        if changed:
+            fi, row = frames[changed[0]][0], frames[changed[0]][col]
+            problems.append(
+                f"track {kind} differ in {len(changed)} of {len(frames)} frames, "
+                f"first at frame {fi} (got {row})"
+            )
+        else:
+            problems.append(f"track {kind} differ (no single frame located)")
+    pytest.fail(f"{_key(name, carrier, link)}: " + "; ".join(problems))
+
+
+@pytest.mark.parametrize("carrier", CARRIERS)
+@pytest.mark.parametrize("name", MOT_TRACKER_NAMES)
+def test_linking_changes_output(name, carrier):
+    """The scene exercises open-set linking: it relabels tracks for every tracker."""
+    expected = _load_expected()
+    off = expected[_key(name, carrier, "off")]["names"]
+    assert expected[_key(name, carrier, "link")]["names"] != off
+    assert expected[_key(name, carrier, "closed")]["names"] != off
 
 
 def _link_run(name, carrier, monkeypatch, reuse, mixed_dims):
@@ -156,7 +190,7 @@ def _link_run(name, carrier, monkeypatch, reuse, mixed_dims):
         scene.frames[20][1][0].identity_embedding = sio.Embedding(
             np.ones(8, dtype=np.float32)
         )
-    tracker = build_tracker(name, carrier=carrier, max_tracks=N_ANIMALS)
+    tracker = _build(name, carrier, "closed")
     calls = []
     extract = linking.extract_detections
     link = base.link_tracklets
@@ -165,11 +199,12 @@ def _link_run(name, carrier, monkeypatch, reuse, mixed_dims):
         calls.append(frame_idx)
         return extract(objs, frame_idx, **kwargs)
 
-    def check_given(frames, *, detections=None, **kwargs):
-        # Every handed-over extraction equals the linker's own, array for array.
+    def check_given(frames, *, _detections=None, **kwargs):
+        # Every handed-over extraction equals the linker's own, array for array,
+        # and its arrays are read-only (an in-place write by a tracker raises).
         p = tracker.params
         pseudo = float(kwargs["calibration"].body_size)
-        for (f, objs), given in zip(frames, detections or [None] * len(frames)):
+        for (f, objs), given in zip(frames, _detections or [None] * len(frames)):
             if given is None:
                 continue
             want = extract(
@@ -189,7 +224,9 @@ def _link_run(name, carrier, monkeypatch, reuse, mixed_dims):
                 else:
                     assert np.asarray(a).tobytes() == np.asarray(b).tobytes()
                     assert np.asarray(a).shape == np.asarray(b).shape, field.name
-        return link(frames, detections=detections, **kwargs)
+                    if isinstance(a, np.ndarray):
+                        assert not a.flags.writeable, field.name
+        return link(frames, _detections=_detections, **kwargs)
 
     with monkeypatch.context() as m:
         m.setattr(linking, "extract_detections", spy)
@@ -202,32 +239,50 @@ def _link_run(name, carrier, monkeypatch, reuse, mixed_dims):
     return (names, scores, record), calls
 
 
-@pytest.mark.parametrize("mixed_dims", [False, True])
-@pytest.mark.parametrize("carrier", ["pose", "mask"])
-@pytest.mark.parametrize("name", ["sort", "deepsort"])
+REUSE_CASES = [
+    (name, carrier, False) for name in MOT_TRACKER_NAMES for carrier in CARRIERS
+]
+REUSE_CASES += [("sort", carrier, True) for carrier in CARRIERS]
+
+
+@pytest.mark.parametrize(
+    "name,carrier,mixed_dims",
+    REUSE_CASES,
+    ids=[f"{n}/{c}" + ("/mixed_dims" if m else "") for n, c, m in REUSE_CASES],
+)
 def test_linking_reuses_prepare_extraction(name, carrier, mixed_dims, monkeypatch):
     """Linking reuses prepare()'s extraction: same result as re-extracting.
 
     Only frames prepare() could not hand over are extracted again: those with
     a degenerate (single-node) pose, and one holding a vector of another
     dimension than the video's (prepare drops it, the linker would not).
+
+    Every tracker: each handed-over frame equals a fresh extraction, array for
+    array, and stays read-only (``check_given``). Sort also compares the whole
+    output with a run that re-extracts every frame.
     """
     reused, calls = _link_run(name, carrier, monkeypatch, True, mixed_dims)
-    fresh, all_calls = _link_run(name, carrier, monkeypatch, False, mixed_dims)
-    assert reused == fresh
-    assert len(all_calls) == N_FRAMES
+    if name == "sort":
+        fresh, all_calls = _link_run(name, carrier, monkeypatch, False, mixed_dims)
+        assert reused == fresh
+        assert len(all_calls) == N_FRAMES
     assert len(calls) < N_FRAMES // 4
     assert (carrier == "pose") == bool(set(calls) - {20})  # degenerate poses
     assert (20 in calls) == mixed_dims
 
 
-if __name__ == "__main__":
-    import sys
-    from pathlib import Path
+def test_detections_require_calibration():
+    """``_detections`` is refused without the calibration it was made with."""
+    scene = _scene("pose")
+    run_tracker(_build("sort", "pose", "off"), scene.frames)
+    with pytest.raises(ValueError, match="calibration"):
+        linking.link_tracklets(scene.frames, _detections=[None] * N_FRAMES)
 
-    sys.path.insert(0, str(Path(__file__).parent))
-    for name in MOT_TRACKER_NAMES:
-        for carrier in ("pose", "mask"):
-            for link in LINK_MODES:
-                key = (name, carrier, link)
-                print(f"    {key!r}: {output_hash(*key)!r},")
+
+if __name__ == "__main__":
+    from loguru import logger
+
+    logger.remove()
+    record = {_key(*case): frame_digests(*case) for case in CASES}
+    EXPECTED_PATH.write_text(json.dumps(record, indent=1) + "\n", newline="\n")
+    print(f"Wrote {len(record)} cases to {EXPECTED_PATH}")

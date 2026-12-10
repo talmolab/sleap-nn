@@ -1868,7 +1868,7 @@ def link_tracklets(
     time_base: str = "auto",
     body_size: Optional[float] = None,
     track_objects: Optional[Dict[int, sio.Track]] = None,
-    detections: Optional[Sequence[Optional[FrameDetections]]] = None,
+    _detections: Optional[Sequence[Optional[FrameDetections]]] = None,
 ) -> LinkingResult:
     """Link a tracked video's identities across gaps and crossings, in place.
 
@@ -1934,14 +1934,12 @@ def link_tracklets(
             size, duplicate and gate scale (default: the calibration's).
         track_objects: The tracker's ``{public_id: sio.Track}``; updated to drop
             merged-away / untracked identities when given.
-        detections: Per frame of ``frames``, its detections when the caller has
-            already extracted them EXACTLY as this function would (the same
-            objects in order, ``extract_detections`` with ``carrier``,
-            ``box_padding`` and ``score_mode``, the body-size pseudo box, no
-            ``min_box_size``, scores not yet normalized), else ``None``; a
-            ``None`` entry is extracted here. Used only with a given
-            ``calibration`` (the trackers pass their ``prepare()`` extraction;
-            the entries are not modified).
+        _detections: Internal, for the MOT trackers: per frame of ``frames``,
+            the tracker's own ``prepare()`` extraction of it (the same objects
+            in order, extracted with ``carrier``, ``box_padding``,
+            ``score_mode`` and the body-size pseudo box used here, no
+            ``min_box_size``, scores not normalized), else ``None`` (extracted
+            here). Requires ``calibration``. Entries are not modified.
 
     Returns:
         A :class:`LinkingResult`. Merged identities keep the EARLIER identity's
@@ -1971,6 +1969,8 @@ def link_tracklets(
     def extract(pseudo: Optional[float]) -> List[FrameDetections]:
         return [extract_frame(f, objs, pseudo) for f, objs in frames]
 
+    if _detections is not None and calibration is None:
+        raise ValueError("_detections requires the calibration they were made with.")
     if calibration is None:
         # Raw geometry and scores, as the trackers' `prepare` calibrates them.
         dets = extract(None)
@@ -1986,10 +1986,10 @@ def link_tracklets(
             dets = extract(float(calibration.body_size))
     else:
         pseudo = float(calibration.body_size) if body_size is None else float(body_size)
-        given = [None] * len(frames) if detections is None else list(detections)
+        given = [None] * len(frames) if _detections is None else list(_detections)
         if len(given) != len(frames):
             raise ValueError(
-                f"detections has {len(given)} entries for {len(frames)} frames."
+                f"_detections has {len(given)} entries for {len(frames)} frames."
             )
         # Shallow copies: `normalize_scores` below reassigns `scores`.
         dets = [

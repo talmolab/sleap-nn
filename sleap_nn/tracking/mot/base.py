@@ -144,6 +144,19 @@ def _has_any_vector(obj: Any) -> bool:
         return True
 
 
+def _read_only(dets: FrameDetections) -> FrameDetections:
+    """``dets`` with every array marked read-only (in place, returned).
+
+    The flag is per array object: it makes an in-place write into the array
+    raise; arrays computed from it (arithmetic, fancy indexing) stay writable.
+    """
+    for field in attrs.fields(type(dets)):
+        value = getattr(dets, field.name)
+        if isinstance(value, np.ndarray):
+            value.flags.writeable = False
+    return dets
+
+
 def _set_label(obj: Any, track: Optional[sio.Track], score: float) -> None:
     """Write ``.track`` / ``.tracking_score`` onto a detection (never raises)."""
     try:
@@ -418,9 +431,14 @@ class BaseMOTTracker:
                 )
             else:
                 if p.link and self._keep_for_linking(dets):
-                    # Shallow copy: the two calls below reassign, never write
-                    # into, `boxes` / `scores`.
-                    link_dets[dets.frame_idx] = attrs.evolve(dets)
+                    # The linker reuses this extraction, so it must still equal
+                    # a fresh one in `finalize()`. A shallow copy shares every
+                    # array with the cache entry the tracker reads; the two
+                    # calls below only REASSIGN `boxes` / `scores` on that
+                    # entry. Nothing may write into a shared array between
+                    # here and `finalize()`: `_read_only` makes such a write
+                    # raise instead of silently changing the linking.
+                    link_dets[dets.frame_idx] = _read_only(attrs.evolve(dets))
                 widen_boxes(extracted[i], MIN_BOX_FRACTION * body)
                 normalize_scores(extracted[i], self._score_normalizer)
         self._cache = {dets.frame_idx: dets for dets in extracted}
@@ -685,7 +703,7 @@ class BaseMOTTracker:
                 time_base=p.time_base,
                 body_size=p.body_size,
                 track_objects=self._track_objects,
-                detections=given,
+                _detections=given,
             )
             self.resolved["linking"] = result.as_dict()
         self._refresh_resolved()
