@@ -392,6 +392,10 @@ class Tracker:
         "greedy": greedy_matching,
     }
     _track_objects: Dict[int, sio.Track] = attrs.field(factory=dict)
+    # id(candidate source) -> (source, its `count_valid_points`), for the
+    # candidates scored on the previous frame. A candidate stays in the window for
+    # up to `window_size` frames; this counts it once instead of once per frame.
+    _candidate_support: Dict[int, tuple] = attrs.field(init=False, factory=dict)
 
     @classmethod
     def from_config(
@@ -911,15 +915,24 @@ class Tracker:
 
         # Candidates with min support (non-NaN keypoints, or mask area px for
         # segmentation masks). The filter does not depend on the detection, so it
-        # runs once per frame rather than once per (detection, track) pair.
-        candidate_features = [
-            [
-                x.feature
-                for x in candidates_feature_dict[track_id]
-                if count_valid_points(x.src_predicted_instance) > self.min_match_points
-            ]
-            for track_id in track_ids
-        ]
+        # runs once per frame rather than once per (detection, track) pair, and a
+        # candidate's count is reused while it stays in the window (the cache holds
+        # the source object, so its id cannot be recycled while cached).
+        previous_support = self._candidate_support
+        support = {}
+        candidate_features = []
+        for track_id in track_ids:
+            features = []
+            for x in candidates_feature_dict[track_id]:
+                src = x.src_predicted_instance
+                entry = previous_support.get(id(src))
+                if entry is None or entry[0] is not src:
+                    entry = (src, count_valid_points(src))
+                support[id(src)] = entry
+                if entry[1] > self.min_match_points:
+                    features.append(x.feature)
+            candidate_features.append(features)
+        self._candidate_support = support
 
         scores = self._batched_scores(current_instances_features, candidate_features)
         if scores is None:
