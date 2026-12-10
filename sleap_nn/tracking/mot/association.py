@@ -7,6 +7,7 @@ function accepts empty inputs and returns correctly shaped ``(n, 0)`` /
 ``(0, m)`` results.
 """
 
+import math
 from typing import Optional, Tuple
 
 import numpy as np
@@ -398,6 +399,17 @@ def speed_direction(prev_xyxy: np.ndarray, cur_xyxy: np.ndarray) -> np.ndarray:
         or non-finite boxes.
     """
     single = np.ndim(prev_xyxy) == 1 and np.ndim(cur_xyxy) == 1
+    if single:
+        # One pair (OC-SORT calls this per match): the same operations on
+        # Python floats, which round exactly as the float64 array path.
+        p0, p1, p2, p3 = _as_boxes(prev_xyxy)[0].tolist()
+        c0, c1, c2, c3 = _as_boxes(cur_xyxy)[0].tolist()
+        dy = 0.5 * (c1 + c3) - 0.5 * (p1 + p3)
+        dx = 0.5 * (c0 + c2) - 0.5 * (p0 + p2)
+        norm = float(np.hypot(dy, dx))  # numpy's hypot, as `_unit_directions`
+        if math.isfinite(norm) and norm > 0:
+            return np.array([dy / norm, dx / norm])
+        return np.zeros(2)
     prev = _as_boxes(prev_xyxy)
     cur = _as_boxes(cur_xyxy)
     dy = 0.5 * (cur[:, 1] + cur[:, 3]) - 0.5 * (prev[:, 1] + prev[:, 3])

@@ -437,6 +437,24 @@ def test_speed_direction():
     assert speed_direction(np.zeros((0, 4)), np.zeros((0, 4))).shape == (0, 2)
 
 
+def test_speed_direction_single_pair_matches_rows_bit_for_bit():
+    """The single-pair fast path equals the row-wise path byte for byte."""
+    rng = np.random.default_rng(0)
+    boxes = rng.uniform(-1e3, 1e3, (300, 2, 4))
+    boxes[::7, 1] = boxes[::7, 0]  # zero motion
+    boxes[1::11, 1, 0] = np.nan
+    boxes[2::13, 0, 3] = np.inf
+    boxes[3::17] *= 1e-310  # subnormal motion
+    boxes[4::19] *= 1e300  # overflowing motion
+    boxes[5::23, :, 1::2] = -0.0  # signed zeros
+    for prev, cur in boxes:
+        with np.errstate(over="ignore", invalid="ignore"):  # the overflowing rows
+            single = speed_direction(prev, cur)
+            row = speed_direction(prev[None], cur[None])[0]
+        assert single.shape == (2,) and single.dtype == row.dtype
+        assert single.tobytes() == row.tobytes(), (prev, cur)
+
+
 def _brute_ocm(dirs, prev, has_dir, dets, scores, inertia):
     out = np.zeros((len(dirs), len(dets)))
     for i in range(len(dirs)):
