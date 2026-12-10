@@ -655,47 +655,6 @@ def test_shared_node_iou():
     assert shared_node_iou(trk[:0], det).shape == (0, 4)
 
 
-def _reference_shared_extents(trk, det):
-    """The pair extents as computed before the split path (full (n, m, K) stacks)."""
-    shared = np.isfinite(trk).all(-1)[:, None, :] & np.isfinite(det).all(-1)[None]
-    sel = shared[..., None]
-    lo_t = np.where(sel, trk[:, None], np.inf).min(axis=2)
-    hi_t = np.where(sel, trk[:, None], -np.inf).max(axis=2)
-    lo_d = np.where(sel, det[None], np.inf).min(axis=2)
-    hi_d = np.where(sel, det[None], -np.inf).max(axis=2)
-    return lo_t, hi_t, lo_d, hi_d
-
-
-@pytest.mark.parametrize("n,m", [(1, 3), (4, 4), (8, 7), (20, 21)])
-def test_shared_extents_are_bit_identical_to_full_stacks(n, m):
-    """The split extent computation equals the (n, m, K) reduction byte for byte.
-
-    Complete and partial poses, a node missing one coordinate only, fully
-    invisible poses, exact zeros of both signs (which take the direct path).
-    """
-    from sleap_nn.tracking.mot.bytetrack import _shared_extents
-
-    rng = np.random.default_rng(n * 100 + m)
-    for p_drop in (0.0, 0.05, 0.5):
-        for zeros in (False, True):
-            trk = rng.uniform(-50, 500, (n, 15, 2))
-            det = trk[rng.integers(0, n, m)] + rng.normal(0, 2, (m, 15, 2))
-            trk[rng.random((n, 15)) < p_drop] = np.nan
-            det[rng.random((m, 15)) < p_drop] = np.nan
-            det[0, 3, 1] = np.nan  # one coordinate only
-            if n > 2:
-                trk[2] = np.nan  # nothing visible
-            if zeros:
-                trk[0, :2, 0] = [0.0, -0.0]
-                det[-1, 5:7, 1] = [-0.0, 0.0]
-            vis_t, vis_d = np.isfinite(trk).all(-1), np.isfinite(det).all(-1)
-            shared = vis_t[:, None, :] & vis_d[None]
-            got = _shared_extents(trk, det, vis_t, vis_d, shared)
-            want = _reference_shared_extents(trk, det)
-            for a, b in zip(got, want):
-                assert a.shape == b.shape and a.tobytes() == b.tobytes()
-
-
 # ---------------------------------------------------- BoT-SORT decisive cells
 def test_decisive_cells_are_per_cell():
     """Only a row's AND column's top in-gate cosine, by the margin, decides."""

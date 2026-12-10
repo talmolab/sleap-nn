@@ -118,10 +118,6 @@ GEOMETRY_TIE_BREAK = 1e-3
 MIN_SHARED_NODES = 2
 MIN_SHARED_EXTENT = 1.0
 
-# `_shared_extents`: below this many (track, detection) pairs the direct
-# (n, m, K) computation is the faster one.
-_SPLIT_MIN_PAIRS = 16
-
 
 def _pad_nodes(kp: np.ndarray, n_nodes: int) -> np.ndarray:
     """NaN-pad ``(n, K, 2)`` keypoints to ``n_nodes`` nodes."""
@@ -146,61 +142,6 @@ def _padded_extent(
         grow = 0.5 * np.maximum(float(min_box_size) - (hi - lo), 0.0)
         lo, hi = lo - grow, hi + grow
     return lo, hi
-
-
-def _masked_extent(
-    points: np.ndarray, mask: np.ndarray
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Per-axis ``(min, max)`` over the nodes (axis -2) where ``mask`` is set."""
-    sel = mask[..., None]
-    lo = np.where(sel, points, np.inf).min(axis=-2)
-    hi = np.where(sel, points, -np.inf).max(axis=-2)
-    return lo, hi
-
-
-def _shared_extents(
-    trk: np.ndarray,
-    det: np.ndarray,
-    vis_t: np.ndarray,
-    vis_d: np.ndarray,
-    shared: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """``(lo_t, hi_t, lo_d, hi_d)``, each ``(n, m, 2)``: extents of each pair's shared nodes.
-
-    Equal, bit for bit, to reducing the ``(n, m, K, 2)`` masked stacks: a min or
-    max returns one of its inputs, so only the SET of reduced values matters
-    (not the order or the array it is read from). The one exception, ``0.0``
-    and ``-0.0`` comparing equal, sends inputs holding a ``-0.0`` down that
-    direct path. Otherwise, where the detection has every node visible the
-    shared nodes are the track's visible ones (its own extent, computed once
-    per track, broadcast), and where the track has every node the detection's
-    own extent is used; only the remaining pairs are reduced pair by pair.
-    """
-    n, m = len(trk), len(det)
-    neg_zero = (np.signbit(trk) & (trk == 0)).any() or (
-        np.signbit(det) & (det == 0)
-    ).any()
-    if n * m < _SPLIT_MIN_PAIRS or neg_zero:
-        lo_t, hi_t = _masked_extent(trk[:, None], shared)
-        lo_d, hi_d = _masked_extent(det[None], shared)
-        return lo_t, hi_t, lo_d, hi_d
-    own_lo_t, own_hi_t = _masked_extent(trk, vis_t)
-    own_lo_d, own_hi_d = _masked_extent(det, vis_d)
-    lo_t = np.repeat(own_lo_t[:, None], m, axis=1)
-    hi_t = np.repeat(own_hi_t[:, None], m, axis=1)
-    lo_d = np.repeat(own_lo_d[None], n, axis=0)
-    hi_d = np.repeat(own_hi_d[None], n, axis=0)
-    # Track side of the pairs with a partial detection.
-    partial_d = ~vis_d.all(axis=1)
-    if partial_d.any():
-        ii, jj = np.nonzero(np.broadcast_to(partial_d[None], (n, m)))
-        lo_t[ii, jj], hi_t[ii, jj] = _masked_extent(trk[ii], shared[ii, jj])
-    # Detection side of the pairs with a partial track.
-    partial_t = ~vis_t.all(axis=1)
-    if partial_t.any():
-        ii, jj = np.nonzero(np.broadcast_to(partial_t[:, None], (n, m)))
-        lo_d[ii, jj], hi_d[ii, jj] = _masked_extent(det[jj], shared[ii, jj])
-    return lo_t, hi_t, lo_d, hi_d
 
 
 def shared_node_iou(
@@ -240,10 +181,13 @@ def shared_node_iou(
     k = max(trk.shape[1], det.shape[1])
     trk, det = _pad_nodes(trk, k), _pad_nodes(det, k)
 
-    # Nodes visible on each side; a pair's shared nodes are visible on both.
-    vis_t, vis_d = np.isfinite(trk).all(-1), np.isfinite(det).all(-1)
-    shared = vis_t[:, None, :] & vis_d[None]  # (n, m, K)
-    lo_t, hi_t, lo_d, hi_d = _shared_extents(trk, det, vis_t, vis_d, shared)
+    # (n, m, K): node visible on both sides of the pair.
+    shared = np.isfinite(trk).all(-1)[:, None, :] & np.isfinite(det).all(-1)[None]
+    sel = shared[..., None]
+    lo_t = np.where(sel, trk[:, None], np.inf).min(axis=2)  # (n, m, 2)
+    hi_t = np.where(sel, trk[:, None], -np.inf).max(axis=2)
+    lo_d = np.where(sel, det[None], np.inf).min(axis=2)
+    hi_d = np.where(sel, det[None], -np.inf).max(axis=2)
     floored = min_box_size is not None and np.isfinite(min_box_size)
     floored = floored and min_box_size > 0
     with np.errstate(invalid="ignore"):  # inf - inf where nothing is shared
