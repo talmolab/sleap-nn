@@ -9,9 +9,10 @@ batches or shortcuts, and compares a hash of every frame's track names and
 tracking scores with the one recorded from the per-pair implementation.
 
 Scores enter the hash at 13 significant digits rather than as raw bits so a
-platform's libm (``exp`` in OKS) cannot fail it; track names enter exactly. The
-refactors themselves were checked bit for bit (``float.hex``) on the recording
-machine.
+platform's libm (``exp`` in OKS) cannot fail it; track names enter exactly. Bit
+exactness is checked separately and platform-independently: the batched score
+matrix is compared bit for bit with the per-pair loop on the same clip, in
+process.
 """
 
 import hashlib
@@ -140,3 +141,56 @@ def _signature(config: str) -> str:
 def test_classic_tracker_output_is_unchanged(config):
     """Track names and scores match the per-pair implementation."""
     assert _signature(config) == EXPECTED[config]
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        "default",
+        "local_queues",
+        "centroids_euclidean",
+        "keypoints_euclidean",
+        "bboxes_iou",
+        "robust_quantile",
+        "max",
+        "window10_min_match",
+        "kalman",
+        "appearance_blend",
+    ],
+)
+def test_batched_scores_match_per_pair_loop(config, monkeypatch):
+    """Every frame's batched score matrix equals the per-pair loop's, bit for bit.
+
+    NaN cells only need to agree on position: a NaN score becomes an infinite
+    cost whatever its payload bits.
+    """
+    get_scores = Tracker.get_scores
+    batched = Tracker._batched_scores
+    n_batched = [0]
+
+    def recording_batched(self, *args):
+        out = batched(self, *args)
+        n_batched[0] += out is not None
+        return out
+
+    def checked_get_scores(self, current_instances, candidates_feature_dict):
+        fast = get_scores(self, current_instances, candidates_feature_dict)
+        monkeypatch.setattr(Tracker, "_batched_scores", lambda *a, **k: None)
+        try:
+            slow = get_scores(self, current_instances, candidates_feature_dict)
+        finally:
+            monkeypatch.setattr(Tracker, "_batched_scores", recording_batched)
+        assert fast.shape == slow.shape
+        assert np.array_equal(np.isnan(fast), np.isnan(slow))
+        finite = ~np.isnan(fast)
+        assert fast[finite].tobytes() == slow[finite].tobytes()
+        return fast
+
+    monkeypatch.setattr(Tracker, "_batched_scores", recording_batched)
+    monkeypatch.setattr(Tracker, "get_scores", checked_get_scores)
+    tracker = Tracker.from_config(**CONFIGS[config])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for frame_idx, insts in enumerate(_make_frames()):
+            tracker.track(insts, frame_idx, image=None)
+    assert n_batched[0] > N_FRAMES // 2  # the batched path did the scoring

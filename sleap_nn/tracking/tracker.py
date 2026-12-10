@@ -99,6 +99,69 @@ def distance_to_similarity(scores: np.ndarray, scale: float) -> np.ndarray:
         return np.exp(scores / float(scale))
 
 
+def _same_float64_arrays(*groups: list) -> bool:
+    """True if every item is a float64 ``np.ndarray`` and all share one shape.
+
+    The batched scoring path stacks features; anything else (``None`` embeddings,
+    ragged skeletons, other dtypes the per-pair functions would cast pair by pair)
+    goes through the per-pair loop instead.
+    """
+    shape = None
+    for group in groups:
+        for x in group:
+            if type(x) is not np.ndarray or x.dtype != np.float64:
+                return False
+            if shape is None:
+                shape = x.shape
+            elif x.shape != shape:
+                return False
+    return True
+
+
+def _nanquantile_last_axis(values: np.ndarray, q: float) -> np.ndarray:
+    """``np.nanquantile(row, q)`` (method ``linear``) of every row along the last axis.
+
+    ``np.nanquantile`` with NaNs present falls back to a slow per-row path; this
+    reproduces its arithmetic for all rows at once: the virtual index
+    ``(n - 1) * q`` over the ``n`` non-NaN values, the neighbouring order
+    statistics, and numpy's ``_lerp`` -- including its upper-bound rule (index
+    ``>= n - 1`` reads the last value with weight ``index + 1``), which decides the
+    sign of a zero result. Rows without a non-NaN value give NaN.
+
+    The one difference: numpy orders values with a partition, this with a sort,
+    so a row that mixes ``+0.0`` and ``-0.0`` (equal under comparison) can return
+    the other zero. No tracker scoring function produces both signs of zero.
+
+    Args:
+        values: Array whose last axis holds the values to reduce; NaN = missing.
+        q: Quantile in ``[0, 1]``.
+
+    Returns:
+        ``values.shape[:-1]`` quantiles.
+    """
+    ordered = np.sort(values, axis=-1)  # NaNs sort to the end
+    n = (~np.isnan(values)).sum(axis=-1)
+    virtual = (n - 1) * q
+    previous = np.floor(virtual)
+    above = virtual >= n - 1
+    lo = previous.astype(np.intp)
+    hi = lo + 1
+    last = np.maximum(n - 1, 0)
+    lo[above] = last[above]
+    hi[above] = last[above]
+    gamma = virtual - previous
+    gamma[above] = virtual[above] + 1.0  # numpy sets the previous index to -1
+    a = np.take_along_axis(ordered, lo[..., None], axis=-1)[..., 0]
+    b = np.take_along_axis(ordered, hi[..., None], axis=-1)[..., 0]
+    diff = b - a
+    with np.errstate(invalid="ignore"):
+        out = a + diff * gamma
+        late = gamma >= 0.5
+        out[late] = (b - diff * (1 - gamma))[late]
+    out[n == 0] = np.nan
+    return out
+
+
 def validate_appearance_config(
     features: str,
     scoring_method: str,
@@ -834,33 +897,150 @@ class Tracker:
         else:
             current_instances_features = [x for x in current_instances.features]
 
-        scores = np.zeros(
-            (len(current_instances_features), len(self.candidate.current_tracks))
-        )
+        # Column order of the score matrix. `current_tracks` is rebuilt on every
+        # access for fixed windows, so read it once.
+        track_ids = list(self.candidate.current_tracks)
 
-        for f_idx, f in enumerate(current_instances_features):
-            for t_idx, track_id in enumerate(self.candidate.current_tracks):
-                scores_trackid = [
-                    scoring_method(f, x.feature)
-                    for x in candidates_feature_dict[track_id]
-                    if count_valid_points(x.src_predicted_instance)
-                    > self.min_match_points  # candidates with min support (non-NaN
-                    # keypoints, or mask area px for segmentation masks)
-                ]
-                # An empty candidate list (all filtered by `min_match_points`)
-                # reduces to NaN (-> inf cost in `scores_to_cost_matrix`); guard
-                # explicitly because `np.nanmax([])` raises (`np.nanmean([])` /
-                # `np.nanquantile([])` return NaN, but `max` must not crash).
-                score_trackid = (
-                    np.nan if not scores_trackid else scoring_reduction(scores_trackid)
-                )
-                scores[f_idx][t_idx] = score_trackid
+        # Candidates with min support (non-NaN keypoints, or mask area px for
+        # segmentation masks). The filter does not depend on the detection, so it
+        # runs once per frame rather than once per (detection, track) pair.
+        candidate_features = [
+            [
+                x.feature
+                for x in candidates_feature_dict[track_id]
+                if count_valid_points(x.src_predicted_instance) > self.min_match_points
+            ]
+            for track_id in track_ids
+        ]
+
+        scores = self._batched_scores(current_instances_features, candidate_features)
+        if scores is None:
+            scores = np.zeros((len(current_instances_features), len(track_ids)))
+            for f_idx, f in enumerate(current_instances_features):
+                for t_idx, features in enumerate(candidate_features):
+                    scores_trackid = [scoring_method(f, x) for x in features]
+                    # An empty candidate list (all filtered by `min_match_points`)
+                    # reduces to NaN (-> inf cost in `scores_to_cost_matrix`); guard
+                    # explicitly because `np.nanmax([])` raises (`np.nanmean([])` /
+                    # `np.nanquantile([])` return NaN, but `max` must not crash).
+                    score_trackid = (
+                        np.nan
+                        if not scores_trackid
+                        else scoring_reduction(scores_trackid)
+                    )
+                    scores[f_idx][t_idx] = score_trackid
 
         if self.appearance_weight > 0.0:
             scores = self._blend_appearance(
                 scores, current_instances, candidates_feature_dict, scoring_reduction
             )
 
+        return scores
+
+    def _batched_scores(
+        self,
+        current_features: list,
+        candidate_features: List[list],
+    ) -> Optional[np.ndarray]:
+        """Score matrix of :meth:`get_scores` with one scoring call per frame.
+
+        Stacks the frame's detection features ``(F, ...)`` and every candidate
+        feature ``(M, ...)``, scores all pairs at once, and reduces each track's
+        block of columns. Returns exactly what the per-pair loop returns, bit for
+        bit, or ``None`` when the inputs fall outside the cases this covers
+        (masks, embeddings, ragged or non-float64 features, or non-finite boxes for
+        ``iou``) so the caller runs the per-pair loop instead.
+
+        Bit-identity rests on: ``compute_oks`` broadcasting the same per-pair
+        arithmetic over ``(F, M)``; the euclidean sum of squares going through the
+        same BLAS dot product (``matmul`` of 1xK by Kx1) as ``d.dot(d)`` /
+        ``np.linalg.norm``; and each track being reduced over exactly its own
+        candidates (tracks are grouped by candidate count, never NaN-padded, and
+        gathered C-contiguous, so ``nanmean`` sums the same elements in the same
+        order). NaN scores may differ in their payload bits, which nothing reads:
+        a NaN score becomes an infinite cost.
+
+        Args:
+            current_features: Features of the frame's detections, in row order.
+            candidate_features: Per track (column order), the features of the
+                candidates that passed ``min_match_points``.
+
+        Returns:
+            ``(len(current_features), len(candidate_features))`` scores, or ``None``.
+        """
+        n_rows, n_cols = len(current_features), len(candidate_features)
+        if self.features not in ("keypoints", "centroids", "bboxes"):
+            return None
+        if self.scoring_method not in ("oks", "euclidean_dist", "iou"):
+            return None
+        counts = np.array([len(c) for c in candidate_features], dtype=np.intp)
+        scores = np.full((n_rows, n_cols), np.nan)
+        if n_rows == 0 or n_cols == 0:
+            return np.zeros((n_rows, n_cols))
+        if not counts.any():
+            return scores
+        flat = [x for c in candidate_features for x in c]
+        if not _same_float64_arrays(current_features, flat):
+            return None
+        queries = np.stack(current_features)
+        gallery = np.stack(flat)
+
+        if self.scoring_method == "oks":
+            if queries.ndim != 3:
+                return None
+            pair_scores = compute_oks(queries, gallery, stddev=self.oks_stddev)
+        elif self.scoring_method == "euclidean_dist":
+            diff = (queries[:, None] - gallery[None]).reshape(n_rows, len(flat), -1)
+            if diff.shape[-1] == 0:
+                return None
+            # (F, M, 1, K) @ (F, M, K, 1): one dot product per pair, the same
+            # routine `compute_euclidean_distance` reaches via `d.dot(d)` or
+            # `np.linalg.norm` (an einsum sum of squares differs in the last bit).
+            sq = np.matmul(diff[..., None, :], diff[..., :, None])[..., 0, 0]
+            with np.errstate(invalid="ignore", over="ignore"):
+                pair_scores = -np.sqrt(sq)
+            pair_scores[~np.isfinite(pair_scores)] = np.nan
+        else:  # iou
+            if queries.ndim != 2 or queries.shape[1] != 4:
+                return None
+            if not (np.isfinite(queries).all() and np.isfinite(gallery).all()):
+                return None  # `compute_iou`'s Python max/min treat NaN differently
+            a = queries[:, None, :]
+            b = gallery[None, :, :]
+            inter_w = np.maximum(
+                0,
+                np.minimum(a[..., 2], b[..., 2]) - np.maximum(a[..., 0], b[..., 0]) + 1,
+            )
+            inter_h = np.maximum(
+                0,
+                np.minimum(a[..., 3], b[..., 3]) - np.maximum(a[..., 1], b[..., 1]) + 1,
+            )
+            inter = inter_w * inter_h
+            area_a = (a[..., 2] - a[..., 0] + 1) * (a[..., 3] - a[..., 1] + 1)
+            area_b = (b[..., 2] - b[..., 0] + 1) * (b[..., 3] - b[..., 1] + 1)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                pair_scores = inter / (area_a + area_b - inter)
+
+        # Reduce each track over its own block of columns. Tracks with the same
+        # candidate count share one (F, T_n, n) gather and one reduction call.
+        starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+        for n in np.unique(counts):
+            if n == 0:
+                continue  # no candidate -> NaN, as in the per-pair loop
+            cols = np.flatnonzero(counts == n)
+            # C order matters: the gather alone comes back with the candidate axis
+            # outermost in memory, and numpy then sums it sequentially instead of
+            # with the pairwise summation a 1-D `nanmean` uses (last-bit changes).
+            block = np.ascontiguousarray(
+                pair_scores[:, starts[cols][:, None] + np.arange(n)]
+            )
+            if self.scoring_reduction == "mean":
+                reduced = np.nanmean(block, axis=2)
+            elif self.scoring_reduction == "max":
+                reduced = np.nanmax(block, axis=2)
+            else:  # robust_quantile
+                reduced = _nanquantile_last_axis(block, self.robust_best_instance)
+            scores[:, cols] = reduced
         return scores
 
     def _source_detections(
