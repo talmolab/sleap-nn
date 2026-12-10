@@ -14,6 +14,11 @@ it (a score within an ulp of a rounding boundary still could); track names enter
 exactly. Bit exactness is checked separately and platform-independently: the
 batched score matrix is compared bit for bit with the per-pair loop on the same
 clip, in process.
+
+The Kalman configs have no recorded hash: pykalman's EM fit and ``pinv`` run
+through BLAS / LAPACK, whose results depend on the machine's CPU kernels well
+past the 12th digit (CI runners disagree with each other). They are compared in
+process instead, bit for bit, with the original code path on the same machine.
 """
 
 import hashlib
@@ -24,7 +29,12 @@ import pytest
 import sleap_io as sio
 
 import sleap_nn.tracking.tracker as tracker_module
-from sleap_nn.tracking.tracker import Tracker, _nanquantile_last_axis, run_tracker
+from sleap_nn.tracking.tracker import (
+    KalmanShiftTracker,
+    Tracker,
+    _nanquantile_last_axis,
+    run_tracker,
+)
 from sleap_nn.tracking.utils import get_centroid, greedy_matching
 
 N_ANIMALS = 4
@@ -65,6 +75,8 @@ CONFIGS = {
 }
 
 # Recorded from the per-pair implementation (sleap-nn 0.4.0a4, origin/main 20ed2efe).
+# No Kalman configs: see the module docstring and
+# `test_kalman_output_matches_original_code_path`.
 EXPECTED = {
     "default": "a265ba97673fea130f86af9be54c91d10c22693f2b2ccd35d4654026bdc60230",
     "local_queues": "c0d10966171dfd4680cf5e6815b123019e9fc28668e41449abfc5a011c48d89b",
@@ -76,8 +88,6 @@ EXPECTED = {
     "max": "43c0d8cf8e1456c8724a29b76beeeb4da8bf8f8b36b15244d041fae1917ebbd5",
     "greedy": "cecee07f94f942a60c4f9f60d37654a3a1d804ca8eb96a49a7fa2f09a789587a",
     "window10_min_match": "f60c840b0559a03a8d55e72ebd529e4fcb9f59cfbf95b3ef8de70a4fb0bcc006",
-    "kalman": "9170c37f2d5342d98f9d81dcd0fb92da18b1ec802865bfcb684f86c3f8c232aa",
-    "kalman_local_queues": "1c339c3c82e679ce86fc285a31c2ca49a0d8f1b92c4e27e5ff5d07a9ddad501b",
     "appearance_blend": "ea9514ad8457b17f25995f15f0ec3feef3db922cc83c9949a574d866ce52eb43",
 }
 
@@ -140,7 +150,7 @@ def _signature(config: str) -> str:
     return digest.hexdigest()
 
 
-@pytest.mark.parametrize("config", list(CONFIGS))
+@pytest.mark.parametrize("config", list(EXPECTED))
 def test_classic_tracker_output_is_unchanged(config):
     """Track names and scores match the per-pair implementation."""
     assert _signature(config) == EXPECTED[config]
@@ -395,6 +405,55 @@ def test_kalman_fast_step_checks_itself_against_pykalman(failure, monkeypatch):
     assert params and all(p is None for p in params)
 
 
+def _contiguous_fresh_window_reference(self, track_id):
+    """The original `_contiguous_fresh_window` (filters the whole history)."""
+    history = self._obs_history.get(track_id, [])
+    reset_frame = self._reset_frame.get(track_id, -1)
+    fresh = [h for h in history if h["frame_idx"] > reset_frame]
+    if not fresh:
+        return []
+    window = [fresh[-1]]
+    for h in reversed(fresh[:-1]):
+        if window[0]["frame_idx"] - h["frame_idx"] == 1:
+            window.insert(0, h)
+        else:
+            break
+    return window
+
+
+@pytest.mark.parametrize("config", ["kalman", "kalman_local_queues"])
+def test_kalman_output_matches_original_code_path(config, monkeypatch):
+    """Kalman tracking equals the original code path bit for bit, on this machine.
+
+    The original path: the public `KalmanFilter.filter_update` on every step,
+    full-history scans for new observations and the fit window, and per-pair
+    scoring. Both runs share this machine's BLAS, so this holds on any platform
+    (a recorded hash does not; see the module docstring).
+    """
+    with monkeypatch.context() as m:
+        m.setattr(tracker_module, "_filter_update_params", lambda kf: None)
+        m.setattr(
+            tracker_module,
+            "_observations_after",
+            lambda history, frame_idx: [
+                h for h in history if h["frame_idx"] > frame_idx
+            ],
+        )
+        m.setattr(
+            KalmanShiftTracker,
+            "_contiguous_fresh_window",
+            _contiguous_fresh_window_reference,
+        )
+        m.setattr(tracker_module, "_BATCHED_SCORES_MAX_ELEMENTS", 0)
+        original = []
+        want = _exact_run(config, n_frames=N_FRAMES, trackers=original)
+    fast = []
+    assert _exact_run(config, n_frames=N_FRAMES, trackers=fast) == want
+    for tracker, used_fast_step in ((original[0], False), (fast[0], True)):
+        params = [cached[1] for cached in tracker._filter_params.values()]
+        assert params and all((p is not None) == used_fast_step for p in params)
+
+
 def test_contiguous_fresh_window_matches_full_scan():
     """Walking back from the end finds the same window as scanning the history."""
     tracker = Tracker.from_config(use_kalman=True, tracking_target_instance_count=1)
@@ -406,13 +465,8 @@ def test_contiguous_fresh_window_matches_full_scan():
         tracker._obs_history[0] = history
         tracker._reset_frame[0] = reset
 
-        fresh = [h for h in history if h["frame_idx"] > reset]
-        window = fresh[-1:]
-        for h in reversed(fresh[:-1]):
-            if window[0]["frame_idx"] - h["frame_idx"] != 1:
-                break
-            window.insert(0, h)
-        assert tracker._contiguous_fresh_window(0) == window
+        want = _contiguous_fresh_window_reference(tracker, 0)
+        assert tracker._contiguous_fresh_window(0) == want
 
 
 def _greedy_matching_reference(cost_matrix):

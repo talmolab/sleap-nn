@@ -1662,6 +1662,19 @@ def _filter_update_params(kf) -> Optional[tuple]:
     return params
 
 
+def _observations_after(history: list, frame_idx: int) -> list:
+    """The observations of a track's history recorded after ``frame_idx``.
+
+    The history only grows, in increasing frame order (see
+    `KalmanShiftTracker._ingest_observations`), so they are a suffix: walk back
+    from the end instead of scanning the whole (unbounded) history.
+    """
+    start = len(history)
+    while start > 0 and history[start - 1]["frame_idx"] > frame_idx:
+        start -= 1
+    return history[start:]
+
+
 def _identical_arrays(a, b) -> bool:
     """Same dtype, shape and bytes."""
     a, b = np.asarray(a), np.asarray(b)
@@ -2189,13 +2202,7 @@ class KalmanShiftTracker(Tracker):
         for track_id, kf in list(self._kalman_filters.items()):
             history = self._obs_history.get(track_id, [])
             last_corrected = self._last_corrected_frame.get(track_id, -1)
-            # The history only grows, in increasing frame order (see
-            # `_ingest_observations`), so the new observations are a suffix: walk
-            # back from the end instead of scanning the whole (unbounded) history.
-            start = len(history)
-            while start > 0 and history[start - 1]["frame_idx"] > last_corrected:
-                start -= 1
-            new_observations = history[start:]
+            new_observations = _observations_after(history, last_corrected)
             velocity_cap = self._velocity_cap(track_id)
             gate = self._gate_distance(track_id)
             for h in new_observations:
