@@ -66,7 +66,11 @@ from sleap_nn.inference.topdown import (
     TopDownInferenceModel,
 )
 from sleap_nn.inference.utils import get_skeleton_from_config
-from sleap_nn.tracking.tracker import Tracker, run_tracker, connect_single_breaks
+from sleap_nn.tracking.tracker import (
+    Tracker,
+    run_tracker,
+    connect_single_breaks,
+)
 from sleap_nn.legacy_models import load_legacy_model
 from sleap_nn.config.training_job_config import TrainingJobConfig
 import rich
@@ -1641,8 +1645,11 @@ class TopDownPredictor(Predictor):
             )
 
             if self.tracker:
+                # Only optical flow reads pixels; skip the frame decode otherwise.
                 lf.instances = self.tracker.track(
-                    untracked_instances=inst, frame_idx=frame_idx, image=lf.image
+                    untracked_instances=inst,
+                    frame_idx=frame_idx,
+                    image=lf.image if self.tracker.needs_image else None,
                 )
 
             predicted_frames.append(lf)
@@ -2648,10 +2655,11 @@ class BottomUpPredictor(Predictor):
             )
 
             if self.tracker:
+                # Only optical flow reads pixels; skip the frame decode otherwise.
                 lf.instances = self.tracker.track(
                     untracked_instances=predicted_instances,
                     frame_idx=frame_idx,
-                    image=lf.image,
+                    image=lf.image if self.tracker.needs_image else None,
                 )
 
             predicted_frames.append(lf)

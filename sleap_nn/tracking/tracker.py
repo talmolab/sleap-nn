@@ -99,6 +99,80 @@ def distance_to_similarity(scores: np.ndarray, scale: float) -> np.ndarray:
         return np.exp(scores / float(scale))
 
 
+# Cap on (detections x candidates x feature elements) for the batched scoring
+# path, whose (F, M, ...) pair arrays hold several float64 copies of this many
+# elements: 2**23 is 64 MB per copy.
+_BATCHED_SCORES_MAX_ELEMENTS = 1 << 23
+
+
+def _same_float64_arrays(*groups: list) -> bool:
+    """True if every item is a float64 ``np.ndarray`` and all share one shape.
+
+    The batched scoring path stacks features; anything else (``None`` embeddings,
+    ragged skeletons, other dtypes the per-pair functions would cast pair by pair)
+    goes through the per-pair loop instead.
+    """
+    shape = None
+    for group in groups:
+        for x in group:
+            if type(x) is not np.ndarray or x.dtype != np.float64:
+                return False
+            if shape is None:
+                shape = x.shape
+            elif x.shape != shape:
+                return False
+    return True
+
+
+def _nanquantile_last_axis(values: np.ndarray, q: float) -> np.ndarray:
+    """``np.nanquantile(row, q)`` (method ``linear``) of every row along the last axis.
+
+    ``np.nanquantile`` with NaNs present falls back to a slow per-row path; this
+    reproduces its arithmetic for all rows at once: the virtual index
+    ``(n - 1) * q`` over the ``n`` non-NaN values, the neighbouring order
+    statistics, and numpy's ``_lerp`` -- including its upper-bound rule (index
+    ``>= n - 1`` reads the last value with weight ``index + 1``), which decides the
+    sign of a zero result. Rows without a non-NaN value give NaN.
+
+    The one difference: numpy orders values with a partition, this with a sort,
+    so a row that mixes ``+0.0`` and ``-0.0`` (equal under comparison) can return
+    the other zero. No tracker scoring function produces both signs of zero.
+
+    Args:
+        values: Array whose last axis holds the values to reduce; NaN = missing.
+        q: Quantile in ``[0, 1]``.
+
+    Returns:
+        ``values.shape[:-1]`` quantiles.
+
+    Raises:
+        ValueError: ``q`` outside ``[0, 1]`` (or NaN), as ``np.nanquantile`` raises.
+    """
+    if not 0 <= q <= 1:
+        raise ValueError("Quantiles must be in the range [0, 1]")
+    ordered = np.sort(values, axis=-1)  # NaNs sort to the end
+    n = (~np.isnan(values)).sum(axis=-1)
+    virtual = (n - 1) * q
+    previous = np.floor(virtual)
+    above = virtual >= n - 1
+    lo = previous.astype(np.intp)
+    hi = lo + 1
+    last = np.maximum(n - 1, 0)
+    lo[above] = last[above]
+    hi[above] = last[above]
+    gamma = virtual - previous
+    gamma[above] = virtual[above] + 1.0  # numpy sets the previous index to -1
+    a = np.take_along_axis(ordered, lo[..., None], axis=-1)[..., 0]
+    b = np.take_along_axis(ordered, hi[..., None], axis=-1)[..., 0]
+    diff = b - a
+    with np.errstate(invalid="ignore"):
+        out = a + diff * gamma
+        late = gamma >= 0.5
+        out[late] = (b - diff * (1 - gamma))[late]
+    out[n == 0] = np.nan
+    return out
+
+
 def validate_appearance_config(
     features: str,
     scoring_method: str,
@@ -329,6 +403,15 @@ class Tracker:
         "greedy": greedy_matching,
     }
     _track_objects: Dict[int, sio.Track] = attrs.field(factory=dict)
+    # id(candidate source) -> (source, its `count_valid_points`), for the
+    # candidates scored on the previous frame. A candidate stays in the window for
+    # up to `window_size` frames; this counts it once instead of once per frame.
+    _candidate_support: Dict[int, tuple] = attrs.field(init=False, factory=dict)
+
+    @property
+    def needs_image(self) -> bool:
+        """Whether `track` reads the frame's pixels (only optical flow does)."""
+        return False
 
     @classmethod
     def from_config(
@@ -760,6 +843,14 @@ class Tracker:
         Returns:
             Dictionary with keys as track IDs and values as the list of `TrackedInstanceFeature`.
         """
+        if isinstance(self.candidate, FixedWindowCandidates):
+            # Gathers every track's candidates in one pass over the window.
+            return defaultdict(
+                list,
+                self.candidate.get_features_by_track(
+                    self.candidate.current_tracks, candidates_list
+                ),
+            )
         candidates_feature_dict = defaultdict(list)
         for track_id in self.candidate.current_tracks:
             candidates_feature_dict[track_id].extend(
@@ -834,33 +925,166 @@ class Tracker:
         else:
             current_instances_features = [x for x in current_instances.features]
 
-        scores = np.zeros(
-            (len(current_instances_features), len(self.candidate.current_tracks))
-        )
+        # Column order of the score matrix. `current_tracks` is rebuilt on every
+        # access for fixed windows, so read it once.
+        track_ids = list(self.candidate.current_tracks)
 
-        for f_idx, f in enumerate(current_instances_features):
-            for t_idx, track_id in enumerate(self.candidate.current_tracks):
-                scores_trackid = [
-                    scoring_method(f, x.feature)
-                    for x in candidates_feature_dict[track_id]
-                    if count_valid_points(x.src_predicted_instance)
-                    > self.min_match_points  # candidates with min support (non-NaN
-                    # keypoints, or mask area px for segmentation masks)
-                ]
-                # An empty candidate list (all filtered by `min_match_points`)
-                # reduces to NaN (-> inf cost in `scores_to_cost_matrix`); guard
-                # explicitly because `np.nanmax([])` raises (`np.nanmean([])` /
-                # `np.nanquantile([])` return NaN, but `max` must not crash).
-                score_trackid = (
-                    np.nan if not scores_trackid else scoring_reduction(scores_trackid)
-                )
-                scores[f_idx][t_idx] = score_trackid
+        # Candidates with min support (non-NaN keypoints, or mask area px for
+        # segmentation masks). The filter does not depend on the detection, so it
+        # runs once per frame rather than once per (detection, track) pair, and a
+        # candidate's count is reused while it stays in the window (the cache holds
+        # the source object, so its id cannot be recycled while cached). This
+        # assumes a candidate's points do not change while it is in the window.
+        previous_support = self._candidate_support
+        support = {}
+        candidate_features = []
+        for track_id in track_ids:
+            features = []
+            for x in candidates_feature_dict[track_id]:
+                src = x.src_predicted_instance
+                entry = previous_support.get(id(src))
+                if entry is None or entry[0] is not src:
+                    entry = (src, count_valid_points(src))
+                support[id(src)] = entry
+                if entry[1] > self.min_match_points:
+                    features.append(x.feature)
+            candidate_features.append(features)
+        self._candidate_support = support
+
+        scores = self._batched_scores(current_instances_features, candidate_features)
+        if scores is None:
+            scores = np.zeros((len(current_instances_features), len(track_ids)))
+            for f_idx, f in enumerate(current_instances_features):
+                for t_idx, features in enumerate(candidate_features):
+                    scores_trackid = [scoring_method(f, x) for x in features]
+                    # An empty candidate list (all filtered by `min_match_points`)
+                    # reduces to NaN (-> inf cost in `scores_to_cost_matrix`); guard
+                    # explicitly because `np.nanmax([])` raises (`np.nanmean([])` /
+                    # `np.nanquantile([])` return NaN, but `max` must not crash).
+                    score_trackid = (
+                        np.nan
+                        if not scores_trackid
+                        else scoring_reduction(scores_trackid)
+                    )
+                    scores[f_idx][t_idx] = score_trackid
 
         if self.appearance_weight > 0.0:
             scores = self._blend_appearance(
                 scores, current_instances, candidates_feature_dict, scoring_reduction
             )
 
+        return scores
+
+    def _batched_scores(
+        self,
+        current_features: list,
+        candidate_features: List[list],
+    ) -> Optional[np.ndarray]:
+        """Score matrix of :meth:`get_scores` with one scoring call per frame.
+
+        Stacks the frame's detection features ``(F, ...)`` and every candidate
+        feature ``(M, ...)``, scores all pairs at once, and reduces each track's
+        block of columns. Returns exactly what the per-pair loop returns, bit for
+        bit, or ``None`` when the inputs fall outside the cases this covers
+        (masks, embeddings, ragged or non-float64 features, non-finite boxes for
+        ``iou``, or more than ``_BATCHED_SCORES_MAX_ELEMENTS`` pair elements) so the
+        caller runs the per-pair loop instead. ``FlowShiftTracker`` candidates
+        always take the per-pair loop: cv2 optical flow returns float32 points.
+
+        Bit-identity rests on: ``compute_oks`` broadcasting the same per-pair
+        arithmetic over ``(F, M)``; the euclidean sum of squares going through the
+        same BLAS dot product (``matmul`` of 1xK by Kx1) as ``d.dot(d)`` /
+        ``np.linalg.norm``; and each track being reduced over exactly its own
+        candidates (tracks are grouped by candidate count, never NaN-padded, and
+        gathered C-contiguous, so ``nanmean`` sums the same elements in the same
+        order). NaN scores may differ in their payload bits, which nothing reads:
+        a NaN score becomes an infinite cost.
+
+        Args:
+            current_features: Features of the frame's detections, in row order.
+            candidate_features: Per track (column order), the features of the
+                candidates that passed ``min_match_points``.
+
+        Returns:
+            ``(len(current_features), len(candidate_features))`` scores, or ``None``.
+        """
+        n_rows, n_cols = len(current_features), len(candidate_features)
+        if self.features not in ("keypoints", "centroids", "bboxes"):
+            return None
+        if self.scoring_method not in ("oks", "euclidean_dist", "iou"):
+            return None
+        counts = np.array([len(c) for c in candidate_features], dtype=np.intp)
+        scores = np.full((n_rows, n_cols), np.nan)
+        if n_rows == 0 or n_cols == 0:
+            return np.zeros((n_rows, n_cols))
+        if not counts.any():
+            return scores
+        flat = [x for c in candidate_features for x in c]
+        if not _same_float64_arrays(current_features, flat):
+            return None
+        if n_rows * len(flat) * current_features[0].size > _BATCHED_SCORES_MAX_ELEMENTS:
+            # The pair arrays would be large (the per-pair loop runs in constant
+            # memory); the loop gives the same scores.
+            return None
+        queries = np.stack(current_features)
+        gallery = np.stack(flat)
+
+        if self.scoring_method == "oks":
+            if queries.ndim != 3:
+                return None
+            pair_scores = compute_oks(queries, gallery, stddev=self.oks_stddev)
+        elif self.scoring_method == "euclidean_dist":
+            diff = (queries[:, None] - gallery[None]).reshape(n_rows, len(flat), -1)
+            if diff.shape[-1] == 0:
+                return None
+            # (F, M, 1, K) @ (F, M, K, 1): one dot product per pair, the same
+            # routine `compute_euclidean_distance` reaches via `d.dot(d)` or
+            # `np.linalg.norm` (an einsum sum of squares differs in the last bit).
+            sq = np.matmul(diff[..., None, :], diff[..., :, None])[..., 0, 0]
+            with np.errstate(invalid="ignore", over="ignore"):
+                pair_scores = -np.sqrt(sq)
+            pair_scores[~np.isfinite(pair_scores)] = np.nan
+        else:  # iou
+            if queries.ndim != 2 or queries.shape[1] != 4:
+                return None
+            if not (np.isfinite(queries).all() and np.isfinite(gallery).all()):
+                return None  # `compute_iou`'s Python max/min treat NaN differently
+            a = queries[:, None, :]
+            b = gallery[None, :, :]
+            inter_w = np.maximum(
+                0,
+                np.minimum(a[..., 2], b[..., 2]) - np.maximum(a[..., 0], b[..., 0]) + 1,
+            )
+            inter_h = np.maximum(
+                0,
+                np.minimum(a[..., 3], b[..., 3]) - np.maximum(a[..., 1], b[..., 1]) + 1,
+            )
+            inter = inter_w * inter_h
+            area_a = (a[..., 2] - a[..., 0] + 1) * (a[..., 3] - a[..., 1] + 1)
+            area_b = (b[..., 2] - b[..., 0] + 1) * (b[..., 3] - b[..., 1] + 1)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                pair_scores = inter / (area_a + area_b - inter)
+
+        # Reduce each track over its own block of columns. Tracks with the same
+        # candidate count share one (F, T_n, n) gather and one reduction call.
+        starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+        for n in np.unique(counts):
+            if n == 0:
+                continue  # no candidate -> NaN, as in the per-pair loop
+            cols = np.flatnonzero(counts == n)
+            # C order matters: the gather alone comes back with the candidate axis
+            # outermost in memory, and numpy then sums it sequentially instead of
+            # with the pairwise summation a 1-D `nanmean` uses (last-bit changes).
+            block = np.ascontiguousarray(
+                pair_scores[:, starts[cols][:, None] + np.arange(n)]
+            )
+            if self.scoring_reduction == "mean":
+                reduced = np.nanmean(block, axis=2)
+            elif self.scoring_reduction == "max":
+                reduced = np.nanmax(block, axis=2)
+            else:  # robust_quantile
+                reduced = _nanquantile_last_axis(block, self.robust_best_instance)
+            scores[:, cols] = reduced
         return scores
 
     def _source_detections(
@@ -1191,6 +1415,11 @@ class FlowShiftTracker(Tracker):
     of_window_size: int = 21
     of_max_levels: int = 3
 
+    @property
+    def needs_image(self) -> bool:
+        """Optical flow reads the frame's pixels."""
+        return True
+
     def _compute_optical_flow(
         self, ref_pts: np.ndarray, ref_img: np.ndarray, new_img: np.ndarray
     ):
@@ -1375,6 +1604,101 @@ def _get_kalman_filter_cls():
     return KalmanFilter
 
 
+def _filter_update_params(kf) -> Optional[tuple]:
+    """The parameters `kf.filter_update` resolves on every call, resolved once.
+
+    `pykalman.KalmanFilter.filter_update` re-runs `_initialize_parameters` (argument
+    validation and array conversion of every matrix) on each call, which the
+    Kalman tracker makes several times per track per frame. A fitted filter's
+    parameters never change, so they are resolved here exactly as
+    `filter_update` resolves them with no per-call overrides, and
+    :func:`_filter_update` then runs the same predict / correct steps.
+
+    These are pykalman private helpers, so the result is checked before use: one
+    predict-only and one predict + correct step from the filter's initial state
+    must equal `kf.filter_update` on the same inputs bit for bit. Any exception or
+    difference (a pykalman release that changed the helpers) returns ``None``.
+    Runs once per fitted filter.
+
+    Returns:
+        ``(predict, correct, transition_matrix, transition_covariance,
+        transition_offset, observation_matrix, observation_covariance,
+        observation_offset)``, or ``None`` (the caller then uses
+        `kf.filter_update` itself).
+    """
+    try:
+        from pykalman.standard import _arg_or_default, _filter_correct, _filter_predict
+
+        (
+            transition_matrices,
+            transition_offsets,
+            transition_cov,
+            observation_matrices,
+            observation_offsets,
+            observation_cov,
+            initial_mean,
+            initial_cov,
+        ) = kf._initialize_parameters()
+        params = (
+            _filter_predict,
+            _filter_correct,
+            _arg_or_default(None, transition_matrices, 2, "transition_matrix"),
+            _arg_or_default(None, transition_cov, 2, "transition_covariance"),
+            _arg_or_default(None, transition_offsets, 1, "transition_offset"),
+            _arg_or_default(None, observation_matrices, 2, "observation_matrix"),
+            _arg_or_default(None, observation_cov, 2, "observation_covariance"),
+            _arg_or_default(None, observation_offsets, 1, "observation_offset"),
+        )
+        observation = np.ma.asarray(params[5].dot(initial_mean) + params[7] + 1.0)
+        for obs in (np.ma.masked, observation):
+            want = kf.filter_update(initial_mean, initial_cov, observation=obs)
+            got = _filter_update(kf, params, initial_mean, initial_cov, obs)
+            if len(got) != len(want) or not all(
+                _identical_arrays(g, w) for g, w in zip(got, want)
+            ):
+                return None
+    except Exception:  # pykalman changed its private helpers
+        return None
+    return params
+
+
+def _observations_after(history: list, frame_idx: int) -> list:
+    """The observations of a track's history recorded after ``frame_idx``.
+
+    The history only grows, in increasing frame order (see
+    `KalmanShiftTracker._ingest_observations`), so they are a suffix: walk back
+    from the end instead of scanning the whole (unbounded) history.
+    """
+    start = len(history)
+    while start > 0 and history[start - 1]["frame_idx"] > frame_idx:
+        start -= 1
+    return history[start:]
+
+
+def _identical_arrays(a, b) -> bool:
+    """Same dtype, shape and bytes."""
+    a, b = np.asarray(a), np.asarray(b)
+    return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
+
+
+def _filter_update(kf, params: Optional[tuple], mean, covariance, observation):
+    """`kf.filter_update(mean, covariance, observation)` with pre-resolved params.
+
+    Same operations, in the same order, as pykalman's `filter_update` (one
+    `_filter_predict`, one `_filter_correct`), so the result is bit-identical;
+    only the per-call parameter validation is skipped. `observation` is a masked
+    array or `np.ma.masked` (never None), as at every call site.
+    """
+    if params is None:
+        return kf.filter_update(mean, covariance, observation=observation)
+    predict, correct, tm, tc, to, om, oc, oo = params
+    predicted_mean, predicted_covariance = predict(tm, tc, to, mean, covariance)
+    _, mean, covariance = correct(
+        om, oc, oo, predicted_mean, predicted_covariance, np.ma.asarray(observation)
+    )
+    return mean, covariance
+
+
 @attrs.define
 class KalmanShiftTracker(Tracker):
     """Tracker that predicts candidate poses with per-track Kalman filters.
@@ -1472,6 +1796,9 @@ class KalmanShiftTracker(Tracker):
     # Frame index at which a track was last reset; (re)fit windows only use
     # observations strictly after this, so a refit never straddles an occlusion gap.
     _reset_frame: Dict[int, int] = attrs.field(init=False, factory=dict)
+    # Track id -> (filter, its resolved `filter_update` parameters); see
+    # `_filter_update_params`. Keyed on the filter object, so a refit re-resolves.
+    _filter_params: Dict[int, tuple] = attrs.field(init=False, factory=dict)
 
     def track(
         self,
@@ -1716,16 +2043,20 @@ class KalmanShiftTracker(Tracker):
         """
         history = self._obs_history.get(track_id, [])
         reset_frame = self._reset_frame.get(track_id, -1)
-        fresh = [h for h in history if h["frame_idx"] > reset_frame]
-        if not fresh:
+        # The history is in increasing frame order, so the fresh (post-reset)
+        # observations are a suffix and the window is the contiguous tail of it:
+        # walk back from the end rather than filtering the whole history.
+        start = len(history)
+        if not start or history[-1]["frame_idx"] <= reset_frame:
             return []
-        window = [fresh[-1]]
-        for h in reversed(fresh[:-1]):
-            if window[0]["frame_idx"] - h["frame_idx"] == 1:
-                window.insert(0, h)
-            else:
-                break
-        return window
+        start -= 1
+        while (
+            start > 0
+            and history[start - 1]["frame_idx"] > reset_frame
+            and history[start]["frame_idx"] - history[start - 1]["frame_idx"] == 1
+        ):
+            start -= 1
+        return history[start:]
 
     def _fit_track_filter(self, track_id: int) -> bool:
         """Fit a centroid Kalman filter for a track from a contiguous fresh window.
@@ -1851,6 +2182,14 @@ class KalmanShiftTracker(Tracker):
             if len(window) >= self.kf_init_frame_count:
                 self._fit_track_filter(track_id)
 
+    def _step_filter(self, track_id: int, kf, mean, covariance, observation):
+        """One `kf.filter_update` for a track's filter, parameters resolved once."""
+        cached = self._filter_params.get(track_id)
+        if cached is None or cached[0] is not kf:
+            cached = (kf, _filter_update_params(kf))
+            self._filter_params[track_id] = cached
+        return _filter_update(kf, cached[1], mean, covariance, observation)
+
     def _correct_filters(self) -> None:
         """Advance each matched filter with gated centroid observations.
 
@@ -1863,7 +2202,7 @@ class KalmanShiftTracker(Tracker):
         for track_id, kf in list(self._kalman_filters.items()):
             history = self._obs_history.get(track_id, [])
             last_corrected = self._last_corrected_frame.get(track_id, -1)
-            new_observations = [h for h in history if h["frame_idx"] > last_corrected]
+            new_observations = _observations_after(history, last_corrected)
             velocity_cap = self._velocity_cap(track_id)
             gate = self._gate_distance(track_id)
             for h in new_observations:
@@ -1875,13 +2214,13 @@ class KalmanShiftTracker(Tracker):
                     # Coast across missed frames so the single reappearance update
                     # does not absorb the whole gap displacement as velocity.
                     for _ in range(max(0, gap - 1)):
-                        mean, covariance = kf.filter_update(
-                            mean, covariance, observation=np.ma.masked
+                        mean, covariance = self._step_filter(
+                            track_id, kf, mean, covariance, np.ma.masked
                         )
                         mean = self._cap_velocity(mean, velocity_cap)
                     # Predict the observation frame to gate the measurement.
-                    pred_mean, pred_cov = kf.filter_update(
-                        mean, covariance, observation=np.ma.masked
+                    pred_mean, pred_cov = self._step_filter(
+                        track_id, kf, mean, covariance, np.ma.masked
                     )
                     pred_centroid = self._predicted_centroid(pred_mean)
                     obs_centroid = self._centroid(h["keypoints"])
@@ -1895,10 +2234,12 @@ class KalmanShiftTracker(Tracker):
                         # carry the predict-only state forward as a miss.
                         mean, covariance = pred_mean, pred_cov
                     else:
-                        mean, covariance = kf.filter_update(
+                        mean, covariance = self._step_filter(
+                            track_id,
+                            kf,
                             mean,
                             covariance,
-                            observation=self._obs_vector(h["keypoints"]),
+                            self._obs_vector(h["keypoints"]),
                         )
                 except Exception as e:  # pragma: no cover - numerical edge cases
                     logger.warning(
@@ -1930,6 +2271,7 @@ class KalmanShiftTracker(Tracker):
         ]
         for track_id in stale:
             self._kalman_filters.pop(track_id, None)
+            self._filter_params.pop(track_id, None)
             self._last_results.pop(track_id, None)
             self._last_frame_for_track.pop(track_id, None)
             self._last_corrected_frame.pop(track_id, None)
@@ -1973,8 +2315,8 @@ class KalmanShiftTracker(Tracker):
                 mean = prior["means"]
                 covariance = prior["covariances"]
                 for _ in range(steps):
-                    mean, covariance = kf.filter_update(
-                        mean, covariance, observation=np.ma.masked
+                    mean, covariance = self._step_filter(
+                        track_id, kf, mean, covariance, np.ma.masked
                     )
                     mean = self._cap_velocity(mean, velocity_cap)
             except Exception as e:  # pragma: no cover - numerical edge cases
@@ -2238,6 +2580,8 @@ def run_tracker(
             last_report = time()
 
             tracked_lfs = []
+            # Only optical flow reads pixels: decoding (and queueing) every frame
+            # for any other tracker is pure overhead.
             for lf in untracked_frames:
                 # prefer user instances over predicted instance
                 instances = []
@@ -2252,7 +2596,7 @@ def run_tracker(
                     tracker.track(
                         untracked_instances=instances_to_track,
                         frame_idx=lf.frame_idx,
-                        image=lf.image,
+                        image=lf.image if tracker.needs_image else None,
                     )
                 )
                 tracked_lfs.append(
