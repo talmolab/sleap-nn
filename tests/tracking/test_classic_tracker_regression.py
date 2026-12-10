@@ -1,0 +1,142 @@
+"""Seeded output regression for the classic tracker.
+
+Performance refactors of the trackers must not change a single track name or
+tracking score (see CLAUDE.md). This test tracks one small synthetic clip --
+random-walk poses with NaN nodes, shuffled detection order, missed detections,
+all-NaN detections, false positives and appearance vectors -- through every
+scoring / reduction / matching / candidate / motion-model path the classic tracker
+batches or shortcuts, and compares a hash of every frame's track names and
+tracking scores with the one recorded from the per-pair implementation.
+
+Scores enter the hash at 13 significant digits rather than as raw bits so a
+platform's libm (``exp`` in OKS) cannot fail it; track names enter exactly. The
+refactors themselves were checked bit for bit (``float.hex``) on the recording
+machine.
+"""
+
+import hashlib
+import warnings
+
+import numpy as np
+import pytest
+import sleap_io as sio
+
+from sleap_nn.tracking.tracker import Tracker
+
+N_ANIMALS = 4
+N_NODES = 12
+N_FRAMES = 80
+
+CONFIGS = {
+    "default": {},
+    "local_queues": {"candidates_method": "local_queues"},
+    "local_queues_max_tracks": {
+        "candidates_method": "local_queues",
+        "max_tracks": N_ANIMALS,
+    },
+    "centroids_euclidean": {
+        "features": "centroids",
+        "scoring_method": "euclidean_dist",
+    },
+    "keypoints_euclidean": {"scoring_method": "euclidean_dist"},
+    "bboxes_iou": {"features": "bboxes", "scoring_method": "iou"},
+    "robust_quantile": {
+        "scoring_reduction": "robust_quantile",
+        "robust_best_instance": 0.9,
+    },
+    "max": {"scoring_reduction": "max"},
+    "greedy": {"track_matching_method": "greedy"},
+    "window10_min_match": {
+        "window_size": 10,
+        "min_match_points": 8,
+        "min_new_track_points": 9,
+    },
+    "kalman": {"use_kalman": True, "tracking_target_instance_count": N_ANIMALS},
+    "kalman_local_queues": {
+        "use_kalman": True,
+        "candidates_method": "local_queues",
+        "tracking_target_instance_count": N_ANIMALS,
+    },
+    "appearance_blend": {"appearance_weight": 0.3},
+}
+
+# Recorded from the per-pair implementation (sleap-nn 0.4.0a4, 20ed2efe).
+EXPECTED = {
+    "default": "8aa929a718879068eed8c0c6eaca6239bf2841a7130582053817c1b433ea05dd",
+    "local_queues": "fe6ab92759c8abb503c8822368533497f21580e76a4bcf7fd08fcf9654e42789",
+    "local_queues_max_tracks": "273a50c668ad8d4df976e8db53e308130a6007f335fb48ae689d01d632d2f537",
+    "centroids_euclidean": "2087e76997e0b26d12c4c71b86a0623022ad1b2e425636791aa6ac5eb3fda133",
+    "keypoints_euclidean": "d252fdb88e3dc53ec1d868c256770aa64309e36a9776d15becd1d2c48093fad7",
+    "bboxes_iou": "69080bebe4c9fe642ffc77afd2c67c188094ea9d4d8e8a438f83aac94d35f4d7",
+    "robust_quantile": "e455822744715310b0a1cd6786f8cabdad87b703945d6eec43cd446f094053c1",
+    "max": "91d45b94a5aba740d4c6cae17ccb2787fa21d11988c12f5b2ba031473efc2b07",
+    "greedy": "98899551da2a4dcb74f93d86489fe27628c563f2c33ca55aa435de07083001a5",
+    "window10_min_match": "08886f9e4d076066777fa91ad888eed204dd365a3f44e27013de3e0a7a7687ef",
+    "kalman": "e5375834e4cbb45d370262a12e046960f1b51dfe51460c32de9dcf9f6dc3b6f4",
+    "kalman_local_queues": "49c99275726e3f11a704d3a6d2df5e851d3745179019d07d9a657c48eda6a3bf",
+    "appearance_blend": "b99bcdfa7b71aa53fc11ee2857004cf17d9ff99058fae73c4f4356a00407ce39",
+}
+
+
+def _make_frames(seed: int = 7):
+    """Per frame, the list of detections as `PredictedInstance`s."""
+    rng = np.random.default_rng(seed)
+    skeleton = sio.Skeleton([f"n{i}" for i in range(N_NODES)])
+    template = rng.normal(0, 15, size=(N_NODES, 2))
+    template[:, 0] *= 2.0
+    pos = rng.uniform(100, 500, size=(N_ANIMALS, 2))
+    vel = rng.normal(0, 3, size=(N_ANIMALS, 2))
+    identity = rng.normal(0, 1, size=(N_ANIMALS, 16))
+    frames = []
+    for frame_idx in range(N_FRAMES):
+        vel = np.clip(vel + rng.normal(0, 1.0, size=vel.shape), -9, 9)
+        pos = np.clip(pos + vel, 40, 560)
+        dets = []
+        for a in range(N_ANIMALS):
+            if rng.random() < 0.08:  # missed detection
+                continue
+            pts = template + pos[a] + rng.normal(0, 2.0, size=(N_NODES, 2))
+            pts[rng.random(N_NODES) < 0.1] = np.nan
+            if rng.random() < 0.03:  # detection with no valid node
+                pts[:] = np.nan
+            dets.append((pts, identity[a] + rng.normal(0, 0.3, size=16)))
+        if rng.random() < 0.05:  # false positive
+            pts = template + rng.uniform(40, 560, size=2)
+            dets.append((pts, rng.normal(0, 1, size=16)))
+        if frame_idx == 0 or rng.random() < 0.04:
+            # An extra detection with no valid node: it cannot spawn a track, so
+            # fixed-window queues carry a `None` track id from here on.
+            dets.append((np.full((N_NODES, 2), np.nan), rng.normal(0, 1, size=16)))
+        order = rng.permutation(len(dets))
+        insts = []
+        for i in order:
+            pts, vec = dets[i]
+            inst = sio.PredictedInstance.from_numpy(
+                pts, skeleton=skeleton, point_scores=np.ones(N_NODES), score=1.0
+            )
+            inst.identity_embedding = sio.Embedding(vector=vec.astype(np.float32))
+            insts.append(inst)
+        frames.append(insts)
+    return frames
+
+
+def _signature(config: str) -> str:
+    tracker = Tracker.from_config(**CONFIGS[config])
+    digest = hashlib.sha256()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for frame_idx, insts in enumerate(_make_frames()):
+            tracked = tracker.track(insts, frame_idx, image=None)
+            digest.update(f"{frame_idx}:{len(tracked)}|".encode())
+            for inst in insts:
+                name = inst.track.name if inst.track is not None else None
+                score = inst.tracking_score
+                score = "None" if score is None else f"{float(score):.12e}"
+                digest.update(f"{name},{score};".encode())
+    return digest.hexdigest()
+
+
+@pytest.mark.parametrize("config", list(CONFIGS))
+def test_classic_tracker_output_is_unchanged(config):
+    """Track names and scores match the per-pair implementation."""
+    assert _signature(config) == EXPECTED[config]
