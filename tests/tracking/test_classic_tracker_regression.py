@@ -192,9 +192,9 @@ def test_batched_scores_match_per_pair_loop(config, monkeypatch):
     tracker = Tracker.from_config(**CONFIGS[config])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        for frame_idx, insts in enumerate(_make_frames()):
+        for frame_idx, insts in enumerate(_make_frames()[:40]):  # per-pair is slow
             tracker.track(insts, frame_idx, image=None)
-    assert n_batched[0] > N_FRAMES // 2  # the batched path did the scoring
+    assert n_batched[0] > 20  # the batched path did most of the scoring
 
 
 def _same_bits(a, b) -> bool:
