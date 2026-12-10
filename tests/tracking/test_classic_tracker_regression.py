@@ -1,45 +1,59 @@
-"""Seeded output regression for the classic tracker.
+"""Output identity of the classic tracker's performance changes, checked in process.
 
 Performance refactors of the trackers must not change a single track name or
-tracking score (see CLAUDE.md). This test tracks one small synthetic clip --
+tracking score (see CLAUDE.md). These tests track one small synthetic clip --
 random-walk poses with NaN nodes, shuffled detection order, missed detections,
 all-NaN detections, false positives and appearance vectors -- through every
 scoring / reduction / matching / candidate / motion-model path the classic tracker
-batches or shortcuts, and compares a hash of every frame's track names and
-tracking scores with the one recorded from the per-pair implementation.
+batches or shortcuts, twice in the same process: once as shipped and once with
+the ORIGINAL code swapped in (frozen copies below of the sleap-nn 0.4.0a4
+implementation, 20ed2efe: per-pair scoring with `np.nanquantile`, `np.nanmedian`
+centroids, the O(E^2) greedy matcher, per-track fixed-window gathering, the
+original `update_tracks`, and for Kalman the public `KalmanFilter.filter_update`
+and full-history scans). Every track name and every score bit must agree, and
+every frame's score matrix must equal the original one bit for bit.
 
-Scores enter the hash at 12 significant digits rather than as raw bits, so a
-last-bit difference in a platform's libm (``exp`` in OKS) is unlikely to change
-it (a score within an ulp of a rounding boundary still could); track names enter
-exactly. Bit exactness is checked separately and platform-independently: the
-batched score matrix is compared bit for bit with the per-pair loop on the same
-clip, in process.
-
-The Kalman configs have no recorded hash: pykalman's EM fit and ``pinv`` run
-through BLAS / LAPACK, whose results depend on the machine's CPU kernels well
-past the 12th digit (CI runners disagree with each other). They are compared in
-process instead, bit for bit, with the original code path on the same machine.
+There are no recorded cross-platform hashes, on purpose. Tracking output itself
+depends on the platform: OKS scores go through the platform's ``exp`` (a 1-ulp
+change moves scores across any rounding a hash could use), greedy matching
+breaks exact cost ties (e.g. the forced matches of detections that cannot spawn
+a track, all at infinite cost) in the order of numpy's unstable ``argsort``,
+which numpy runs on CPU-specific sort kernels, and the Kalman EM fit runs
+through the machine's BLAS / LAPACK. Comparing the two code paths on the same
+machine is immune to all of that and still pins every bit. The comparisons run
+on the first ``N_COMPARE_FRAMES`` / ``N_MATRIX_FRAMES`` frames of the clip
+because the original per-pair code is slow.
 """
 
-import hashlib
+import functools
 import warnings
+from collections import defaultdict
 
 import numpy as np
 import pytest
 import sleap_io as sio
 
 import sleap_nn.tracking.tracker as tracker_module
+from sleap_nn.evaluation import compute_oks
+from sleap_nn.tracking.candidates.fixed_window import FixedWindowCandidates
 from sleap_nn.tracking.tracker import (
     KalmanShiftTracker,
     Tracker,
     _nanquantile_last_axis,
     run_tracker,
 )
-from sleap_nn.tracking.utils import get_centroid, greedy_matching
+from sleap_nn.tracking.utils import (
+    count_valid_points,
+    get_centroid,
+    greedy_matching,
+)
 
 N_ANIMALS = 4
 N_NODES = 12
 N_FRAMES = 80
+# The original per-pair code is slow: the in-process comparisons use a prefix.
+N_COMPARE_FRAMES = 48
+N_MATRIX_FRAMES = 24
 
 CONFIGS = {
     "default": {},
@@ -72,23 +86,6 @@ CONFIGS = {
         "tracking_target_instance_count": N_ANIMALS,
     },
     "appearance_blend": {"appearance_weight": 0.3},
-}
-
-# Recorded from the per-pair implementation (sleap-nn 0.4.0a4, origin/main 20ed2efe).
-# No Kalman configs: see the module docstring and
-# `test_kalman_output_matches_original_code_path`.
-EXPECTED = {
-    "default": "a265ba97673fea130f86af9be54c91d10c22693f2b2ccd35d4654026bdc60230",
-    "local_queues": "c0d10966171dfd4680cf5e6815b123019e9fc28668e41449abfc5a011c48d89b",
-    "local_queues_max_tracks": "118474980611aeb732d502ce86216f1c730b83c6aa07c805b3e7b4075ccf43ea",
-    "centroids_euclidean": "04c1f3fb1f9af1b972489bf3fa7c1eb74a8983ff7ebf4b0ec5179e1623c513b6",
-    "keypoints_euclidean": "3245d6f8f7ca579e448013c1221e9e40439e345fa34948f4f39b21696f4ae0de",
-    "bboxes_iou": "17cf8194a99a396529e9ddf538054c31b51c24ca3f746df474ac38b3c22d95cf",
-    "robust_quantile": "f8dc92ec6e7ced36311fc0aa1cc508d63d023aa1445efb0fb29910946795510d",
-    "max": "43c0d8cf8e1456c8724a29b76beeeb4da8bf8f8b36b15244d041fae1917ebbd5",
-    "greedy": "cecee07f94f942a60c4f9f60d37654a3a1d804ca8eb96a49a7fa2f09a789587a",
-    "window10_min_match": "f60c840b0559a03a8d55e72ebd529e4fcb9f59cfbf95b3ef8de70a4fb0bcc006",
-    "appearance_blend": "ea9514ad8457b17f25995f15f0ec3feef3db922cc83c9949a574d866ce52eb43",
 }
 
 
@@ -134,26 +131,187 @@ def _make_frames(seed: int = 7):
     return frames
 
 
-def _signature(config: str) -> str:
+# ---------------------------------------------------------------------------
+# The original implementation (sleap-nn 0.4.0a4, 20ed2efe), frozen. Arithmetic
+# and control flow are copied unchanged; only argument validation is trimmed.
+# ---------------------------------------------------------------------------
+
+
+def _original_get_centroid(pred_instance):
+    """`utils.get_centroid`."""
+    pts = pred_instance
+    if not isinstance(pred_instance, np.ndarray):
+        pts = pred_instance.numpy()
+    centroid = np.nanmedian(pts, axis=0)
+    return centroid
+
+
+def _original_greedy_matching(cost_matrix):
+    """`utils.greedy_matching`."""
+    rows, cols = np.unravel_index(np.argsort(cost_matrix, axis=None), cost_matrix.shape)
+    unassigned_edges = list(zip(rows, cols))
+    row_inds, col_inds = [], []
+    while len(unassigned_edges) > 0:
+        row_ind, col_ind = unassigned_edges.pop(0)
+        row_inds.append(row_ind)
+        col_inds.append(col_ind)
+        for i in range(len(unassigned_edges) - 1, -1, -1):
+            if unassigned_edges[i][0] == row_ind or unassigned_edges[i][1] == col_ind:
+                del unassigned_edges[i]
+    return row_inds, col_inds
+
+
+def _original_update_candidates(self, candidates_list, image):
+    """`Tracker.update_candidates`."""
+    candidates_feature_dict = defaultdict(list)
+    for track_id in self.candidate.current_tracks:
+        candidates_feature_dict[track_id].extend(
+            self.candidate.get_features_from_track_id(track_id, candidates_list)
+        )
+    return candidates_feature_dict
+
+
+def _original_get_scores(self, current_instances, candidates_feature_dict):
+    """`Tracker.get_scores`."""
+    scoring_method = self._scoring_functions[self.scoring_method]
+    if self.scoring_method == "oks":
+        scoring_method = functools.partial(compute_oks, stddev=self.oks_stddev)
+    scoring_reduction = self._scoring_reduction_methods[self.scoring_reduction]
+    if self.scoring_reduction == "robust_quantile":
+        scoring_reduction = functools.partial(
+            np.nanquantile, q=self.robust_best_instance
+        )
+    if self.features == "embeddings" and self.scoring_method == "cosine_sim":
+        return self._appearance_scores(
+            current_instances, candidates_feature_dict, scoring_reduction
+        )
+    if self.is_local_queue:
+        current_instances_features = [x.feature for x in current_instances]
+    else:
+        current_instances_features = [x for x in current_instances.features]
+    scores = np.zeros(
+        (len(current_instances_features), len(self.candidate.current_tracks))
+    )
+    for f_idx, f in enumerate(current_instances_features):
+        for t_idx, track_id in enumerate(self.candidate.current_tracks):
+            scores_trackid = [
+                scoring_method(f, x.feature)
+                for x in candidates_feature_dict[track_id]
+                if count_valid_points(x.src_predicted_instance) > self.min_match_points
+            ]
+            score_trackid = (
+                np.nan if not scores_trackid else scoring_reduction(scores_trackid)
+            )
+            scores[f_idx][t_idx] = score_trackid
+    if self.appearance_weight > 0.0:
+        scores = self._blend_appearance(
+            scores, current_instances, candidates_feature_dict, scoring_reduction
+        )
+    return scores
+
+
+def _original_update_tracks(
+    self, current_instances, row_inds, col_inds, tracking_scores
+):
+    """`FixedWindowCandidates.update_tracks`."""
+    add_to_queue = True
+    if row_inds is not None and col_inds is not None:
+        for idx, (row, col) in enumerate(zip(row_inds, col_inds)):
+            current_instances.track_ids[row] = self.current_tracks[col]
+            current_instances.tracking_scores[row] = tracking_scores[idx]
+        self.tracker_queue.append(current_instances)
+        add_to_queue = False
+        new_current_instances_inds = [
+            x for x in range(len(current_instances.features)) if x not in row_inds
+        ]
+        if new_current_instances_inds:
+            current_instances = self.add_new_tracks(
+                current_instances, add_to_queue=add_to_queue
+            )
+    return current_instances
+
+
+def _original_contiguous_fresh_window(self, track_id):
+    """`KalmanShiftTracker._contiguous_fresh_window`."""
+    history = self._obs_history.get(track_id, [])
+    reset_frame = self._reset_frame.get(track_id, -1)
+    fresh = [h for h in history if h["frame_idx"] > reset_frame]
+    if not fresh:
+        return []
+    window = [fresh[-1]]
+    for h in reversed(fresh[:-1]):
+        if window[0]["frame_idx"] - h["frame_idx"] == 1:
+            window.insert(0, h)
+        else:
+            break
+    return window
+
+
+def _original_observations_after(history, frame_idx):
+    """The new-observation scan inlined in `KalmanShiftTracker._correct_filters`."""
+    return [h for h in history if h["frame_idx"] > frame_idx]
+
+
+def _use_original_code(m) -> None:
+    """Swap the original implementation in (``m``: a monkeypatch context).
+
+    The Kalman step goes through the public `filter_update` because the fast
+    step's parameters resolve to ``None``. `_feature_methods` and
+    `_track_matching_methods` are attrs defaults, one dict shared by every
+    tracker, so patching their entries reaches the trackers built afterwards.
+    """
+    fields = {f.name: f for f in Tracker.__attrs_attrs__}
+    m.setitem(fields["_feature_methods"].default, "centroids", _original_get_centroid)
+    m.setitem(
+        fields["_track_matching_methods"].default, "greedy", _original_greedy_matching
+    )
+    m.setattr(Tracker, "update_candidates", _original_update_candidates)
+    m.setattr(Tracker, "get_scores", _original_get_scores)
+    m.setattr(FixedWindowCandidates, "update_tracks", _original_update_tracks)
+    m.setattr(tracker_module, "_filter_update_params", lambda kf: None)
+    m.setattr(tracker_module, "_observations_after", _original_observations_after)
+    m.setattr(
+        KalmanShiftTracker,
+        "_contiguous_fresh_window",
+        _original_contiguous_fresh_window,
+    )
+
+
+def _exact_run(config: str, n_frames: int = 30, trackers: list = None) -> list:
+    """Every frame's track names and exact scores (``float.hex``)."""
     tracker = Tracker.from_config(**CONFIGS[config])
-    digest = hashlib.sha256()
+    if trackers is not None:
+        trackers.append(tracker)
+    out = []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        for frame_idx, insts in enumerate(_make_frames()):
+        for frame_idx, insts in enumerate(_make_frames()[:n_frames]):
             tracked = tracker.track(insts, frame_idx, image=None)
-            digest.update(f"{frame_idx}:{len(tracked)}|".encode())
+            out.append(len(tracked))
             for inst in insts:
-                name = inst.track.name if inst.track is not None else None
                 score = inst.tracking_score
-                score = "None" if score is None else f"{float(score):.11e}"
-                digest.update(f"{name},{score};".encode())
-    return digest.hexdigest()
+                out.append(
+                    (
+                        inst.track.name if inst.track is not None else None,
+                        None if score is None else float(score).hex(),
+                    )
+                )
+    return out
 
 
-@pytest.mark.parametrize("config", list(EXPECTED))
-def test_classic_tracker_output_is_unchanged(config):
-    """Track names and scores match the per-pair implementation."""
-    assert _signature(config) == EXPECTED[config]
+@pytest.mark.parametrize("config", list(CONFIGS))
+def test_output_matches_original_code(config, monkeypatch):
+    """Every track name and score bit equals the original implementation's."""
+    original_trackers = []
+    with monkeypatch.context() as m:
+        _use_original_code(m)
+        want = _exact_run(config, n_frames=N_COMPARE_FRAMES, trackers=original_trackers)
+    trackers = []
+    assert _exact_run(config, n_frames=N_COMPARE_FRAMES, trackers=trackers) == want
+    if CONFIGS[config].get("use_kalman"):
+        for tracker, fast in ((original_trackers[0], False), (trackers[0], True)):
+            params = [cached[1] for cached in tracker._filter_params.values()]
+            assert params and all((p is not None) == fast for p in params)
 
 
 @pytest.mark.parametrize(
@@ -171,11 +329,12 @@ def test_classic_tracker_output_is_unchanged(config):
         "appearance_blend",
     ],
 )
-def test_batched_scores_match_per_pair_loop(config, monkeypatch):
-    """Every frame's batched score matrix equals the per-pair loop's, bit for bit.
+def test_score_matrices_match_original_code(config, monkeypatch):
+    """Every frame's score matrix equals the original `get_scores`, bit for bit.
 
-    NaN cells only need to agree on position: a NaN score becomes an infinite
-    cost whatever its payload bits.
+    Stricter than the output check: cells that do not decide an assignment count
+    too. NaN cells only need to agree on position: a NaN score becomes an
+    infinite cost whatever its payload bits.
     """
     get_scores = Tracker.get_scores
     batched = Tracker._batched_scores
@@ -188,11 +347,7 @@ def test_batched_scores_match_per_pair_loop(config, monkeypatch):
 
     def checked_get_scores(self, current_instances, candidates_feature_dict):
         fast = get_scores(self, current_instances, candidates_feature_dict)
-        monkeypatch.setattr(Tracker, "_batched_scores", lambda *a, **k: None)
-        try:
-            slow = get_scores(self, current_instances, candidates_feature_dict)
-        finally:
-            monkeypatch.setattr(Tracker, "_batched_scores", recording_batched)
+        slow = _original_get_scores(self, current_instances, candidates_feature_dict)
         assert fast.shape == slow.shape
         assert np.array_equal(np.isnan(fast), np.isnan(slow))
         finite = ~np.isnan(fast)
@@ -204,30 +359,9 @@ def test_batched_scores_match_per_pair_loop(config, monkeypatch):
     tracker = Tracker.from_config(**CONFIGS[config])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        for frame_idx, insts in enumerate(_make_frames()[:40]):  # per-pair is slow
+        for frame_idx, insts in enumerate(_make_frames()[:N_MATRIX_FRAMES]):
             tracker.track(insts, frame_idx, image=None)
-    assert n_batched[0] > 20  # the batched path did most of the scoring
-
-
-def _exact_run(config: str, n_frames: int = 30, trackers: list = None) -> list:
-    """Every frame's track names and exact scores (``float.hex``)."""
-    tracker = Tracker.from_config(**CONFIGS[config])
-    if trackers is not None:
-        trackers.append(tracker)
-    out = []
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        for frame_idx, insts in enumerate(_make_frames()[:n_frames]):
-            tracker.track(insts, frame_idx, image=None)
-            for inst in insts:
-                score = inst.tracking_score
-                out.append(
-                    (
-                        inst.track.name if inst.track is not None else None,
-                        None if score is None else float(score).hex(),
-                    )
-                )
-    return out
+    assert n_batched[0] > N_MATRIX_FRAMES // 2  # the batched path did most of it
 
 
 @pytest.mark.parametrize("config", ["default", "bboxes_iou"])
@@ -394,64 +528,15 @@ def test_kalman_fast_step_checks_itself_against_pykalman(failure, monkeypatch):
         return mean + 1e-9, covariance
 
     trackers = []
-    want = _exact_run("kalman", trackers=trackers)
+    want = _exact_run("kalman", n_frames=20, trackers=trackers)
     params = [cached[1] for cached in trackers[0]._filter_params.values()]
     assert params and all(p is not None for p in params)  # the fast path ran
 
     monkeypatch.setattr(tracker_module, "_filter_update", broken_step)
     trackers = []
-    assert _exact_run("kalman", trackers=trackers) == want
+    assert _exact_run("kalman", n_frames=20, trackers=trackers) == want
     params = [cached[1] for cached in trackers[0]._filter_params.values()]
     assert params and all(p is None for p in params)
-
-
-def _contiguous_fresh_window_reference(self, track_id):
-    """The original `_contiguous_fresh_window` (filters the whole history)."""
-    history = self._obs_history.get(track_id, [])
-    reset_frame = self._reset_frame.get(track_id, -1)
-    fresh = [h for h in history if h["frame_idx"] > reset_frame]
-    if not fresh:
-        return []
-    window = [fresh[-1]]
-    for h in reversed(fresh[:-1]):
-        if window[0]["frame_idx"] - h["frame_idx"] == 1:
-            window.insert(0, h)
-        else:
-            break
-    return window
-
-
-@pytest.mark.parametrize("config", ["kalman", "kalman_local_queues"])
-def test_kalman_output_matches_original_code_path(config, monkeypatch):
-    """Kalman tracking equals the original code path bit for bit, on this machine.
-
-    The original path: the public `KalmanFilter.filter_update` on every step,
-    full-history scans for new observations and the fit window, and per-pair
-    scoring. Both runs share this machine's BLAS, so this holds on any platform
-    (a recorded hash does not; see the module docstring).
-    """
-    with monkeypatch.context() as m:
-        m.setattr(tracker_module, "_filter_update_params", lambda kf: None)
-        m.setattr(
-            tracker_module,
-            "_observations_after",
-            lambda history, frame_idx: [
-                h for h in history if h["frame_idx"] > frame_idx
-            ],
-        )
-        m.setattr(
-            KalmanShiftTracker,
-            "_contiguous_fresh_window",
-            _contiguous_fresh_window_reference,
-        )
-        m.setattr(tracker_module, "_BATCHED_SCORES_MAX_ELEMENTS", 0)
-        original = []
-        want = _exact_run(config, n_frames=N_FRAMES, trackers=original)
-    fast = []
-    assert _exact_run(config, n_frames=N_FRAMES, trackers=fast) == want
-    for tracker, used_fast_step in ((original[0], False), (fast[0], True)):
-        params = [cached[1] for cached in tracker._filter_params.values()]
-        assert params and all((p is not None) == used_fast_step for p in params)
 
 
 def test_contiguous_fresh_window_matches_full_scan():
@@ -465,21 +550,8 @@ def test_contiguous_fresh_window_matches_full_scan():
         tracker._obs_history[0] = history
         tracker._reset_frame[0] = reset
 
-        want = _contiguous_fresh_window_reference(tracker, 0)
+        want = _original_contiguous_fresh_window(tracker, 0)
         assert tracker._contiguous_fresh_window(0) == want
-
-
-def _greedy_matching_reference(cost_matrix):
-    """The original O(E^2) greedy matcher (pop the cheapest edge, drop conflicts)."""
-    rows, cols = np.unravel_index(np.argsort(cost_matrix, axis=None), cost_matrix.shape)
-    edges = list(zip(rows, cols))
-    row_inds, col_inds = [], []
-    while edges:
-        row, col = edges.pop(0)
-        row_inds.append(row)
-        col_inds.append(col)
-        edges = [e for e in edges if e[0] != row and e[1] != col]
-    return row_inds, col_inds
 
 
 def test_greedy_matching_matches_reference():
@@ -491,7 +563,7 @@ def test_greedy_matching_matches_reference():
             cost = np.round(cost)  # ties
         cost[rng.random(cost.shape) < 0.2] = np.inf
         got = greedy_matching(cost)
-        want = _greedy_matching_reference(cost)
+        want = _original_greedy_matching(cost)
         assert [list(map(int, x)) for x in got] == [list(map(int, x)) for x in want]
 
 
