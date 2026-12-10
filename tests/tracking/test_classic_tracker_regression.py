@@ -22,7 +22,8 @@ import numpy as np
 import pytest
 import sleap_io as sio
 
-from sleap_nn.tracking.tracker import Tracker
+from sleap_nn.tracking.tracker import Tracker, _nanquantile_last_axis
+from sleap_nn.tracking.utils import get_centroid
 
 N_ANIMALS = 4
 N_NODES = 12
@@ -194,3 +195,57 @@ def test_batched_scores_match_per_pair_loop(config, monkeypatch):
         for frame_idx, insts in enumerate(_make_frames()):
             tracker.track(insts, frame_idx, image=None)
     assert n_batched[0] > N_FRAMES // 2  # the batched path did the scoring
+
+
+def _same_bits(a, b) -> bool:
+    """Equal shapes and dtypes, NaN in the same cells, identical bits elsewhere."""
+    a, b = np.asarray(a), np.asarray(b)
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    nan = np.isnan(a)
+    return np.array_equal(nan, np.isnan(b)) and a[~nan].tobytes() == b[~nan].tobytes()
+
+
+def test_get_centroid_matches_nanmedian():
+    """`get_centroid` equals `np.nanmedian(points, axis=0)` bit for bit."""
+    rng = np.random.default_rng(0)
+    for _ in range(500):
+        n = int(rng.integers(1, 30))
+        pts = rng.normal(0, 10 ** rng.uniform(-2, 3), (n, 2)) + rng.uniform(0, 900)
+        if rng.random() < 0.3:
+            pts = np.round(pts)  # ties
+        kind = rng.random()
+        if kind < 0.4:
+            pts[rng.random(n) < rng.random()] = np.nan  # missing nodes
+        elif kind < 0.6:
+            pts[rng.random((n, 2)) < 0.3] = np.nan  # a missing coordinate
+        elif kind < 0.65:
+            pts[:] = np.nan
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            assert _same_bits(get_centroid(pts), np.nanmedian(pts, axis=0))
+
+
+def test_nanquantile_last_axis_matches_numpy():
+    """The vectorized quantile equals `np.nanquantile` of each row bit for bit."""
+    rng = np.random.default_rng(0)
+    for _ in range(300):
+        shape = (int(rng.integers(1, 4)), int(rng.integers(1, 4)))
+        width = int(rng.integers(1, 15))
+        q = float(rng.choice([0.0, 0.1, 0.5, 0.9, 0.95, 1.0, rng.random()]))
+        # One sign per row: scores of one metric carry one sign of zero (a row
+        # mixing +0.0 and -0.0 may return the other zero; see the docstring).
+        sign = rng.choice([-1.0, 1.0], size=shape + (1,))
+        values = sign * np.abs(
+            rng.normal(0, 10 ** rng.uniform(-3, 3), shape + (width,))
+        )
+        if rng.random() < 0.3:
+            values = np.round(values, 1)  # ties, and rows of -0.0
+        values[rng.random(values.shape) < rng.random()] = np.nan
+        got = _nanquantile_last_axis(values, q)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            want = np.array(
+                [np.nanquantile(list(row), q) for row in values.reshape(-1, width)]
+            ).reshape(shape)
+        assert _same_bits(got, want)

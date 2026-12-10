@@ -1,5 +1,6 @@
 """Helper functions for Tracker module."""
 
+import functools
 import math
 from typing import List, Tuple, Union, Optional
 from scipy.optimize import linear_sum_assignment
@@ -57,7 +58,19 @@ def get_centroid(pred_instance: Union[sio.PredictedInstance, np.ndarray]):
     pts = pred_instance
     if not isinstance(pred_instance, np.ndarray):
         pts = pred_instance.numpy()
-    centroid = np.nanmedian(pts, axis=0)
+    if pts.ndim != 2 or pts.dtype != np.float64:
+        return np.nanmedian(pts, axis=0)
+    # Same values as `np.nanmedian(pts, axis=0)`, bit for bit, without its masked-
+    # array path for small inputs (~0.25 ms per instance): the plain median when
+    # nothing is missing, else the median of each column's non-NaN values (NaN for
+    # a column with none, where `np.nanmedian` also returns NaN, with a warning).
+    missing = np.isnan(pts)
+    if not missing.any():
+        return np.median(pts, axis=0)
+    centroid = np.empty(pts.shape[1])
+    for j in range(pts.shape[1]):
+        column = pts[~missing[:, j], j]
+        centroid[j] = np.median(column) if column.size else np.nan
     return centroid
 
 
@@ -84,7 +97,19 @@ def is_segmentation_mask(obj) -> bool:
     same code paths as ``sio.PredictedInstance``; this is the single predicate
     used to dispatch the pose-vs-mask differences (no ``.numpy()`` keypoints).
     """
-    return isinstance(obj, (sio.PredictedSegmentationMask, sio.SegmentationMask))
+    return isinstance(obj, _segmentation_mask_types())
+
+
+@functools.lru_cache(maxsize=None)
+def _segmentation_mask_types() -> tuple:
+    """The sleap-io mask classes, resolved once.
+
+    sleap-io exposes them through a lazy loader that runs ``importlib`` on every
+    attribute access; ``is_segmentation_mask`` is called per detection and per
+    candidate, so the lookup is cached on first use (not at import time, which
+    would load the classes eagerly for every importer of this module).
+    """
+    return (sio.PredictedSegmentationMask, sio.SegmentationMask)
 
 
 class MaskFeature:
