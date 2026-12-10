@@ -258,7 +258,8 @@ def _assignment_result(
     cols = np.asarray(cols, dtype=np.int64)
     order = np.argsort(rows, kind="stable")
     matches = np.stack([rows[order], cols[order]], axis=1).reshape(-1, 2)
-    # Boolean masks: the sorted complement, as `np.setdiff1d` gave, faster.
+    # The complements of `rows` / `cols` in increasing order (`flatnonzero` of
+    # a mask is sorted).
     free_rows = np.ones(n, dtype=bool)
     free_rows[rows] = False
     free_cols = np.ones(m, dtype=bool)

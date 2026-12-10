@@ -331,11 +331,10 @@ class _KalmanBase:
         Returns:
             The corrected ``(mean, cov)``.
         """
-        # Runs once per matched track per frame, so it avoids numpy's per-call
-        # overhead where that changes no bit: the measurement is computed on
-        # Python floats (the same IEEE operations as `z_from_xyxy`), and the
-        # gain is solved with the LAPACK calls of `_solve_spd` without its
-        # second symmetrization (see below).
+        # The measurement is computed on Python floats: the same IEEE double
+        # operations as `z_from_xyxy`, so the same values. The gain is solved
+        # with the LAPACK calls of `_solve_spd` (see below for why its second
+        # symmetrization is not needed).
         mean = np.asarray(mean, dtype=np.float64).reshape(self.ndim)
         # A C-contiguous copy, so the matrix products below see the same memory
         # layout (and BLAS path) whatever array the caller passes.
