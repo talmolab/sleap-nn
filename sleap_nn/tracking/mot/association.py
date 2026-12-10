@@ -7,6 +7,7 @@ function accepts empty inputs and returns correctly shaped ``(n, 0)`` /
 ``(0, m)`` results.
 """
 
+import math
 from typing import Optional, Tuple
 
 import numpy as np
@@ -248,13 +249,23 @@ def fuse_score(sim: np.ndarray, det_scores: np.ndarray) -> np.ndarray:
 def _assignment_result(
     rows: np.ndarray, cols: np.ndarray, n: int, m: int
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Pack kept ``(row, col)`` pairs as ``(matches, unmatched_rows, unmatched_cols)``."""
+    """Pack kept ``(row, col)`` pairs as ``(matches, unmatched_rows, unmatched_cols)``.
+
+    ``rows`` / ``cols`` are indices into ``range(n)`` / ``range(m)`` (solver
+    output); the unmatched ones come back in increasing order.
+    """
     rows = np.asarray(rows, dtype=np.int64)
     cols = np.asarray(cols, dtype=np.int64)
     order = np.argsort(rows, kind="stable")
     matches = np.stack([rows[order], cols[order]], axis=1).reshape(-1, 2)
-    unmatched_rows = np.setdiff1d(np.arange(n, dtype=np.int64), rows)
-    unmatched_cols = np.setdiff1d(np.arange(m, dtype=np.int64), cols)
+    # The complements of `rows` / `cols` in increasing order (`flatnonzero` of
+    # a mask is sorted).
+    free_rows = np.ones(n, dtype=bool)
+    free_rows[rows] = False
+    free_cols = np.ones(m, dtype=bool)
+    free_cols[cols] = False
+    unmatched_rows = np.flatnonzero(free_rows).astype(np.int64, copy=False)
+    unmatched_cols = np.flatnonzero(free_cols).astype(np.int64, copy=False)
     return matches, unmatched_rows, unmatched_cols
 
 
@@ -398,6 +409,17 @@ def speed_direction(prev_xyxy: np.ndarray, cur_xyxy: np.ndarray) -> np.ndarray:
         or non-finite boxes.
     """
     single = np.ndim(prev_xyxy) == 1 and np.ndim(cur_xyxy) == 1
+    if single:
+        # One pair (OC-SORT calls this per match): the same operations on
+        # Python floats, which round exactly as the float64 array path.
+        p0, p1, p2, p3 = _as_boxes(prev_xyxy)[0].tolist()
+        c0, c1, c2, c3 = _as_boxes(cur_xyxy)[0].tolist()
+        dy = 0.5 * (c1 + c3) - 0.5 * (p1 + p3)
+        dx = 0.5 * (c0 + c2) - 0.5 * (p0 + p2)
+        norm = float(np.hypot(dy, dx))  # numpy's hypot, as `_unit_directions`
+        if math.isfinite(norm) and norm > 0:
+            return np.array([dy / norm, dx / norm])
+        return np.zeros(2)
     prev = _as_boxes(prev_xyxy)
     cur = _as_boxes(cur_xyxy)
     dy = 0.5 * (cur[:, 1] + cur[:, 3]) - 0.5 * (prev[:, 1] + prev[:, 3])

@@ -547,3 +547,66 @@ def test_oru_replay_with_nsa_confidence(kind):
     mean, cov = oru_replay(kf, frozen_mean, frozen_cov, last_obs, new_obs, 5, conf=1.0)
     assert np.all(np.isfinite(mean))
     _assert_finite_psd(cov)
+
+
+def _reference_update(kf, mean, cov, xyxy, conf=None):
+    """`update` as it was before its perf rewrite (generic numpy path)."""
+    from sleap_nn.tracking.mot.kalman import _solve_spd, _symmetrize
+
+    mean = np.array(mean, dtype=np.float64, copy=True).reshape(kf.ndim)
+    cov = np.array(cov, dtype=np.float64, copy=True).reshape(kf.ndim, kf.ndim)
+    z = kf.z_from_xyxy(np.asarray(xyxy, dtype=np.float64).reshape(4))
+    if not np.all(np.isfinite(z)):
+        return mean, cov
+    k = kf.ndim_z
+    r = kf._measurement_noise(mean, conf)
+    s = _symmetrize(cov[:k, :k] + np.diag(r))
+    gain = _solve_spd(s, cov[:k, :]).T
+    new_mean = mean + gain @ (z - mean[:k])
+    i_kh = np.eye(kf.ndim)
+    i_kh[:, :k] -= gain
+    new_cov = _symmetrize(i_kh @ cov @ i_kh.T + (gain * r) @ gain.T)
+    if not (np.all(np.isfinite(new_mean)) and np.all(np.isfinite(new_cov))):
+        return mean, cov
+    return new_mean, new_cov
+
+
+@pytest.mark.parametrize("nsa", [False, True])
+@pytest.mark.parametrize("kind", KINDS)
+def test_update_is_bit_identical_to_reference(kind, nsa):
+    """The lean `update` equals the generic numpy algorithm bit for bit.
+
+    Covers tracked states (predict/update chains, also through a strided view
+    of a stacked prediction), sub-pixel boxes (clamped sides), NSA confidences,
+    a non-finite box and a non-positive-definite innovation covariance.
+    """
+    rng = np.random.default_rng(0)
+    kf = make_kalman_filter(kind, nsa=nsa)
+    for trial in range(40):
+        box = np.r_[rng.uniform(0, 500, 2), 0.0, 0.0]
+        box[2:] = box[:2] + rng.uniform(0.2, 120, 2) * (rng.random(2) > 0.1)
+        mean, cov = kf.initiate(box)
+        for step in range(int(rng.integers(1, 12))):
+            means, covs = kf.multi_predict(np.stack([mean, mean]), np.stack([cov, cov]))
+            mean, cov = means[1], covs[1]  # a view into the stacked prediction
+            obs = box + rng.normal(0, 4, 4) + 3.0 * step
+            if trial % 7 == 3:
+                obs[2:] = obs[:2] + rng.uniform(0, 0.9, 2)  # sub-pixel box
+            conf = float(rng.uniform(0, 1.2)) if trial % 2 else None
+            got = kf.update(mean, cov, obs, conf=conf)
+            want = _reference_update(kf, mean, cov, obs, conf=conf)
+            assert got[0].tobytes() == want[0].tobytes()
+            assert got[1].tobytes() == want[1].tobytes()
+            mean, cov = got
+    mean, cov = kf.initiate(BOX)
+    for bad_box in ([np.nan, 0, 10, 10], [0, 0, np.inf, 10]):
+        got = kf.update(mean, cov, np.array(bad_box))
+        assert got[0].tobytes() == mean.tobytes() and got[0] is not mean
+        assert got[1].tobytes() == cov.tobytes() and got[1] is not cov
+    # Not positive definite: both take `_solve_spd`'s jitter retries.
+    bad_cov = cov.copy()
+    bad_cov[0, 0] = bad_cov[1, 1] = -1e6
+    got = kf.update(mean, bad_cov, BOX)
+    want = _reference_update(kf, mean, bad_cov, BOX)
+    assert got[0].tobytes() == want[0].tobytes()
+    assert got[1].tobytes() == want[1].tobytes()

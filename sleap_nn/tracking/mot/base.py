@@ -144,6 +144,19 @@ def _has_any_vector(obj: Any) -> bool:
         return True
 
 
+def _read_only(dets: FrameDetections) -> FrameDetections:
+    """``dets`` with every array marked read-only (in place, returned).
+
+    The flag is per array object: it makes an in-place write into the array
+    raise; arrays computed from it (arithmetic, fancy indexing) stay writable.
+    """
+    for field in attrs.fields(type(dets)):
+        value = getattr(dets, field.name)
+        if isinstance(value, np.ndarray):
+            value.flags.writeable = False
+    return dets
+
+
 def _set_label(obj: Any, track: Optional[sio.Track], score: float) -> None:
     """Write ``.track`` / ``.tracking_score`` onto a detection (never raises)."""
     try:
@@ -312,6 +325,9 @@ class BaseMOTTracker:
         # Every processed frame's objects, for identity linking in `finalize`
         # (kept only when linking runs).
         self._seen_frames: List[Tuple[int, list]] = []
+        # With linking: prepare()'s extraction of each frame, kept for the
+        # linker (see `_keep_for_linking`).
+        self._link_dets: Dict[int, FrameDetections] = {}
         self._n_frames_seen = 0
         self._finalized = False
         self.resolved: Dict[str, Any] = {}
@@ -407,15 +423,26 @@ class BaseMOTTracker:
         # it. Scores are normalized exactly once (`_extract` does it for the
         # re-extracted frames).
         body = self._body_size()
+        link_dets: Dict[int, FrameDetections] = {}
         for i, dets in enumerate(extracted):
             if self._has_degenerate(dets):
                 extracted[i] = self._extract(
                     dets.sources, dets.frame_idx, pseudo_box_size=body
                 )
             else:
+                if p.link and self._keep_for_linking(dets):
+                    # The linker reuses this extraction, so it must still equal
+                    # a fresh one in `finalize()`. A shallow copy shares every
+                    # array with the cache entry the tracker reads; the two
+                    # calls below only REASSIGN `boxes` / `scores` on that
+                    # entry. Nothing may write into a shared array between
+                    # here and `finalize()`: `_read_only` makes such a write
+                    # raise instead of silently changing the linking.
+                    link_dets[dets.frame_idx] = _read_only(attrs.evolve(dets))
                 widen_boxes(extracted[i], MIN_BOX_FRACTION * body)
                 normalize_scores(extracted[i], self._score_normalizer)
         self._cache = {dets.frame_idx: dets for dets in extracted}
+        self._link_dets = link_dets
 
         # Time base: the calibration's (it resolved `p.time_base` with the same
         # rule), and its stride in the frames time base.
@@ -655,6 +682,12 @@ class BaseMOTTracker:
                 )
             )
         if p.link:
+            given = None
+            if self._link_dets:
+                given = [
+                    self._linking_detections(f, objs) for f, objs in self._seen_frames
+                ]
+            self._link_dets = {}
             result = link_tracklets(
                 self._seen_frames,
                 carrier=self.carrier,
@@ -670,6 +703,7 @@ class BaseMOTTracker:
                 time_base=p.time_base,
                 body_size=p.body_size,
                 track_objects=self._track_objects,
+                _detections=given,
             )
             self.resolved["linking"] = result.as_dict()
         self._refresh_resolved()
@@ -1405,6 +1439,36 @@ class BaseMOTTracker:
             wh = raw[:, 2:] - raw[:, :2]
         keep = np.isfinite(wh).all(axis=1) & (wh >= 1.0).all(axis=1)
         self._diagonals.extend(np.hypot(wh[keep, 0], wh[keep, 1]).tolist())
+
+    def _keep_for_linking(self, dets: FrameDetections) -> bool:
+        """Whether ``prepare()``'s first-pass extraction of a frame equals the linker's.
+
+        The linker (:func:`~sleap_nn.tracking.mot.linking.link_tracklets`)
+        extracts every frame with the tracker's carrier, padding and score mode,
+        the body-size pseudo box and no ``min_box_size`` or ``embedding_dim``.
+        The first pass differs only on frames with a degenerate detection (no
+        pseudo box; the caller keeps those out) and in the vectors: it drops
+        vectors of another dimension than the video's, which the linker keeps
+        when they are the frame's first. So a frame is kept only when every
+        object holding a vector got it.
+        """
+        return not any(
+            _has_any_vector(dets.sources[j])
+            for j in np.flatnonzero(~dets.has_embedding)
+        )
+
+    def _linking_detections(
+        self, frame_idx: int, objs: list
+    ) -> Optional[FrameDetections]:
+        """The kept ``prepare()`` extraction of a tracked frame, if it is of ``objs``."""
+        kept = self._link_dets.get(frame_idx)
+        if (
+            kept is not None
+            and len(kept.sources) == len(objs)
+            and all(a is b for a, b in zip(kept.sources, objs))
+        ):
+            return kept
+        return None
 
     def _has_degenerate(self, dets: FrameDetections) -> bool:
         """Whether any valid detection got a fallback (degenerate) box."""

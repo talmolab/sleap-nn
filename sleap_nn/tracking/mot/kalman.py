@@ -24,6 +24,7 @@ identical to the references' ``P - K S K^T`` but keeps ``P`` positive
 semi-definite under rounding.
 """
 
+import math
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
@@ -44,6 +45,10 @@ _MIN_RATIO = 1e-6
 # NSA confidence is clipped to [0, _NSA_MAX_CONF] so the scaled measurement
 # noise never reaches 0 (a zero R makes the filter copy the measurement).
 _NSA_MAX_CONF = 0.99
+
+# `v + v` is finite for every finite `|v|` below this bound (so `0.5 * (v + v)`
+# is exactly `v`).
+_NO_OVERFLOW_DOUBLING = 2.0**1023
 
 
 def _symmetrize(a: np.ndarray) -> np.ndarray:
@@ -149,6 +154,7 @@ class _KalmanBase:
         for pos, vel in self._velocity_pairs:
             motion[pos, vel] = 1.0
         self._motion_mat = motion
+        self._eye = np.eye(self.ndim)
 
     # ------------------------------------------------------- per-filter hooks
     def _initial_var(self, z: np.ndarray) -> np.ndarray:
@@ -161,6 +167,17 @@ class _KalmanBase:
 
     def _measurement_var(self, mean: np.ndarray) -> np.ndarray:
         """Un-scaled measurement-noise variances ``(4,)`` at a state mean."""
+        raise NotImplementedError
+
+    def _z_values(
+        self, cx: float, cy: float, w: float, h: float
+    ) -> Tuple[float, float, float, float]:
+        """The measurement of one box from its center and clamped size, as floats.
+
+        The scalar form of :meth:`z_from_xyxy` used by :meth:`update`: the same
+        operations in the same order (a numpy float64 operation and the same
+        operation on Python floats round identically).
+        """
         raise NotImplementedError
 
     # --------------------------------------------------------------- public
@@ -314,27 +331,65 @@ class _KalmanBase:
         Returns:
             The corrected ``(mean, cov)``.
         """
-        mean = np.array(mean, dtype=np.float64, copy=True).reshape(self.ndim)
+        # The measurement is computed on Python floats: the same IEEE double
+        # operations as `z_from_xyxy`, so the same values. The gain is solved
+        # with the LAPACK calls of `_solve_spd` (see below for why its second
+        # symmetrization is not needed).
+        mean = np.asarray(mean, dtype=np.float64).reshape(self.ndim)
+        # A C-contiguous copy, so the matrix products below see the same memory
+        # layout (and BLAS path) whatever array the caller passes.
         cov = np.array(cov, dtype=np.float64, copy=True).reshape(self.ndim, self.ndim)
-        z = self.z_from_xyxy(np.asarray(xyxy, dtype=np.float64).reshape(4))
-        if not np.all(np.isfinite(z)):
+        b0, b1, b2, b3 = np.asarray(xyxy, dtype=np.float64).reshape(4).tolist()
+        z = None
+        # A non-finite coordinate makes the center non-finite in `z_from_xyxy`.
+        if (
+            math.isfinite(b0)
+            and math.isfinite(b1)
+            and math.isfinite(b2)
+            and math.isfinite(b3)
+        ):
+            w, h = b2 - b0, b3 - b1
+            z = self._z_values(
+                0.5 * (b0 + b2),
+                0.5 * (b1 + b3),
+                w if w > _MIN_SIZE else _MIN_SIZE,  # np.maximum for finite w
+                h if h > _MIN_SIZE else _MIN_SIZE,
+            )
+        if z is None or not all(math.isfinite(v) for v in z):
             logger.debug("Skipping a Kalman update with a non-finite observation.")
-            return mean, cov
+            return mean.copy(), cov
 
         k = self.ndim_z
         r = self._measurement_noise(mean, conf)
-        s = _symmetrize(cov[:k, :k] + np.diag(r))
+        s = cov[:k, :k] + np.diag(r)
+        s = 0.5 * (s + s.T)
         # Kalman gain K = P H^T S^-1; with H = [I | 0], H P = cov[:k] and, S and P
         # being symmetric, K = (S^-1 H P)^T.
-        gain = _solve_spd(s, cov[:k, :]).T
-        new_mean = mean + gain @ (z - mean[:k])
+        b = cov[:k, :]
+        x = None
+        # `_solve_spd` symmetrizes `s` again. `s` is exactly symmetric (IEEE
+        # addition commutes) and `0.5 * (v + v) == v` unless `v + v` overflows,
+        # so below that bound its first attempt is exactly this one. Anything
+        # else (overflow, NaN, a failed factorization) takes `_solve_spd`.
+        if np.abs(s).max() < _NO_OVERFLOW_DOUBLING:
+            # `s + 0.0` as in `_solve_spd` (signed zeros).
+            factor, info = dpotrf(s + 0.0, lower=1, clean=0)
+            if info == 0:
+                x, info = dpotrs(factor, b, lower=1)
+                if info != 0:
+                    x = None
+        if x is None:
+            x = _solve_spd(s, b)
+        gain = x.T
+        new_mean = mean + gain @ (np.array(z) - mean[:k])
         # Joseph form (I - K H) P (I - K H)^T + K R K^T.
-        i_kh = np.eye(self.ndim)
+        i_kh = self._eye.copy()
         i_kh[:, :k] -= gain
-        new_cov = _symmetrize(i_kh @ cov @ i_kh.T + (gain * r) @ gain.T)
-        if not (np.all(np.isfinite(new_mean)) and np.all(np.isfinite(new_cov))):
+        new_cov = i_kh @ cov @ i_kh.T + (gain * r) @ gain.T
+        new_cov = 0.5 * (new_cov + new_cov.T)
+        if not (np.isfinite(new_mean).all() and np.isfinite(new_cov).all()):
             logger.debug("Kalman update produced non-finite values; keeping prior.")
-            return mean, cov
+            return mean.copy(), cov
         return new_mean, new_cov
 
     def gating_distance(
@@ -437,6 +492,12 @@ class KalmanFilterXYWH(_KalmanBase):
         """
         return _cxcywh_from_xyxy(xyxy)
 
+    def _z_values(
+        self, cx: float, cy: float, w: float, h: float
+    ) -> Tuple[float, float, float, float]:
+        """``[cx, cy, w, h]`` (see :meth:`_KalmanBase._z_values`)."""
+        return cx, cy, w, h
+
     def xyxy_from_mean(self, mean: np.ndarray) -> np.ndarray:
         """Convert state mean(s) to ``xyxy`` box(es) (sides >= 1 px).
 
@@ -503,6 +564,12 @@ class KalmanFilterXYAH(_KalmanBase):
         c[..., 2] = c[..., 2] / c[..., 3]
         return c
 
+    def _z_values(
+        self, cx: float, cy: float, w: float, h: float
+    ) -> Tuple[float, float, float, float]:
+        """``[cx, cy, w/h, h]`` (see :meth:`_KalmanBase._z_values`)."""
+        return cx, cy, w / h, h
+
     def xyxy_from_mean(self, mean: np.ndarray) -> np.ndarray:
         """Convert state mean(s) to ``xyxy`` box(es) (``h`` and ``a*h`` >= 1 px).
 
@@ -568,6 +635,12 @@ class KalmanFilterXYSR(_KalmanBase):
         c[..., 2] = w * h
         c[..., 3] = w / h
         return c
+
+    def _z_values(
+        self, cx: float, cy: float, w: float, h: float
+    ) -> Tuple[float, float, float, float]:
+        """``[cx, cy, w*h, w/h]`` (see :meth:`_KalmanBase._z_values`)."""
+        return cx, cy, w * h, w / h
 
     def xyxy_from_mean(self, mean: np.ndarray) -> np.ndarray:
         """Convert state mean(s) to ``xyxy`` box(es) (sides >= 1 px).
