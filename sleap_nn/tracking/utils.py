@@ -58,16 +58,18 @@ def get_centroid(pred_instance: Union[sio.PredictedInstance, np.ndarray]):
     pts = pred_instance
     if not isinstance(pred_instance, np.ndarray):
         pts = pred_instance.numpy()
-    if pts.ndim != 2 or pts.dtype != np.float64:
+    if pts.ndim != 2 or pts.dtype not in (np.float64, np.float32):
         return np.nanmedian(pts, axis=0)
     # Same values as `np.nanmedian(pts, axis=0)`, bit for bit, without its masked-
     # array path for small inputs (~0.25 ms per instance): the plain median when
     # nothing is missing, else the median of each column's non-NaN values (NaN for
     # a column with none, where `np.nanmedian` also returns NaN, with a warning).
+    # float32 points are the optical-flow tracker's shifted candidates; both
+    # medians average the two middle values in the input's dtype.
     missing = np.isnan(pts)
     if not missing.any():
         return np.median(pts, axis=0)
-    centroid = np.empty(pts.shape[1])
+    centroid = np.empty(pts.shape[1], dtype=pts.dtype)
     for j in range(pts.shape[1]):
         column = pts[~missing[:, j], j]
         centroid[j] = np.median(column) if column.size else np.nan

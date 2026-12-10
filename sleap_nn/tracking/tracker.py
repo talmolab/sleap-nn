@@ -105,23 +105,89 @@ def distance_to_similarity(scores: np.ndarray, scale: float) -> np.ndarray:
 _BATCHED_SCORES_MAX_ELEMENTS = 1 << 23
 
 
-def _same_float64_arrays(*groups: list) -> bool:
-    """True if every item is a float64 ``np.ndarray`` and all share one shape.
+def _batchable_features(queries: list, gallery: list) -> Optional[np.dtype]:
+    """The candidates' dtype if the frame's features can be stacked, else ``None``.
 
-    The batched scoring path stacks features; anything else (``None`` embeddings,
-    ragged skeletons, other dtypes the per-pair functions would cast pair by pair)
-    goes through the per-pair loop instead.
+    The batched scoring path stacks features. It takes float64 detection features
+    and candidate features that are all float64, or all float32 (the optical-flow
+    tracker's shifted candidates: cv2 returns float32 points), every item an
+    ``np.ndarray`` of one shape. Anything else (``None`` embeddings, ragged
+    skeletons, mixed or other dtypes the per-pair functions would cast pair by
+    pair) goes through the per-pair loop instead.
     """
-    shape = None
-    for group in groups:
-        for x in group:
-            if type(x) is not np.ndarray or x.dtype != np.float64:
-                return False
-            if shape is None:
-                shape = x.shape
-            elif x.shape != shape:
-                return False
-    return True
+    shape = queries[0].shape if queries and type(queries[0]) is np.ndarray else None
+    for x in queries:
+        if type(x) is not np.ndarray or x.dtype != np.float64 or x.shape != shape:
+            return None
+    dtype = gallery[0].dtype if type(gallery[0]) is np.ndarray else None
+    if dtype not in (np.float64, np.float32):
+        return None
+    for x in gallery:
+        if type(x) is not np.ndarray or x.dtype != dtype or x.shape != shape:
+            return None
+    return dtype
+
+
+# `compute_iou` unpacks the boxes into numpy SCALARS and picks each intersection
+# edge with Python `max` / `min`, so with a float32 candidate box the arithmetic
+# runs in float32 wherever every operand came from the candidate (NEP 50:
+# `np.float32 - np.float32 + 1` stays float32). The batched path reproduces that
+# rule; under numpy's legacy value-based promotion it would not hold, so float32
+# boxes then take the per-pair loop.
+_FLOAT32_SCALARS_STAY_FLOAT32 = type(np.float32(2.5) - np.float32(1.25) + 1) is (
+    np.float32
+)
+
+
+def _iou_matrix(queries: np.ndarray, gallery: np.ndarray) -> np.ndarray:
+    """``compute_iou(q, g)`` for every pair of rows, bit for bit.
+
+    ``queries`` are float64 ``(F, 4)`` boxes, ``gallery`` float64 or float32
+    ``(M, 4)`` boxes, all finite. For float32 candidates every value
+    ``compute_iou`` computes in float32 is computed in float32 here: the
+    candidate's own area, an intersection side whose two edges both come from the
+    candidate (Python ``max`` / ``min`` keep the FIRST operand, the detection's,
+    on ties), and the product of two such sides. Everything else is float64
+    arithmetic on exactly upcast values, as in ``compute_iou``.
+    """
+    is32 = gallery.dtype == np.float32
+    g = gallery.astype(np.float64)
+    a = queries[:, None, :]
+    b = g[None, :, :]
+
+    def side(lo: int, hi: int):
+        lo_from_b = b[..., lo] > a[..., lo]  # max(a_lo, b_lo)
+        hi_from_b = b[..., hi] < a[..., hi]  # min(a_hi, b_hi)
+        width = (
+            np.where(hi_from_b, b[..., hi], a[..., hi])
+            - np.where(lo_from_b, b[..., lo], a[..., lo])
+            + 1
+        )
+        own32 = None
+        if is32:
+            own32 = lo_from_b & hi_from_b
+            own = (gallery[:, hi] - gallery[:, lo] + np.float32(1)).astype(np.float64)
+            width = np.where(own32, own[None, :], width)
+            own32 &= width > 0
+        return np.maximum(0, width), own32
+
+    inter_w, w32 = side(0, 2)
+    inter_h, h32 = side(1, 3)
+    inter = inter_w * inter_h
+    if is32:
+        both = w32 & h32
+        inter[both] = (
+            inter_w[both].astype(np.float32) * inter_h[both].astype(np.float32)
+        ).astype(np.float64)
+        area_b = (
+            (gallery[:, 2] - gallery[:, 0] + np.float32(1))
+            * (gallery[:, 3] - gallery[:, 1] + np.float32(1))
+        ).astype(np.float64)
+    else:
+        area_b = (g[:, 2] - g[:, 0] + 1) * (g[:, 3] - g[:, 1] + 1)
+    area_a = (queries[:, 2] - queries[:, 0] + 1) * (queries[:, 3] - queries[:, 1] + 1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return inter / (area_a[:, None] + area_b[None, :] - inter)
 
 
 def _nanquantile_last_axis(values: np.ndarray, q: float) -> np.ndarray:
@@ -986,10 +1052,18 @@ class Tracker:
         feature ``(M, ...)``, scores all pairs at once, and reduces each track's
         block of columns. Returns exactly what the per-pair loop returns, bit for
         bit, or ``None`` when the inputs fall outside the cases this covers
-        (masks, embeddings, ragged or non-float64 features, non-finite boxes for
+        (masks, embeddings, ragged or mixed-dtype features, non-finite boxes for
         ``iou``, or more than ``_BATCHED_SCORES_MAX_ELEMENTS`` pair elements) so the
-        caller runs the per-pair loop instead. ``FlowShiftTracker`` candidates
-        always take the per-pair loop: cv2 optical flow returns float32 points.
+        caller runs the per-pair loop instead.
+
+        Candidate features may be float32: ``FlowShiftTracker``'s shifted
+        candidates are, because cv2 optical flow returns float32 points (and their
+        centroids / boxes are then computed in float32, before scoring). ``oks``
+        and ``euclidean_dist`` score them as their exact float64 upcast, which is
+        what the per-pair functions do before any arithmetic (``compute_oks``
+        subtracts them from the float64 detection; ``compute_euclidean_distance``
+        casts both operands to float64). ``iou`` keeps ``compute_iou``'s float32
+        steps (:func:`_iou_matrix`).
 
         Bit-identity rests on: ``compute_oks`` broadcasting the same per-pair
         arithmetic over ``(F, M)``; the euclidean sum of squares going through the
@@ -1020,7 +1094,8 @@ class Tracker:
         if not counts.any():
             return scores
         flat = [x for c in candidate_features for x in c]
-        if not _same_float64_arrays(current_features, flat):
+        gallery_dtype = _batchable_features(current_features, flat)
+        if gallery_dtype is None:
             return None
         if n_rows * len(flat) * current_features[0].size > _BATCHED_SCORES_MAX_ELEMENTS:
             # The pair arrays would be large (the per-pair loop runs in constant
@@ -1032,8 +1107,11 @@ class Tracker:
         if self.scoring_method == "oks":
             if queries.ndim != 3:
                 return None
-            pair_scores = compute_oks(queries, gallery, stddev=self.oks_stddev)
+            pair_scores = compute_oks(
+                queries, gallery.astype(np.float64, copy=False), stddev=self.oks_stddev
+            )
         elif self.scoring_method == "euclidean_dist":
+            gallery = gallery.astype(np.float64, copy=False)
             diff = (queries[:, None] - gallery[None]).reshape(n_rows, len(flat), -1)
             if diff.shape[-1] == 0:
                 return None
@@ -1049,21 +1127,9 @@ class Tracker:
                 return None
             if not (np.isfinite(queries).all() and np.isfinite(gallery).all()):
                 return None  # `compute_iou`'s Python max/min treat NaN differently
-            a = queries[:, None, :]
-            b = gallery[None, :, :]
-            inter_w = np.maximum(
-                0,
-                np.minimum(a[..., 2], b[..., 2]) - np.maximum(a[..., 0], b[..., 0]) + 1,
-            )
-            inter_h = np.maximum(
-                0,
-                np.minimum(a[..., 3], b[..., 3]) - np.maximum(a[..., 1], b[..., 1]) + 1,
-            )
-            inter = inter_w * inter_h
-            area_a = (a[..., 2] - a[..., 0] + 1) * (a[..., 3] - a[..., 1] + 1)
-            area_b = (b[..., 2] - b[..., 0] + 1) * (b[..., 3] - b[..., 1] + 1)
-            with np.errstate(invalid="ignore", divide="ignore"):
-                pair_scores = inter / (area_a + area_b - inter)
+            if gallery_dtype == np.float32 and not _FLOAT32_SCALARS_STAY_FLOAT32:
+                return None
+            pair_scores = _iou_matrix(queries, gallery)
 
         # Reduce each track over its own block of columns. Tracks with the same
         # candidate count share one (F, T_n, n) gather and one reduction call.
@@ -1462,6 +1528,22 @@ class FlowShiftTracker(Tracker):
 
         return ref_img, new_img
 
+    def _shifted_points(
+        self, ref_pts: List[np.ndarray], ref_img: np.ndarray, new_img: np.ndarray
+    ) -> List[np.ndarray]:
+        """Each reference instance's points shifted onto the new frame.
+
+        One optical-flow call for all of ``ref_pts``; returns one float32 view per
+        instance, in order, with the points optical flow did not find set to NaN.
+        """
+        shifted_pts, status, _ = self._compute_optical_flow(
+            ref_pts=ref_pts, ref_img=ref_img, new_img=new_img
+        )
+        # Exclude points that weren't found by optical flow.
+        shifted_pts[status.reshape(-1) == 0] = np.nan
+        ends = np.cumsum([len(x) for x in ref_pts]).tolist()
+        return [shifted_pts[start:end] for start, end in zip([0] + ends, ends)]
+
     def get_shifted_instances_from_prv_frames(
         self,
         candidates_list: Union[Deque, DefaultDict[int, Deque]],
@@ -1480,25 +1562,14 @@ class FlowShiftTracker(Tracker):
                 ref_pts = [x.src_instance.numpy() for x in ref_candidate_list]
                 if not ref_pts:
                     continue
-                shifted_pts, status, errs = self._compute_optical_flow(
+                shifted_pts = self._shifted_points(
                     ref_pts=ref_pts,
                     ref_img=ref_candidate_list[0].image,
                     new_img=new_img,
                 )
 
-                sections = np.cumsum([len(x) for x in ref_pts])[:-1]
-                shifted_pts = np.split(shifted_pts, sections, axis=0)
-                status = np.split(status, sections, axis=0)
-                errs = np.split(errs, sections, axis=0)
-
                 # Create shifted instances.
-                for idx, (ref_candidate, pts, found) in enumerate(
-                    zip(ref_candidate_list, shifted_pts, status)
-                ):
-                    # Exclude points that weren't found by optical flow.
-                    found = found.squeeze().astype(bool)
-                    pts[~found] = np.nan
-
+                for ref_candidate, pts in zip(ref_candidate_list, shifted_pts):
                     # Create a shifted instance.
                     shifted_instances_prv_frames[ref_candidate.track_id].append(
                         TrackedInstanceFeature(
@@ -1521,21 +1592,12 @@ class FlowShiftTracker(Tracker):
                 ref_pts = [x.numpy() for x in ref_candidate.src_instances]
                 if not ref_pts:
                     continue
-                shifted_pts, status, errs = self._compute_optical_flow(
+                shifted_pts = self._shifted_points(
                     ref_pts=ref_pts, ref_img=ref_candidate.image, new_img=new_img
                 )
 
-                sections = np.cumsum([len(x) for x in ref_pts])[:-1]
-                shifted_pts = np.split(shifted_pts, sections, axis=0)
-                status = np.split(status, sections, axis=0)
-                errs = np.split(errs, sections, axis=0)
-
                 # Create shifted instances.
-                for idx, (pts, found) in enumerate(zip(shifted_pts, status)):
-                    # Exclude points that weren't found by optical flow.
-                    found = found.squeeze().astype(bool)
-                    pts[~found] = np.nan
-
+                for idx, pts in enumerate(shifted_pts):
                     # Create a shifted instance.
                     shifted_instances_prv_frames[ref_candidate.track_ids[idx]].append(
                         TrackedInstanceFeature(
