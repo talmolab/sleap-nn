@@ -2418,6 +2418,9 @@ def run_tracker(
             last_report = time()
 
             tracked_lfs = []
+            # Only optical flow reads pixels: decoding (and queueing) every frame
+            # for any other tracker is pure overhead.
+            needs_image = isinstance(tracker, FlowShiftTracker)
             for lf in untracked_frames:
                 # prefer user instances over predicted instance
                 instances = []
@@ -2432,7 +2435,7 @@ def run_tracker(
                     tracker.track(
                         untracked_instances=instances_to_track,
                         frame_idx=lf.frame_idx,
-                        image=lf.image,
+                        image=lf.image if needs_image else None,
                     )
                 )
                 tracked_lfs.append(

@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 import sleap_io as sio
 
-from sleap_nn.tracking.tracker import Tracker, _nanquantile_last_axis
+from sleap_nn.tracking.tracker import Tracker, _nanquantile_last_axis, run_tracker
 from sleap_nn.tracking.utils import get_centroid
 
 N_ANIMALS = 4
@@ -249,3 +249,24 @@ def test_nanquantile_last_axis_matches_numpy():
                 [np.nanquantile(list(row), q) for row in values.reshape(-1, width)]
             ).reshape(shape)
         assert _same_bits(got, want)
+
+
+@pytest.mark.parametrize("use_kalman", [False, True])
+def test_run_tracker_does_not_decode_frames_without_flow(use_kalman, monkeypatch):
+    """Only optical flow reads pixels, so no other tracker decodes a frame."""
+    decoded = []
+
+    def no_decode(self):
+        decoded.append(self.frame_idx)
+        raise AssertionError("frame decoded for a tracker that reads no pixels")
+
+    monkeypatch.setattr(sio.LabeledFrame, "image", property(no_decode))
+    video = sio.Video(filename="not_a_video.mp4", open_backend=False)
+    frames = [
+        sio.LabeledFrame(video=video, frame_idx=frame_idx, instances=insts)
+        for frame_idx, insts in enumerate(_make_frames()[:15])
+    ]
+    kwargs = {"use_kalman": True, "tracking_target_instance_count": N_ANIMALS}
+    tracked = run_tracker(untracked_frames=frames, **(kwargs if use_kalman else {}))
+    assert len(tracked) == len(frames)
+    assert not decoded
