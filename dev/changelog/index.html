@@ -9806,6 +9806,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#v040a5" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v0.4.0a5
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#v040a4" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10153,6 +10164,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#v040a5" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v0.4.0a5
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#v040a4" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10456,6 +10478,40 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="v040a5"><a href="https://github.com/talmolab/sleap-nn/releases/tag/v0.4.0a5">v0.4.0a5</a><a class="headerlink" href="#v040a5" title="Permanent link">&para;</a></h2>
+<h2>Overview</h2>
+<p><code>sleap-nn</code> <code>v0.4.0a5</code> is the sixth pre-release of the 0.4.0 series. Tracking is much faster with the same tracks, and predictions with very large skeletons can be saved. It requires sleap-io 0.10.0a3.</p>
+<h2>Installation</h2>
+<p>Plain <code>pip install sleap-nn</code> keeps installing the stable 0.3 line. To get this pre-release:</p>
+<div class="highlight highlight-source-shell notranslate position-relative overflow-auto" data-snippet-clipboard-copy-content="# uv: name sleap-io's pre-release as well (0.10.0a3 or newer is required)
+uv tool install &quot;sleap-nn==0.4.0a5&quot; --with &quot;sleap-io&gt;=0.10.0a3&quot; --torch-backend auto
+
+# pip
+pip install &quot;sleap-nn==0.4.0a5&quot;"><pre><span class="pl-c"><span class="pl-c">#</span> uv: name sleap-io's pre-release as well (0.10.0a3 or newer is required)</span>
+uv tool install <span class="pl-s"><span class="pl-pds">"</span>sleap-nn==0.4.0a5<span class="pl-pds">"</span></span> --with <span class="pl-s"><span class="pl-pds">"</span>sleap-io&gt;=0.10.0a3<span class="pl-pds">"</span></span> --torch-backend auto
+
+<span class="pl-c"><span class="pl-c">#</span> pip</span>
+pip install <span class="pl-s"><span class="pl-pds">"</span>sleap-nn==0.4.0a5<span class="pl-pds">"</span></span></pre></div>
+<h2>Highlights</h2>
+<ul>
+<li><strong>Faster tracking, same tracks (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6913605273" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/960" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/960/hovercard" href="https://github.com/talmolab/sleap-nn/pull/960">#960</a>, <a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6913605798" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/961" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/961/hovercard" href="https://github.com/talmolab/sleap-nn/pull/961">#961</a>, <a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6925449259" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/962" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/962/hovercard" href="https://github.com/talmolab/sleap-nn/pull/962">#962</a>).</strong> Every change gives the same tracks and scores as 0.4.0a4.
+<ul>
+<li>The classic tracker scores all detections against all tracks in one batch. With the default settings it takes 0.64 ms per frame for 8 animals, where it took 38.5 ms, and 1.8 ms for 20 animals, where it took 251 ms. Its cost per frame with <code>use_kalman</code> no longer grows with the length of the video.</li>
+<li>The flow tracker (<code>--use_flow</code>) takes the same batched path: 6.9 ms per frame for 8 animals, where it took 28.6 ms.</li>
+<li>The MOT trackers (SORT, ByteTrack, OC-SORT, DeepSORT) track up to 1.8 times faster, and linking at the end of a video takes about half as long.</li>
+</ul>
+</li>
+<li><strong>Very large skeletons can be saved (sleap-io 0.10.0a3).</strong> Saving predictions for a skeleton of a few hundred nodes with many edges stopped with "Unable to fit Labels metadata within HDF5's 64000-byte attribute limit". They are now saved in format 3.0, with a warning.</li>
+</ul>
+<h2>Changes to note</h2>
+<p>Full list: <a href="https://nn.sleap.ai/v0.4.0a5/guides/upgrading-0.4/#between-04-pre-releases" rel="nofollow">Between 0.4 pre-releases</a>.</p>
+<ul>
+<li><strong>sleap-io 0.10.0a3 is now required</strong> (<code>&gt;=0.10.0a3,&lt;0.11.0</code>). With uv, name it when installing, as above.</li>
+<li><strong>Format 3.0 files written by 0.4.0a5 need 0.4.0a5 to be read.</strong> sleap-nn 0.4.0a4 and older, and sleap-io 0.10.0a2 and older, stop with "requires SLP features this version of sleap-io doesn't support (skeletons_json)". Files in the 2.x layout, the default for predictions, are not affected, and 0.4.0a5 reads every file the older pre-releases wrote.</li>
+<li><strong>Format 3.0 files saved by the SLEAP app</strong> with sleap-io.js 0.6.0-alpha.6 or newer need 0.4.0a5 for the same reason.</li>
+<li><strong><code>--slp_version v2</code> is refused for skeletons too large for the 2.x layout</strong>, with a message that says to save as format 3.0.</li>
+</ul>
+<p><strong>Full Changelog</strong>: <a class="commit-link" href="https://github.com/talmolab/sleap-nn/compare/v0.4.0a4...v0.4.0a5"><tt>v0.4.0a4...v0.4.0a5</tt></a></p>
 <h2 id="v040a4"><a href="https://github.com/talmolab/sleap-nn/releases/tag/v0.4.0a4">v0.4.0a4</a><a class="headerlink" href="#v040a4" title="Permanent link">&para;</a></h2>
 <h2>Overview</h2>
 <p><code>sleap-nn</code> <code>v0.4.0a4</code> is the fifth pre-release of the 0.4.0 series. Shared models now run straight from their SLEAP Share page link, node selection works on exported models, and new opt-in options help when you train one model on a skeleton merged from several datasets.</p>

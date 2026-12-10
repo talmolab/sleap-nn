@@ -10067,7 +10067,7 @@ otherwise.</p>
 <p class="admonition-title">Requirements &amp; Platform Notes</p>
 <ul>
 <li><strong>Python 3.11–3.13</strong> is required (<code>&gt;=3.11,&lt;3.14</code>; Python 3.10 is no longer supported, and Python 3.14 is not yet supported).</li>
-<li><strong><code>sleap-io &gt;= 0.10.0a2, &lt; 0.11.0</code></strong> is required for SLP format 3.0 support.</li>
+<li><strong><code>sleap-io &gt;= 0.10.0a3, &lt; 0.11.0</code></strong> is required for SLP format 3.0 support.</li>
 <li><strong>macOS (Apple Silicon) and PyAV:</strong> <code>sleap-io[pyav]</code> pins <code>av &gt;= 18.1.1</code> (avoiding <code>av 19.0.0–19.0.2</code>), whose prebuilt Apple Silicon (<code>arm64</code>) wheels target <strong>macOS 14 (Sonoma) or newer</strong> (<code>macosx_14_0_arm64</code>). On <strong>macOS 13 (Ventura) or older on Apple Silicon</strong>, <code>sleap-nn</code> automatically skips the <code>pyav</code> extra and installs cleanly using OpenCV for local video decoding—no OS upgrade or source build is required. If you need PyAV on macOS 13 or older on Apple Silicon (for AV1 decoding or remote HTTP/S3 video streaming), either install FFmpeg and build PyAV from source (<code>brew install ffmpeg pkg-config &amp;&amp; pip install "sleap-io[pyav]&gt;=0.10.0a2"</code>), or upgrade to macOS 14+. Intel Macs (<code>x86_64</code>), Linux, and Windows include <code>pyav</code> automatically.</li>
 </ul>
 </div>
@@ -10486,6 +10486,19 @@ otherwise.</p>
   (<code>data_config.node_group_weights</code>,
   <code>online_hard_keypoint_mining.node_prefixes</code>,
   <code>preprocessing.chirality_no_swap_files</code>) are saved only when set.</li>
+<li><strong>sleap-io 0.10.0a3 is required from 0.4.0a5, and its format 3.0 files need it to
+  be read.</strong> From sleap-io 0.10.0a3, a format 3.0 <code>.slp</code> file stores its skeletons in
+  a <code>/skeletons_json</code> dataset. Who: anyone who opens format 3.0 files written by
+  0.4.0a5 with 0.4.0a4 or older, or with sleap-io 0.10.0a2 or older, which stop with
+  "requires SLP features this version of sleap-io doesn't support (skeletons_json)".
+  Upgrade the reader; files in the 2.x layout, the default for predictions, are not
+  affected. 0.4.0a5 reads every file the older pre-releases wrote, and the format 3.0
+  files the SLEAP app saves with sleap-io.js 0.6.0-alpha.6 or newer.</li>
+<li><strong>Predictions with very large skeletons can be saved from 0.4.0a5.</strong> A skeleton of
+  a few hundred nodes with many edges did not fit the 2.x layout, and saving stopped
+  with "Unable to fit Labels metadata within HDF5's 64000-byte attribute limit". Such
+  predictions are now saved in format 3.0, with a warning; <code>--slp_version v2</code> is
+  refused for them with a message that says to save as format 3.0.</li>
 </ul>
 <h2 id="configs-saved-by-other-builds">Configs saved by other builds<a class="headerlink" href="#configs-saved-by-other-builds" title="Permanent link">&para;</a></h2>
 <p>A config saved by another sleap-nn build (a development branch or a fork)
