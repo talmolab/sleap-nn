@@ -45,10 +45,15 @@ dependencies = [
     # (unlabeled nodes get zero loss; see `sleap_nn.data.node_weights`). Fenced
     # below 0.11.0 so the next breaking bump is an explicit, audited upgrade.
     #
-    # The floor is 0.10.0a2: the first sleap-io that reads the right frames of
+    # The floor is 0.10.0a3: the first sleap-io that stores format 3.0 skeletons
+    # in the `/skeletons_json` dataset (talmolab/sleap-io#646). Older releases
+    # can't save a skeleton whose legacy JSON exceeds HDF5's 64 KB attribute limit
+    # (a few hundred nodes), and refuse format 3.0 files written by 0.10.0a3 and
+    # by the SLEAP app. 0.10.0a2 was the first that reads the right frames of
     # variable frame rate video and of non-square TIFF stacks, and that decodes
     # batches into a given buffer (`Video.read_batch_into`, used when batches
-    # are uploaded to the GPU). It also excludes 0.9.x, which can't read SLP 3.0.
+    # are uploaded to the GPU). The floor also excludes 0.9.x, which can't read
+    # SLP 3.0.
     #
     # The `pyav` extra (PyAV, which ships libdav1d) is what sleap-io reads AV1 video
     # with: the opencv-python wheels for Linux before 4.14.0.94 (and 5.0.0.93)
@@ -57,8 +62,8 @@ dependencies = [
     # PyAV >= 18.1.1 ships macosx_14_0_arm64 wheels on Apple Silicon (Darwin 23.0+);
     # skip the `pyav` extra on macOS <= 13 arm64 so installs succeed without an OS
     # upgrade or building FFmpeg from source (OpenCV remains available for local video).
-    "sleap-io>=0.10.0a2,<0.11.0",
-    "sleap-io[pyav]>=0.10.0a2,<0.11.0; sys_platform != 'darwin' or platform_machine != 'arm64' or platform_release >= '23.0'",
+    "sleap-io>=0.10.0a3,<0.11.0",
+    "sleap-io[pyav]>=0.10.0a3,<0.11.0; sys_platform != 'darwin' or platform_machine != 'arm64' or platform_release >= '23.0'",
     "numpy",
     "torch",
     "torchvision>=0.20.0",

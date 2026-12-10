@@ -1002,7 +1002,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "filelock" },
     { name = "fsspec" },
-    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "httpx" },
     { name = "packaging" },
     { name = "pyyaml" },
@@ -4282,7 +4282,7 @@ wheels = [
 
 [[package]]
 name = "sleap-io"
-version = "0.10.0a2"
+version = "0.10.0a3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -4307,9 +4307,9 @@ dependencies = [
     { name = "tifffile" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d6/6e/14ad7c6a2a43fbfc04230db14b979829b0e1b8e35b9389d2ec8342f77368/sleap_io-0.10.0a2.tar.gz", hash = "sha256:ccf6eebd5b3987972a413c59878b6e965d30a186a7a2e2244577ac79d0e723d0", size = 1495001, upload-time = "2026-12-08T22:31:00.058Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/95/8f/8182fbcd4bd776fcaef66ca36d9052262c38b08f6752c3b7c85f20bbea6a/sleap_io-0.10.0a3.tar.gz", hash = "sha256:4e4831796f14a72ea5598745da08a9ee0d4dff90eb07941e128edba25625dbb7", size = 1500718, upload-time = "2026-12-10T23:01:50.308Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/0f/1e99dfdb5c0bbd7a181714c11303579a8ce2619ccd178916c04c813724fe/sleap_io-0.10.0a2-py3-none-any.whl", hash = "sha256:2be1ce71e8a73042d0bc9489a313e4562d662dcb4f0beba7d32b0db61b8ec644", size = 1571127, upload-time = "2026-12-08T22:30:58.604Z" },
+    { url = "https://files.pythonhosted.org/packages/52/5b/08a57c49906f76e99729b273b996ea6754370f4eadc8324e08608dc752c7/sleap_io-0.10.0a3-py3-none-any.whl", hash = "sha256:1656419e12953632fd1bcb4330aa482f597db487c565ef8a8cd828f8d2c4b09c", size = 1577035, upload-time = "2026-12-10T23:01:48.778Z" },
 ]
 
 [package.optional-dependencies]
@@ -4532,8 +4532,8 @@ requires-dist = [
     { name = "seaborn" },
     { name = "segment-anything", marker = "extra == 'sam'", specifier = ">=1.0" },
     { name = "skia-python", specifier = ">=87.0,<=138.0" },
-    { name = "sleap-io", specifier = ">=0.10.0a2,<0.11.0" },
-    { name = "sleap-io", extras = ["pyav"], marker = "platform_machine != 'arm64' or platform_release >= '23' or sys_platform != 'darwin'", specifier = ">=0.10.0a2,<0.11.0" },
+    { name = "sleap-io", specifier = ">=0.10.0a3,<0.11.0" },
+    { name = "sleap-io", extras = ["pyav"], marker = "platform_machine != 'arm64' or platform_release >= '23' or sys_platform != 'darwin'", specifier = ">=0.10.0a3,<0.11.0" },
     { name = "sleap-share", marker = "extra == 'share'", specifier = ">=0.2.0" },
     { name = "tensorrt", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'tensorrt'", specifier = ">=10.13.0" },
     { name = "textual", specifier = ">=0.40.0" },
