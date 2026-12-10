@@ -270,3 +270,50 @@ def test_run_tracker_does_not_decode_frames_without_flow(use_kalman, monkeypatch
     tracked = run_tracker(untracked_frames=frames, **(kwargs if use_kalman else {}))
     assert len(tracked) == len(frames)
     assert not decoded
+
+
+def test_kalman_step_matches_pykalman_filter_update():
+    """The cached-parameter step equals `KalmanFilter.filter_update` bit for bit."""
+    from pykalman import KalmanFilter
+
+    from sleap_nn.tracking.tracker import _filter_update, _filter_update_params
+
+    rng = np.random.default_rng(0)
+    obs = np.cumsum(rng.normal(0, 2, size=(12, 2)), axis=0)
+    obs[4] = np.nan
+    kf = KalmanFilter(
+        transition_matrices=[[1, 1, 0, 0], [0, 1, 0, 0], [0, 0, 1, 1], [0, 0, 0, 1]],
+        observation_matrices=[[1, 0, 0, 0], [0, 0, 1, 0]],
+        initial_state_mean=[obs[0, 0], 0, obs[0, 1], 0],
+    ).em(np.ma.masked_invalid(obs), n_iter=3)
+    params = _filter_update_params(kf)
+    assert params is not None
+    mean, cov = kf.initial_state_mean, kf.initial_state_covariance
+    ref_mean, ref_cov = mean, cov
+    for row in obs:
+        for observation in (np.ma.masked, np.ma.masked_invalid(row)):
+            mean, cov = _filter_update(kf, params, mean, cov, observation)
+            ref_mean, ref_cov = kf.filter_update(
+                ref_mean, ref_cov, observation=observation
+            )
+            assert _same_bits(mean, ref_mean) and _same_bits(cov, ref_cov)
+
+
+def test_contiguous_fresh_window_matches_full_scan():
+    """Walking back from the end finds the same window as scanning the history."""
+    tracker = Tracker.from_config(use_kalman=True, tracking_target_instance_count=1)
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        frames = np.cumsum(rng.choice([1, 1, 1, 2, 4], size=int(rng.integers(0, 25))))
+        history = [{"frame_idx": int(f)} for f in frames]
+        reset = int(rng.integers(-1, int(frames[-1]) + 2)) if len(frames) else -1
+        tracker._obs_history[0] = history
+        tracker._reset_frame[0] = reset
+
+        fresh = [h for h in history if h["frame_idx"] > reset]
+        window = fresh[-1:]
+        for h in reversed(fresh[:-1]):
+            if window[0]["frame_idx"] - h["frame_idx"] != 1:
+                break
+            window.insert(0, h)
+        assert tracker._contiguous_fresh_window(0) == window

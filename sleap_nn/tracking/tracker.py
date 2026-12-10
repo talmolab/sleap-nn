@@ -1555,6 +1555,67 @@ def _get_kalman_filter_cls():
     return KalmanFilter
 
 
+def _filter_update_params(kf) -> Optional[tuple]:
+    """The parameters `kf.filter_update` resolves on every call, resolved once.
+
+    `pykalman.KalmanFilter.filter_update` re-runs `_initialize_parameters` (argument
+    validation and array conversion of every matrix) on each call, which the
+    Kalman tracker makes several times per track per frame. A fitted filter's
+    parameters never change, so they are resolved here exactly as
+    `filter_update` resolves them with no per-call overrides, and
+    :func:`_filter_update` then runs the same predict / correct steps.
+
+    Returns:
+        ``(predict, correct, transition_matrix, transition_covariance,
+        transition_offset, observation_matrix, observation_covariance,
+        observation_offset)``, or ``None`` if this pykalman lacks the helpers
+        (the caller then uses `kf.filter_update` itself).
+    """
+    try:
+        from pykalman.standard import _arg_or_default, _filter_correct, _filter_predict
+
+        (
+            transition_matrices,
+            transition_offsets,
+            transition_cov,
+            observation_matrices,
+            observation_offsets,
+            observation_cov,
+            _,
+            _,
+        ) = kf._initialize_parameters()
+    except (ImportError, AttributeError):  # pragma: no cover - pykalman change
+        return None
+    return (
+        _filter_predict,
+        _filter_correct,
+        _arg_or_default(None, transition_matrices, 2, "transition_matrix"),
+        _arg_or_default(None, transition_cov, 2, "transition_covariance"),
+        _arg_or_default(None, transition_offsets, 1, "transition_offset"),
+        _arg_or_default(None, observation_matrices, 2, "observation_matrix"),
+        _arg_or_default(None, observation_cov, 2, "observation_covariance"),
+        _arg_or_default(None, observation_offsets, 1, "observation_offset"),
+    )
+
+
+def _filter_update(kf, params: Optional[tuple], mean, covariance, observation):
+    """`kf.filter_update(mean, covariance, observation)` with pre-resolved params.
+
+    Same operations, in the same order, as pykalman's `filter_update` (one
+    `_filter_predict`, one `_filter_correct`), so the result is bit-identical;
+    only the per-call parameter validation is skipped. `observation` is a masked
+    array or `np.ma.masked` (never None), as at every call site.
+    """
+    if params is None:
+        return kf.filter_update(mean, covariance, observation=observation)
+    predict, correct, tm, tc, to, om, oc, oo = params
+    predicted_mean, predicted_covariance = predict(tm, tc, to, mean, covariance)
+    _, mean, covariance = correct(
+        om, oc, oo, predicted_mean, predicted_covariance, np.ma.asarray(observation)
+    )
+    return mean, covariance
+
+
 @attrs.define
 class KalmanShiftTracker(Tracker):
     """Tracker that predicts candidate poses with per-track Kalman filters.
@@ -1652,6 +1713,9 @@ class KalmanShiftTracker(Tracker):
     # Frame index at which a track was last reset; (re)fit windows only use
     # observations strictly after this, so a refit never straddles an occlusion gap.
     _reset_frame: Dict[int, int] = attrs.field(init=False, factory=dict)
+    # Track id -> (filter, its resolved `filter_update` parameters); see
+    # `_filter_update_params`. Keyed on the filter object, so a refit re-resolves.
+    _filter_params: Dict[int, tuple] = attrs.field(init=False, factory=dict)
 
     def track(
         self,
@@ -1896,16 +1960,20 @@ class KalmanShiftTracker(Tracker):
         """
         history = self._obs_history.get(track_id, [])
         reset_frame = self._reset_frame.get(track_id, -1)
-        fresh = [h for h in history if h["frame_idx"] > reset_frame]
-        if not fresh:
+        # The history is in increasing frame order, so the fresh (post-reset)
+        # observations are a suffix and the window is the contiguous tail of it:
+        # walk back from the end rather than filtering the whole history.
+        start = len(history)
+        if not start or history[-1]["frame_idx"] <= reset_frame:
             return []
-        window = [fresh[-1]]
-        for h in reversed(fresh[:-1]):
-            if window[0]["frame_idx"] - h["frame_idx"] == 1:
-                window.insert(0, h)
-            else:
-                break
-        return window
+        start -= 1
+        while (
+            start > 0
+            and history[start - 1]["frame_idx"] > reset_frame
+            and history[start]["frame_idx"] - history[start - 1]["frame_idx"] == 1
+        ):
+            start -= 1
+        return history[start:]
 
     def _fit_track_filter(self, track_id: int) -> bool:
         """Fit a centroid Kalman filter for a track from a contiguous fresh window.
@@ -2031,6 +2099,14 @@ class KalmanShiftTracker(Tracker):
             if len(window) >= self.kf_init_frame_count:
                 self._fit_track_filter(track_id)
 
+    def _step_filter(self, track_id: int, kf, mean, covariance, observation):
+        """One `kf.filter_update` for a track's filter, parameters resolved once."""
+        cached = self._filter_params.get(track_id)
+        if cached is None or cached[0] is not kf:
+            cached = (kf, _filter_update_params(kf))
+            self._filter_params[track_id] = cached
+        return _filter_update(kf, cached[1], mean, covariance, observation)
+
     def _correct_filters(self) -> None:
         """Advance each matched filter with gated centroid observations.
 
@@ -2043,7 +2119,13 @@ class KalmanShiftTracker(Tracker):
         for track_id, kf in list(self._kalman_filters.items()):
             history = self._obs_history.get(track_id, [])
             last_corrected = self._last_corrected_frame.get(track_id, -1)
-            new_observations = [h for h in history if h["frame_idx"] > last_corrected]
+            # The history only grows, in increasing frame order (see
+            # `_ingest_observations`), so the new observations are a suffix: walk
+            # back from the end instead of scanning the whole (unbounded) history.
+            start = len(history)
+            while start > 0 and history[start - 1]["frame_idx"] > last_corrected:
+                start -= 1
+            new_observations = history[start:]
             velocity_cap = self._velocity_cap(track_id)
             gate = self._gate_distance(track_id)
             for h in new_observations:
@@ -2055,13 +2137,13 @@ class KalmanShiftTracker(Tracker):
                     # Coast across missed frames so the single reappearance update
                     # does not absorb the whole gap displacement as velocity.
                     for _ in range(max(0, gap - 1)):
-                        mean, covariance = kf.filter_update(
-                            mean, covariance, observation=np.ma.masked
+                        mean, covariance = self._step_filter(
+                            track_id, kf, mean, covariance, np.ma.masked
                         )
                         mean = self._cap_velocity(mean, velocity_cap)
                     # Predict the observation frame to gate the measurement.
-                    pred_mean, pred_cov = kf.filter_update(
-                        mean, covariance, observation=np.ma.masked
+                    pred_mean, pred_cov = self._step_filter(
+                        track_id, kf, mean, covariance, np.ma.masked
                     )
                     pred_centroid = self._predicted_centroid(pred_mean)
                     obs_centroid = self._centroid(h["keypoints"])
@@ -2075,10 +2157,12 @@ class KalmanShiftTracker(Tracker):
                         # carry the predict-only state forward as a miss.
                         mean, covariance = pred_mean, pred_cov
                     else:
-                        mean, covariance = kf.filter_update(
+                        mean, covariance = self._step_filter(
+                            track_id,
+                            kf,
                             mean,
                             covariance,
-                            observation=self._obs_vector(h["keypoints"]),
+                            self._obs_vector(h["keypoints"]),
                         )
                 except Exception as e:  # pragma: no cover - numerical edge cases
                     logger.warning(
@@ -2153,8 +2237,8 @@ class KalmanShiftTracker(Tracker):
                 mean = prior["means"]
                 covariance = prior["covariances"]
                 for _ in range(steps):
-                    mean, covariance = kf.filter_update(
-                        mean, covariance, observation=np.ma.masked
+                    mean, covariance = self._step_filter(
+                        track_id, kf, mean, covariance, np.ma.masked
                     )
                     mean = self._cap_velocity(mean, velocity_cap)
             except Exception as e:  # pragma: no cover - numerical edge cases
