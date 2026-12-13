@@ -3519,6 +3519,9 @@ def _run_in_memory_new_flow(
         source = LabelsProvider(
             labels=source_str,
             batch_size=kwargs.get("batch_size", 4),
+            # Read one video after the other (suggestions can alternate between
+            # videos); `predict` puts the output back in order.
+            group_by_shape=True,
             only_labeled_frames=bool(kwargs.get("only_labeled_frames")),
             only_suggested_frames=bool(kwargs.get("only_suggested_frames")),
             exclude_user_labeled=bool(kwargs.get("exclude_user_labeled")),

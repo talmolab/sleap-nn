@@ -25,8 +25,9 @@ import os
 import queue
 import threading
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from typing import (
     TYPE_CHECKING,
@@ -85,6 +86,52 @@ def _check_video_readable_cached(video: "sio.Video", frames: Optional[list]) -> 
             pass
 
 
+# Most private video copies a ``LabelsProvider`` prefetch thread keeps open at a time.
+# Each one of a video file holds a decoder: tens of MB and a set of threads.
+_MAX_OPEN_COPIES = 8
+
+
+@contextmanager
+def _closing_new_reader(backend: Any) -> Iterator[None]:
+    """Close the reader the block opens on ``backend``, unless it had one before.
+
+    Asking a sleap-io backend for its ``shape`` or ``fps`` can open a reader, which
+    then stays open. The backend itself stays usable: it reopens on the next read.
+    """
+    inner = getattr(backend, "inner", backend)  # A crop reads through its `inner`.
+    had_reader = getattr(inner, "_open_reader", None) is not None
+    try:
+        yield
+    finally:
+        close = getattr(inner, "close", None)
+        if not had_reader and close is not None:
+            close()
+
+
+def _shape_and_fps(video: "sio.Video") -> tuple:
+    """``(shape, fps)`` of a video with a ``backend``, leaving no new reader open.
+
+    Taken from what the backend has already read or the labels file recorded. Only
+    what neither has is read from the video, which decodes a frame.
+    """
+    backend, meta = video.backend, video.backend_metadata
+    shape = getattr(backend, "_cached_shape", None)
+    if shape is None:
+        shape = meta.get("shape")
+        grayscale = getattr(backend, "grayscale", None)
+        if shape is not None and grayscale is not None:
+            if (shape[-1] == 1) != bool(grayscale):
+                shape = None  # `grayscale` was changed after the shape was recorded.
+    fps = getattr(backend, "_fps", None)
+    if fps is None:
+        fps = meta.get("fps")
+    if shape is None or fps is None:
+        with _closing_new_reader(backend):
+            shape = getattr(backend, "shape", None) if shape is None else shape
+            fps = getattr(backend, "fps", None) if fps is None else fps
+    return (None if shape is None else tuple(shape)), fps
+
+
 def _clone_video_for_prefetch(video: Any) -> Any:
     """Return a private closed clone of ``video`` without closing/reopening it.
 
@@ -93,7 +140,8 @@ def _clone_video_for_prefetch(video: Any) -> Any:
     ``video.backend``, ``deepcopy(video)``, and restore ``video.backend``
     immediately. This eliminates the close + synchronous reopen cold-start
     penalty on ``MediaVideo`` while keeping ``HDF5Video`` materialized for
-    save-time embedded-image detection. Duck-typed stubs without
+    save-time embedded-image detection. No reader is left open on ``video`` that
+    was not open before (see :func:`_shape_and_fps`). Duck-typed stubs without
     ``backend``/``backend_metadata`` fall back to ``close()`` + ``deepcopy()``
     + ``_reopen_after_thread_local_copy()``.
     """
@@ -103,8 +151,7 @@ def _clone_video_for_prefetch(video: Any) -> Any:
         try:
             meta["dataset"] = getattr(backend, "dataset", None)
             meta["grayscale"] = getattr(backend, "grayscale", None)
-            meta["shape"] = getattr(backend, "shape", None)
-            meta["fps"] = getattr(backend, "fps", None)
+            meta["shape"], meta["fps"] = _shape_and_fps(video)
             from sleap_io.io.video_reading import CropVideoBackend
 
             if isinstance(backend, CropVideoBackend):
@@ -718,13 +765,15 @@ class VideoProvider:
 def _recorded_frame_hw(video: "sio.Video") -> tuple:
     """``(height, width)`` a video records for its frames, or ``(0, 0)``.
 
-    Read from the saved backend metadata, else from an already-open backend, so
-    no frame is decoded and no backend is opened.
+    Read from the saved backend metadata, so nothing is decoded. Without it, the
+    video's backend (if any) is asked, which can decode a frame but leaves no new
+    reader open.
     """
     shape = (getattr(video, "backend_metadata", None) or {}).get("shape")
     if shape is None and getattr(video, "backend", None) is not None:
         try:
-            shape = video.shape
+            with _closing_new_reader(video.backend):
+                shape = video.shape
         except Exception:  # noqa: BLE001 - a size hint only
             shape = None
     if shape is None or len(shape) < 3:
@@ -794,6 +843,56 @@ class FrameFit:
             sx = sy = float(s)
         scale = np.array([sx * read_w / width, sy * read_h / height], np.float32)
         return x.numpy(), scale, (int(height), int(width))
+
+
+class _PrefetchCopies:
+    """The prefetch thread's private video copies, with only a few open at a time.
+
+    A copy opens its reader on its first read and is closed once the last of
+    ``frames`` in its video has been read, so frames in video order keep one open. At
+    most ``_MAX_OPEN_COPIES`` are open whatever the order: the least recently used one
+    is closed first, and reopens if it is read again. Not thread-safe: ask for a copy
+    and read from it on one thread.
+
+    Args:
+        copies: ``{id(original video): its copy}``.
+        frames: The ``LabeledFrame``s that will be read, in order.
+    """
+
+    def __init__(self, copies: dict, frames: list):
+        self._copies = copies
+        self._last_frame = {id(lf.video): id(lf) for lf in frames}
+        # Keys of the copies that may be open, least recently used first; the value
+        # is whether the last frame of the video was asked for.
+        self._in_use: "OrderedDict[int, bool]" = OrderedDict()
+
+    def video_for(self, lf) -> Any:
+        """The copy to read ``lf`` from; earlier ones may be closed, so read it now."""
+        key = id(lf.video)
+        video = self._copies[key]
+        for other in [k for k, done in self._in_use.items() if done and k != key]:
+            self._close(other)
+        if key not in self._in_use and len(self._in_use) >= _MAX_OPEN_COPIES:
+            self._close(next(iter(self._in_use)))
+        self._in_use[key] = self._last_frame.get(key) == id(lf)
+        self._in_use.move_to_end(key)
+        return video
+
+    def close(self) -> None:
+        """Close every copy that is still open."""
+        for key in list(self._in_use):
+            self._close(key)
+
+    def _close(self, key: int) -> None:
+        del self._in_use[key]
+        video = self._copies[key]
+        # Close the backend's reader only: `Video.close` also drops the backend, after
+        # decoding a frame for its shape.
+        backend = getattr(video, "backend", None)
+        try:
+            (video if backend is None else backend).close()
+        except Exception:  # noqa: BLE001 - best-effort handle cleanup
+            pass
 
 
 @attrs.define
@@ -871,9 +970,11 @@ class LabelsProvider:
             only holds frames of one size, so a file that interleaves sizes
             (e.g. an image-list dataset stored as one ``sio.Video`` per image
             size, then shuffled) otherwise yields batches of about one frame.
-            :attr:`source_positions` then maps each yielded frame back to its
-            position in the unsorted order. Ignored with ``fit``, whose frames all
-            come out one size.
+            It also reads each video in one go, instead of reopening videos that
+            the frames alternate between. :attr:`source_positions` then maps each
+            yielded frame back to its position in the unsorted order. With ``fit``,
+            whose frames all come out one size, the frames are grouped by video
+            only, and not at all if every video is an image list.
         fit: Optional :class:`FrameFit`: read every frame already fitted to the
             model input (reduced-size JPEG decode, then the letterbox / squash
             resize on the CPU). Batches then carry ``frame_scales`` and
@@ -976,19 +1077,27 @@ class LabelsProvider:
                 lf for i, lf in enumerate(self._labeled_frames) if i in positions
             ]
 
-        if self.group_by_shape and self.fit is None:
+        # With `fit`, image lists gain nothing from an order: every frame comes out the
+        # same size and is read from a file of its own.
+        if self.group_by_shape and not (
+            self.fit is not None and self._image_lists_only()
+        ):
             self._group_frames_by_shape()
 
     def _group_frames_by_shape(self) -> None:
         """Stable-sort the frames by (recorded frame size, video index).
 
-        The size is the one the video records (``backend_metadata["shape"]``,
-        else the open backend's shape), so nothing is decoded. Frames whose size
-        is unknown sort by video only. Records the pre-sort positions in
+        The size is the one the video records (see :func:`_recorded_frame_hw`).
+        Frames whose size is unknown sort by video only, as do all frames with
+        ``fit``, which gives them one size. Records the pre-sort positions in
         ``_source_positions`` when the order changed.
         """
         vid_index = {id(v): i for i, v in enumerate(self._sio_labels.videos)}
-        hw_by_video = {id(v): _recorded_frame_hw(v) for v in self._sio_labels.videos}
+        hw_by_video = {}
+        if self.fit is None:
+            hw_by_video = {
+                id(v): _recorded_frame_hw(v) for v in self._sio_labels.videos
+            }
 
         def key(lf) -> tuple:
             return (
@@ -1099,11 +1208,11 @@ class LabelsProvider:
                 share a backend handle with whatever the main thread touches).
                 Defaults to ``lambda lf: lf.image``.
             video_fn: Optional ``(LabeledFrame) -> sio.Video`` override, the same
-                for the ``fit`` path, which reads through the video. Defaults to
-                ``lambda lf: lf.video``.
+                for the ``fit`` path, which reads through the video and then calls
+                it from one thread only. Defaults to ``lambda lf: lf.video``.
         """
         if self.fit is not None:
-            yield from self._read_fitted_batches(video_fn or (lambda lf: lf.video))
+            yield from self._read_fitted_batches(video_fn)
             return
         if image_fn is None:
             image_fn = lambda lf: lf.image  # noqa: E731
@@ -1143,13 +1252,16 @@ class LabelsProvider:
 
         self._warn_unreadable(unreadable)
 
-    def _read_fitted_batches(self, video_fn) -> Iterator[Batch]:
+    def _read_fitted_batches(self, video_fn=None) -> Iterator[Batch]:
         """:meth:`_read_batches` with ``fit``: model-sized frames, read in parallel.
 
         Keeps a bounded number of reads in flight on ``_fit_workers`` threads and
         yields the frames in order, ``batch_size`` at a time (every frame has the
         model's size, so a batch only ends at ``batch_size``). The window is a few
         batches deep so one slow (very large) frame doesn't idle the other threads.
+
+        With a ``video_fn`` there is one thread: ``_PrefetchCopies.video_for`` can
+        close the video that another thread would be reading.
         """
         fit = self.fit
 
@@ -1159,7 +1271,11 @@ class LabelsProvider:
             except IndexError as exc:
                 return exc
 
-        workers = self._fit_workers()
+        if video_fn is None:
+            video_fn = lambda lf: lf.video  # noqa: E731
+            workers = self._fit_workers()
+        else:
+            workers = 1
         frames_iter = iter(self._labeled_frames)
         pending: deque = deque()
         unreadable: list = []
@@ -1302,12 +1418,10 @@ class LabelsProvider:
     def _thread_local_video_map(self) -> dict:
         """Map ``id(original video)`` -> private deep copy for the prefetch thread.
 
-        Mirrors :meth:`VideoProvider._thread_local_video`: closing first drops
-        each video's cached backend handle so ``deepcopy`` clones cheap
-        (path + config) state rather than a live, non-thread-safe handle. Each
-        shared original is reopened afterward (see
-        ``_reopen_after_thread_local_copy``) since it is also what ends up in
-        ``self._sio_labels.videos`` / the final output ``Labels`` for saving.
+        Mirrors :meth:`VideoProvider._thread_local_video`: each copy has the
+        original's (path + config) state but no backend, and opens its own on its
+        first read. The originals keep their backend object, since they also end up
+        in the final output ``Labels`` for saving, but get no open reader here.
         """
         mapping = {}
         for video in self._sio_labels.videos:
@@ -1315,18 +1429,25 @@ class LabelsProvider:
         return mapping
 
     def _prefetch_worker(
-        self, video_map: dict, q: "queue.Queue", stop_event: threading.Event
+        self,
+        copies: Optional[_PrefetchCopies],
+        q: "queue.Queue",
+        stop_event: threading.Event,
     ) -> None:
-        """Decode batches via ``video_map`` onto ``q`` until exhausted or stopped."""
+        """Decode batches onto ``q`` until exhausted or stopped.
 
-        def image_fn(lf):
-            return video_map[id(lf.video)][lf.frame_idx]
-
-        def video_fn(lf):
-            return video_map[id(lf.video)]
-
+        Reads through ``copies`` and closes them at the end, or reads the labels' own
+        videos if ``None``.
+        """
+        if copies is None:
+            batches = self._read_batches()
+        else:
+            batches = self._read_batches(
+                lambda lf: copies.video_for(lf)[lf.frame_idx], copies.video_for
+            )
+        end: Any = _SENTINEL
         try:
-            for batch in self._read_batches(image_fn, video_fn):
+            for batch in batches:
                 while True:
                     if stop_event.is_set():
                         return
@@ -1336,9 +1457,12 @@ class LabelsProvider:
                     except queue.Full:
                         continue
         except BaseException as exc:  # noqa: BLE001 - forwarded to the consumer
-            q.put(_ProducerError(exc))
-            return
-        q.put(_SENTINEL)
+            end = _ProducerError(exc)
+        finally:
+            batches.close()  # First: it waits for the reads in flight with `fit`.
+            if copies is not None:
+                copies.close()
+        q.put(end)
 
     def __iter__(self) -> Iterator[Batch]:
         """Yield batches, prefetching frame decode on a background thread.
@@ -1355,14 +1479,16 @@ class LabelsProvider:
             # The fitted path reads image lists from several threads anyway (see
             # `_image_lists_only`); copying tens of thousands of videos would
             # only delay the first batch.
-            video_map = {id(v): v for v in self._sio_labels.videos}
+            copies = None
         else:
-            video_map = self._thread_local_video_map()
+            copies = _PrefetchCopies(
+                self._thread_local_video_map(), self._labeled_frames
+            )
         q: "queue.Queue" = queue.Queue(maxsize=self.queue_maxsize)
         stop_event = threading.Event()
         thread = threading.Thread(
             target=self._prefetch_worker,
-            args=(video_map, q, stop_event),
+            args=(copies, q, stop_event),
             daemon=True,
         )
         thread.start()

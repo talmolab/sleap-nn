@@ -3422,11 +3422,15 @@ class Predictor:
 
         # A whole-frame detector reads its frames already fitted to the model
         # input, so batches fill whatever the frame sizes. Otherwise frames of
-        # one size are batched together, and the `to_labels` output is put back
-        # in source order below.
+        # one size are batched together. Both read one video after the other, and
+        # the `to_labels` output is put back in source order below (the raw
+        # outputs are not, so fitted frames keep their order for those).
         fit = self._frame_fit()
         provider, auto_videos = self._make_provider(
-            source, frames=frames, group_by_shape=fit is None, fit=fit
+            source,
+            frames=frames,
+            group_by_shape=fit is None or make_labels,
+            fit=fit,
         )
         if videos is None:
             videos = auto_videos
