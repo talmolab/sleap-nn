@@ -561,6 +561,8 @@ def run_part_stage(
         batch_size=batch_size,
         only_predicted_frames=True,
         frame_box_fn=keypoint_frame_box_fn(rule, floors),
+        # One video after the other; the merge below goes by video and frame index.
+        group_by_shape=True,
     )
     predict_kwargs = {"make_labels": True}
     if peak_threshold is not None:

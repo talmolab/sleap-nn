@@ -103,8 +103,9 @@ def _closing_new_reader(backend: Any) -> Iterator[None]:
     try:
         yield
     finally:
-        if not had_reader:
-            inner.close()
+        close = getattr(inner, "close", None)
+        if not had_reader and close is not None:
+            close()
 
 
 def _shape_and_fps(video: "sio.Video") -> tuple:
@@ -850,7 +851,8 @@ class _PrefetchCopies:
     A copy opens its reader on its first read and is closed once the last of
     ``frames`` in its video has been read, so frames in video order keep one open. At
     most ``_MAX_OPEN_COPIES`` are open whatever the order: the least recently used one
-    is closed first, and reopens if it is read again. Not thread-safe.
+    is closed first, and reopens if it is read again. Not thread-safe: ask for a copy
+    and read from it on one thread.
 
     Args:
         copies: ``{id(original video): its copy}``.
@@ -968,9 +970,11 @@ class LabelsProvider:
             only holds frames of one size, so a file that interleaves sizes
             (e.g. an image-list dataset stored as one ``sio.Video`` per image
             size, then shuffled) otherwise yields batches of about one frame.
-            :attr:`source_positions` then maps each yielded frame back to its
-            position in the unsorted order. Ignored with ``fit``, whose frames all
-            come out one size.
+            It also reads each video in one go, instead of reopening videos that
+            the frames alternate between. :attr:`source_positions` then maps each
+            yielded frame back to its position in the unsorted order. With ``fit``,
+            whose frames all come out one size, the frames are grouped by video
+            only, and not at all if every video is an image list.
         fit: Optional :class:`FrameFit`: read every frame already fitted to the
             model input (reduced-size JPEG decode, then the letterbox / squash
             resize on the CPU). Batches then carry ``frame_scales`` and
@@ -1073,19 +1077,27 @@ class LabelsProvider:
                 lf for i, lf in enumerate(self._labeled_frames) if i in positions
             ]
 
-        if self.group_by_shape and self.fit is None:
+        # With `fit`, image lists gain nothing from an order: every frame comes out the
+        # same size and is read from a file of its own.
+        if self.group_by_shape and not (
+            self.fit is not None and self._image_lists_only()
+        ):
             self._group_frames_by_shape()
 
     def _group_frames_by_shape(self) -> None:
         """Stable-sort the frames by (recorded frame size, video index).
 
-        The size is the one the video records (``backend_metadata["shape"]``,
-        else the open backend's shape), so nothing is decoded. Frames whose size
-        is unknown sort by video only. Records the pre-sort positions in
+        The size is the one the video records (see :func:`_recorded_frame_hw`).
+        Frames whose size is unknown sort by video only, as do all frames with
+        ``fit``, which gives them one size. Records the pre-sort positions in
         ``_source_positions`` when the order changed.
         """
         vid_index = {id(v): i for i, v in enumerate(self._sio_labels.videos)}
-        hw_by_video = {id(v): _recorded_frame_hw(v) for v in self._sio_labels.videos}
+        hw_by_video = {}
+        if self.fit is None:
+            hw_by_video = {
+                id(v): _recorded_frame_hw(v) for v in self._sio_labels.videos
+            }
 
         def key(lf) -> tuple:
             return (
@@ -1196,11 +1208,11 @@ class LabelsProvider:
                 share a backend handle with whatever the main thread touches).
                 Defaults to ``lambda lf: lf.image``.
             video_fn: Optional ``(LabeledFrame) -> sio.Video`` override, the same
-                for the ``fit`` path, which reads through the video. Defaults to
-                ``lambda lf: lf.video``.
+                for the ``fit`` path, which reads through the video and then calls
+                it from one thread only. Defaults to ``lambda lf: lf.video``.
         """
         if self.fit is not None:
-            yield from self._read_fitted_batches(video_fn or (lambda lf: lf.video))
+            yield from self._read_fitted_batches(video_fn)
             return
         if image_fn is None:
             image_fn = lambda lf: lf.image  # noqa: E731
@@ -1240,13 +1252,16 @@ class LabelsProvider:
 
         self._warn_unreadable(unreadable)
 
-    def _read_fitted_batches(self, video_fn) -> Iterator[Batch]:
+    def _read_fitted_batches(self, video_fn=None) -> Iterator[Batch]:
         """:meth:`_read_batches` with ``fit``: model-sized frames, read in parallel.
 
         Keeps a bounded number of reads in flight on ``_fit_workers`` threads and
         yields the frames in order, ``batch_size`` at a time (every frame has the
         model's size, so a batch only ends at ``batch_size``). The window is a few
         batches deep so one slow (very large) frame doesn't idle the other threads.
+
+        With a ``video_fn`` there is one thread: ``_PrefetchCopies.video_for`` can
+        close the video that another thread would be reading.
         """
         fit = self.fit
 
@@ -1256,7 +1271,11 @@ class LabelsProvider:
             except IndexError as exc:
                 return exc
 
-        workers = self._fit_workers()
+        if video_fn is None:
+            video_fn = lambda lf: lf.video  # noqa: E731
+            workers = self._fit_workers()
+        else:
+            workers = 1
         frames_iter = iter(self._labeled_frames)
         pending: deque = deque()
         unreadable: list = []
@@ -1420,13 +1439,13 @@ class LabelsProvider:
         Reads through ``copies`` and closes them at the end, or reads the labels' own
         videos if ``None``.
         """
-        video_fn = (lambda lf: lf.video) if copies is None else copies.video_for
-
-        def image_fn(lf):
-            return video_fn(lf)[lf.frame_idx]
-
+        if copies is None:
+            batches = self._read_batches()
+        else:
+            batches = self._read_batches(
+                lambda lf: copies.video_for(lf)[lf.frame_idx], copies.video_for
+            )
         end: Any = _SENTINEL
-        batches = self._read_batches(image_fn, video_fn)
         try:
             for batch in batches:
                 while True:
