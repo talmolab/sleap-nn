@@ -336,6 +336,8 @@ def test_predict_only_suggested_frames_routes_to_predict(tmp_path):
         assert source == mock_provider.return_value
         provider_kwargs = mock_provider.call_args[1]
         assert provider_kwargs["only_suggested_frames"] is True
+        # Frames are read one video after the other, not a reader per video (#965).
+        assert provider_kwargs["group_by_shape"] is True
 
 
 def test_predict_gui_emits_json_progress(tmp_path):
