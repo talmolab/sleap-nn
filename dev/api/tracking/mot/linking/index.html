@@ -10447,7 +10447,7 @@ detections (<code>.track</code> set or <code>None</code>) of ONE video.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p><code>"pose"</code> or <code>"mask"</code>.</p>
+                <p><code>"pose"</code>, <code>"mask"</code> or <code>"bbox"</code>.</p>
               </div>
             </td>
             <td>
@@ -11019,7 +11019,7 @@ here). Requires <code>calibration</code>. Entries are not modified.</p>
 </span><span id="__span-0-1911"><a id="__codelineno-0-1911" name="__codelineno-0-1911"></a><span class="sd">    Args:</span>
 </span><span id="__span-0-1912"><a id="__codelineno-0-1912" name="__codelineno-0-1912"></a><span class="sd">        frames: ``(frame_idx, objects)`` per frame in temporal order: the tracked</span>
 </span><span id="__span-0-1913"><a id="__codelineno-0-1913" name="__codelineno-0-1913"></a><span class="sd">            detections (``.track`` set or ``None``) of ONE video.</span>
-</span><span id="__span-0-1914"><a id="__codelineno-0-1914" name="__codelineno-0-1914"></a><span class="sd">        carrier: ``&quot;pose&quot;`` or ``&quot;mask&quot;``.</span>
+</span><span id="__span-0-1914"><a id="__codelineno-0-1914" name="__codelineno-0-1914"></a><span class="sd">        carrier: ``&quot;pose&quot;``, ``&quot;mask&quot;`` or ``&quot;bbox&quot;``.</span>
 </span><span id="__span-0-1915"><a id="__codelineno-0-1915" name="__codelineno-0-1915"></a><span class="sd">        calibration: The video&#39;s calibration (computes one from ``frames`` if</span>
 </span><span id="__span-0-1916"><a id="__codelineno-0-1916" name="__codelineno-0-1916"></a><span class="sd">            ``None``, with ``time_base`` and ``body_size``). Appearance is used</span>
 </span><span id="__span-0-1917"><a id="__codelineno-0-1917" name="__codelineno-0-1917"></a><span class="sd">            only where it reports ``appearance_for_linking``. Its resolved</span>

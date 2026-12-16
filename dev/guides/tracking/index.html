@@ -2062,6 +2062,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#bounding-boxes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bounding boxes
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -10358,6 +10369,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#bounding-boxes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bounding boxes
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -10743,13 +10765,13 @@ ignored.</p>
 <td><code>--features</code></td>
 <td>Features for matching</td>
 <td><code>keypoints</code>, <code>centroids</code>, <code>bboxes</code>, <code>masks</code>, <code>embeddings</code></td>
-<td><code>keypoints</code> (<code>centroids</code> for single-node skeletons, <code>masks</code> for segmentation-only output)</td>
+<td><code>keypoints</code> (<code>centroids</code> for single-node skeletons, <code>masks</code> for segmentation-only output, <code>bboxes</code> for <a href="#bounding-boxes">bounding boxes</a>)</td>
 </tr>
 <tr>
 <td><code>--scoring_method</code></td>
 <td>Similarity scoring method</td>
 <td><code>oks</code>, <code>cosine_sim</code>, <code>iou</code>, <code>mask_iou</code>, <code>euclidean_dist</code></td>
-<td><code>oks</code> (<code>euclidean_dist</code> for single-node skeletons, <code>mask_iou</code> for masks, <code>cosine_sim</code> for <code>--features embeddings</code>)</td>
+<td><code>oks</code> (<code>euclidean_dist</code> for single-node skeletons, <code>mask_iou</code> for masks, <code>iou</code> for bounding boxes, <code>cosine_sim</code> for <code>--features embeddings</code>)</td>
 </tr>
 <tr>
 <td><code>--appearance_weight</code></td>
@@ -11013,13 +11035,45 @@ videos or sessions: each video is tracked on its own, see
 continuous video prefer a geometric <code>--features</code> with <code>--appearance_weight</code>. See the
 <a href="../embedding-tracking/">embedding (re-ID) tracking guide</a> for the full workflow,
 including running the embedding model and tracking in one command.</p>
+<h3 id="bounding-boxes">Bounding boxes<a class="headerlink" href="#bounding-boxes" title="Permanent link">&para;</a></h3>
+<p>The boxes in a file (<code>LabeledFrame.bboxes</code>) are tracked on their own: the boxes a
+<a href="../bbox-detection/">box detector</a> predicts, or boxes you labeled.</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="c1"># Detect and track in one command:</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>video.mp4<span class="w"> </span>-m<span class="w"> </span>models/my_detector/<span class="w"> </span>-t
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="c1"># Track the boxes already in a file:</span>
+</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>boxes.slp<span class="w"> </span>-t
+</span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a><span class="c1"># Any MOT tracker works on boxes too:</span>
+</span><span id="__span-6-6"><a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>boxes.slp<span class="w"> </span>-t<span class="w"> </span>--tracker<span class="w"> </span>bytetrack
+</span></code></pre></div>
+<p>The boxes are tracked when the file holds boxes and no predicted pose, or with
+<code>--features bboxes</code> when it holds boxes. With <code>--tracker classic</code>, <code>--features</code>
+and <code>--scoring_method</code> left unset become <code>bboxes</code> and <code>iou</code>. The IoU is that of the
+boxes themselves (the axis-aligned extent of a rotated box), not of a box drawn
+around a pose. A frame with user-labeled boxes tracks those, and passes its
+predicted boxes through untracked, as for poses.</p>
+<p><strong>A box linked to a pose</strong> (<code>bbox.instance</code>, as in the output of a top-down model
+with boxes, or a box drawn for an instance) is never tracked on its own. After
+tracking, it takes its pose's track and tracking score, and the run logs a warning
+saying how many boxes did. On a file with predicted poses, the poses are tracked
+and every linked box follows its pose.</p>
+<p>On a file <strong>without</strong> boxes, <code>--features bboxes</code> keeps its older meaning with
+<code>--tracker classic</code>: the poses are tracked, scored by the box around their
+visible nodes. With a MOT tracker it is an error, since there are no boxes to
+track.</p>
+<p>Box tracking refuses the options it cannot honor: <code>--use_flow</code> and
+<code>--use_kalman</code>, which shift keypoints (the MOT trackers have a Kalman motion
+model for boxes), and the pose cull/clean/connect options
+(<code>--tracking_pre_cull_to_target</code>, <code>--tracking_clean_instance_count</code>,
+<code>--post_connect_single_breaks</code>). The appearance trackers (<code>deepsort</code>,
+<code>strongsort</code>, <code>botsort</code>, <code>deepocsort</code>) need re-ID vectors on the boxes
+themselves (<code>identity_embedding</code>).</p>
 <hr />
 <h2 id="modern-mot-trackers">Modern MOT trackers<a class="headerlink" href="#modern-mot-trackers" title="Permanent link">&para;</a></h2>
 <p>Besides <code>classic</code>, <code>--tracker</code> accepts seven standard tracking-by-detection
 ("MOT") algorithms. Each is a native numpy/scipy implementation, adapted to pose
-instances and segmentation masks:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>video.mp4<span class="w"> </span>-m<span class="w"> </span>models/centroid/<span class="w"> </span>-m<span class="w"> </span>models/centered_instance/<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="w">    </span>-t<span class="w"> </span>--tracker<span class="w"> </span>bytetrack
+instances, segmentation masks and <a href="#bounding-boxes">bounding boxes</a>:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>video.mp4<span class="w"> </span>-m<span class="w"> </span>models/centroid/<span class="w"> </span>-m<span class="w"> </span>models/centered_instance/<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="w">    </span>-t<span class="w"> </span>--tracker<span class="w"> </span>bytetrack
 </span></code></pre></div>
 <p>All seven share these properties, and differ from <code>classic</code> in the same ways:</p>
 <ul>
@@ -11218,7 +11272,7 @@ warning.</p>
 </tr>
 <tr>
 <td><code>--features</code></td>
-<td>Carrier to track: <code>keypoints</code> (pose instances) or <code>masks</code>. Left unset, the masks are tracked when the file has masks but no predicted poses. Appearance trackers track whichever carrier holds more re-ID vectors. Naming a carrier the labels do not hold is an error.</td>
+<td>Carrier to track: <code>keypoints</code> (pose instances), <code>masks</code> or <code>bboxes</code> (the boxes not linked to a pose). Left unset, the masks are tracked when the file has masks but no predicted poses, else the boxes when it has boxes but no predicted poses. Appearance trackers track whichever carrier holds more re-ID vectors. Naming a carrier the labels do not hold is an error.</td>
 <td>auto</td>
 </tr>
 </tbody>
@@ -11270,7 +11324,7 @@ ignored. Checks that do not need the labels run before any inference:</p>
 holds sleap-nn's settings for animal pose and mask data. <code>paper</code> holds the
 constants published with each algorithm, adapted only where pose or mask geometry
 requires it. Use <code>paper</code> to compare against the literature:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>predictions.slp<span class="w"> </span>-t<span class="w"> </span>--tracker<span class="w"> </span>deepsort<span class="w"> </span>--mot_param<span class="w"> </span><span class="nv">preset</span><span class="o">=</span>paper
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>predictions.slp<span class="w"> </span>-t<span class="w"> </span>--tracker<span class="w"> </span>deepsort<span class="w"> </span>--mot_param<span class="w"> </span><span class="nv">preset</span><span class="o">=</span>paper
 </span></code></pre></div>
 <p>The <code>animal</code> preset:</p>
 <table>
@@ -11423,7 +11477,7 @@ own:</p>
 <td><code>box_padding</code></td>
 <td><code>0.1</code></td>
 <td>all</td>
-<td>Padding added to each side of a keypoint or mask box, as a fraction of <code>max(w, h)</code>.</td>
+<td>Padding added to each side of a keypoint, mask or bounding box, as a fraction of <code>max(w, h)</code>.</td>
 </tr>
 <tr>
 <td><code>kalman</code></td>
@@ -11541,8 +11595,8 @@ own:</p>
 </tr>
 </tbody>
 </table>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>predictions.slp<span class="w"> </span>-t<span class="w"> </span>--tracker<span class="w"> </span>ocsort<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="w">    </span>--mot_param<span class="w"> </span><span class="nv">use_byte</span><span class="o">=</span><span class="nb">true</span><span class="w"> </span>--mot_param<span class="w"> </span><span class="nv">delta_t</span><span class="o">=</span><span class="m">5</span><span class="w"> </span>--mot_param<span class="w"> </span><span class="nv">score_mode</span><span class="o">=</span>instance
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>predictions.slp<span class="w"> </span>-t<span class="w"> </span>--tracker<span class="w"> </span>ocsort<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="w">    </span>--mot_param<span class="w"> </span><span class="nv">use_byte</span><span class="o">=</span><span class="nb">true</span><span class="w"> </span>--mot_param<span class="w"> </span><span class="nv">delta_t</span><span class="o">=</span><span class="m">5</span><span class="w"> </span>--mot_param<span class="w"> </span><span class="nv">score_mode</span><span class="o">=</span>instance
 </span></code></pre></div>
 <h3 id="detection-scores">Detection scores<a class="headerlink" href="#detection-scores" title="Permanent link">&para;</a></h3>
 <p>The score thresholds compare against one confidence per detection, chosen by
@@ -11550,7 +11604,8 @@ own:</p>
 <ul>
 <li><code>auto</code> (default). A predicted pose scores the <strong>mean confidence of its visible
   keypoints</strong>; if none of them has a finite score, the instance score is used. A
-  predicted mask scores its <code>score</code>. A user-labeled <code>Instance</code> scores 1.0.</li>
+  predicted mask or box scores its <code>score</code>. A user-labeled <code>Instance</code>, mask or box
+  scores 1.0.</li>
 <li><code>instance</code>. The detection's own <code>score</code> (1.0 if it has none).</li>
 <li><code>none</code>. Every detection scores 1.0, which turns the score logic off. Use it for
   curated detections, such as ground-truth poses saved as predictions. The CLI
@@ -11594,7 +11649,7 @@ selects the similarity:</p>
 <tbody>
 <tr>
 <td>unset (<code>auto</code>)</td>
-<td><code>iou</code> for masks; <code>centroid</code> for single-node skeletons; <code>iou</code> otherwise</td>
+<td><code>iou</code> for masks and bounding boxes; <code>centroid</code> for single-node skeletons; <code>iou</code> otherwise</td>
 <td></td>
 </tr>
 <tr>
@@ -11674,10 +11729,10 @@ leaves the frame, hides, or crosses another can come back under a new name.
 Identity linking runs <strong>once per video after tracking</strong>, with the whole video in
 view. Every detection's vector already exists at that point, so it can compare
 complete tracklets on both sides of each gap.</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="c1"># Any tracker, classic included:</span>
-</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>predictions.slp<span class="w"> </span>-t<span class="w"> </span>--tracker<span class="w"> </span>ocsort<span class="w"> </span>--link_tracklets
-</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="c1"># Known number of animals: closed set, at most 4 tracks per video:</span>
-</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>predictions.slp<span class="w"> </span>-t<span class="w"> </span>--tracker<span class="w"> </span>bytetrack<span class="w"> </span>--max_tracks<span class="w"> </span><span class="m">4</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="c1"># Any tracker, classic included:</span>
+</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>predictions.slp<span class="w"> </span>-t<span class="w"> </span>--tracker<span class="w"> </span>ocsort<span class="w"> </span>--link_tracklets
+</span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="c1"># Known number of animals: closed set, at most 4 tracks per video:</span>
+</span><span id="__span-10-4"><a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>predictions.slp<span class="w"> </span>-t<span class="w"> </span>--tracker<span class="w"> </span>bytetrack<span class="w"> </span>--max_tracks<span class="w"> </span><span class="m">4</span>
 </span></code></pre></div>
 <p>Linking treats each track as an <strong>identity</strong> made of <strong>tracklets</strong>, which are runs
 of the identity's detections separated by gaps of at most <code>--track_buffer</code> steps.
@@ -11849,30 +11904,30 @@ the provenance record.</p>
 <p>A MOT run, or <code>--link_tracklets</code> with <code>classic</code>, records what each video resolved
 under <code>labels.provenance["tracking"]</code> in the output <code>.slp</code>. The record holds plain
 JSON:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="p">{</span>
-</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>    <span class="s2">&quot;tracker&quot;</span><span class="p">:</span> <span class="s2">&quot;botsort&quot;</span><span class="p">,</span>
-</span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a>    <span class="s2">&quot;carrier&quot;</span><span class="p">:</span> <span class="s2">&quot;pose&quot;</span><span class="p">,</span>
-</span><span id="__span-10-4"><a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a>    <span class="s2">&quot;params&quot;</span><span class="p">:</span> <span class="p">{</span><span class="o">...</span><span class="p">},</span>            <span class="c1"># every resolved MOTParams value (preset + overrides)</span>
-</span><span id="__span-10-5"><a id="__codelineno-10-5" name="__codelineno-10-5" href="#__codelineno-10-5"></a>    <span class="s2">&quot;videos&quot;</span><span class="p">:</span> <span class="p">[</span>
-</span><span id="__span-10-6"><a id="__codelineno-10-6" name="__codelineno-10-6" href="#__codelineno-10-6"></a>        <span class="p">{</span>
-</span><span id="__span-10-7"><a id="__codelineno-10-7" name="__codelineno-10-7" href="#__codelineno-10-7"></a>            <span class="s2">&quot;video&quot;</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>             <span class="c1"># index into labels.videos</span>
-</span><span id="__span-10-8"><a id="__codelineno-10-8" name="__codelineno-10-8" href="#__codelineno-10-8"></a>            <span class="s2">&quot;video_filename&quot;</span><span class="p">:</span> <span class="s2">&quot;video.mp4&quot;</span><span class="p">,</span>
-</span><span id="__span-10-9"><a id="__codelineno-10-9" name="__codelineno-10-9" href="#__codelineno-10-9"></a>            <span class="s2">&quot;kalman&quot;</span><span class="p">:</span> <span class="s2">&quot;xywh&quot;</span><span class="p">,</span>
-</span><span id="__span-10-10"><a id="__codelineno-10-10" name="__codelineno-10-10" href="#__codelineno-10-10"></a>            <span class="s2">&quot;time_base&quot;</span><span class="p">:</span> <span class="s2">&quot;frames&quot;</span><span class="p">,</span>
-</span><span id="__span-10-11"><a id="__codelineno-10-11" name="__codelineno-10-11" href="#__codelineno-10-11"></a>            <span class="s2">&quot;frame_step&quot;</span><span class="p">:</span> <span class="mi">1</span><span class="p">,</span>
-</span><span id="__span-10-12"><a id="__codelineno-10-12" name="__codelineno-10-12" href="#__codelineno-10-12"></a>            <span class="s2">&quot;similarity&quot;</span><span class="p">:</span> <span class="s2">&quot;iou&quot;</span><span class="p">,</span>    <span class="c1"># after `auto` resolution</span>
-</span><span id="__span-10-13"><a id="__codelineno-10-13" name="__codelineno-10-13" href="#__codelineno-10-13"></a>            <span class="s2">&quot;body_size&quot;</span><span class="p">:</span> <span class="mf">61.2</span><span class="p">,</span>
-</span><span id="__span-10-14"><a id="__codelineno-10-14" name="__codelineno-10-14" href="#__codelineno-10-14"></a>            <span class="s2">&quot;body_size_source&quot;</span><span class="p">:</span> <span class="s2">&quot;measured&quot;</span><span class="p">,</span>  <span class="c1"># measured / motion / nn_distance / default / override</span>
-</span><span id="__span-10-15"><a id="__codelineno-10-15" name="__codelineno-10-15" href="#__codelineno-10-15"></a>            <span class="s2">&quot;score_normalizer&quot;</span><span class="p">:</span> <span class="mf">0.83</span><span class="p">,</span>  <span class="c1"># the video&#39;s score q95 (None: raw scores)</span>
-</span><span id="__span-10-16"><a id="__codelineno-10-16" name="__codelineno-10-16" href="#__codelineno-10-16"></a>            <span class="s2">&quot;calibration&quot;</span><span class="p">:</span> <span class="p">{</span><span class="o">...</span><span class="p">},</span>   <span class="c1"># VideoCalibration.as_dict(): status, body_size, gates, ...</span>
-</span><span id="__span-10-17"><a id="__codelineno-10-17" name="__codelineno-10-17" href="#__codelineno-10-17"></a>            <span class="s2">&quot;appearance&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;enabled&quot;</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span> <span class="s2">&quot;reason&quot;</span><span class="p">:</span> <span class="s2">&quot;calibration status=&#39;insufficient&#39;, ...&quot;</span><span class="p">,</span> <span class="o">...</span><span class="p">},</span>
-</span><span id="__span-10-18"><a id="__codelineno-10-18" name="__codelineno-10-18" href="#__codelineno-10-18"></a>            <span class="c1"># for deepocsort, &quot;appearance&quot; also holds &quot;association_term&quot;:</span>
-</span><span id="__span-10-19"><a id="__codelineno-10-19" name="__codelineno-10-19" href="#__codelineno-10-19"></a>            <span class="c1"># &quot;standardized&quot; / &quot;raw_cosine&quot; / &quot;off&quot;</span>
-</span><span id="__span-10-20"><a id="__codelineno-10-20" name="__codelineno-10-20" href="#__codelineno-10-20"></a>            <span class="s2">&quot;linking&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;n_identities_before&quot;</span><span class="p">:</span> <span class="mi">5</span><span class="p">,</span> <span class="s2">&quot;n_identities&quot;</span><span class="p">:</span> <span class="mi">4</span><span class="p">,</span> <span class="s2">&quot;n_merges&quot;</span><span class="p">:</span> <span class="mi">1</span><span class="p">,</span>
-</span><span id="__span-10-21"><a id="__codelineno-10-21" name="__codelineno-10-21" href="#__codelineno-10-21"></a>                        <span class="s2">&quot;n_forced_merges&quot;</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">&quot;n_swaps&quot;</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">&quot;n_untracked&quot;</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">&quot;notes&quot;</span><span class="p">:</span> <span class="p">[</span><span class="o">...</span><span class="p">]},</span>
-</span><span id="__span-10-22"><a id="__codelineno-10-22" name="__codelineno-10-22" href="#__codelineno-10-22"></a>        <span class="p">}</span>
-</span><span id="__span-10-23"><a id="__codelineno-10-23" name="__codelineno-10-23" href="#__codelineno-10-23"></a>    <span class="p">],</span>
-</span><span id="__span-10-24"><a id="__codelineno-10-24" name="__codelineno-10-24" href="#__codelineno-10-24"></a><span class="p">}</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="p">{</span>
+</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>    <span class="s2">&quot;tracker&quot;</span><span class="p">:</span> <span class="s2">&quot;botsort&quot;</span><span class="p">,</span>
+</span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a>    <span class="s2">&quot;carrier&quot;</span><span class="p">:</span> <span class="s2">&quot;pose&quot;</span><span class="p">,</span>
+</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a>    <span class="s2">&quot;params&quot;</span><span class="p">:</span> <span class="p">{</span><span class="o">...</span><span class="p">},</span>            <span class="c1"># every resolved MOTParams value (preset + overrides)</span>
+</span><span id="__span-11-5"><a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a>    <span class="s2">&quot;videos&quot;</span><span class="p">:</span> <span class="p">[</span>
+</span><span id="__span-11-6"><a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a>        <span class="p">{</span>
+</span><span id="__span-11-7"><a id="__codelineno-11-7" name="__codelineno-11-7" href="#__codelineno-11-7"></a>            <span class="s2">&quot;video&quot;</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>             <span class="c1"># index into labels.videos</span>
+</span><span id="__span-11-8"><a id="__codelineno-11-8" name="__codelineno-11-8" href="#__codelineno-11-8"></a>            <span class="s2">&quot;video_filename&quot;</span><span class="p">:</span> <span class="s2">&quot;video.mp4&quot;</span><span class="p">,</span>
+</span><span id="__span-11-9"><a id="__codelineno-11-9" name="__codelineno-11-9" href="#__codelineno-11-9"></a>            <span class="s2">&quot;kalman&quot;</span><span class="p">:</span> <span class="s2">&quot;xywh&quot;</span><span class="p">,</span>
+</span><span id="__span-11-10"><a id="__codelineno-11-10" name="__codelineno-11-10" href="#__codelineno-11-10"></a>            <span class="s2">&quot;time_base&quot;</span><span class="p">:</span> <span class="s2">&quot;frames&quot;</span><span class="p">,</span>
+</span><span id="__span-11-11"><a id="__codelineno-11-11" name="__codelineno-11-11" href="#__codelineno-11-11"></a>            <span class="s2">&quot;frame_step&quot;</span><span class="p">:</span> <span class="mi">1</span><span class="p">,</span>
+</span><span id="__span-11-12"><a id="__codelineno-11-12" name="__codelineno-11-12" href="#__codelineno-11-12"></a>            <span class="s2">&quot;similarity&quot;</span><span class="p">:</span> <span class="s2">&quot;iou&quot;</span><span class="p">,</span>    <span class="c1"># after `auto` resolution</span>
+</span><span id="__span-11-13"><a id="__codelineno-11-13" name="__codelineno-11-13" href="#__codelineno-11-13"></a>            <span class="s2">&quot;body_size&quot;</span><span class="p">:</span> <span class="mf">61.2</span><span class="p">,</span>
+</span><span id="__span-11-14"><a id="__codelineno-11-14" name="__codelineno-11-14" href="#__codelineno-11-14"></a>            <span class="s2">&quot;body_size_source&quot;</span><span class="p">:</span> <span class="s2">&quot;measured&quot;</span><span class="p">,</span>  <span class="c1"># measured / motion / nn_distance / default / override</span>
+</span><span id="__span-11-15"><a id="__codelineno-11-15" name="__codelineno-11-15" href="#__codelineno-11-15"></a>            <span class="s2">&quot;score_normalizer&quot;</span><span class="p">:</span> <span class="mf">0.83</span><span class="p">,</span>  <span class="c1"># the video&#39;s score q95 (None: raw scores)</span>
+</span><span id="__span-11-16"><a id="__codelineno-11-16" name="__codelineno-11-16" href="#__codelineno-11-16"></a>            <span class="s2">&quot;calibration&quot;</span><span class="p">:</span> <span class="p">{</span><span class="o">...</span><span class="p">},</span>   <span class="c1"># VideoCalibration.as_dict(): status, body_size, gates, ...</span>
+</span><span id="__span-11-17"><a id="__codelineno-11-17" name="__codelineno-11-17" href="#__codelineno-11-17"></a>            <span class="s2">&quot;appearance&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;enabled&quot;</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span> <span class="s2">&quot;reason&quot;</span><span class="p">:</span> <span class="s2">&quot;calibration status=&#39;insufficient&#39;, ...&quot;</span><span class="p">,</span> <span class="o">...</span><span class="p">},</span>
+</span><span id="__span-11-18"><a id="__codelineno-11-18" name="__codelineno-11-18" href="#__codelineno-11-18"></a>            <span class="c1"># for deepocsort, &quot;appearance&quot; also holds &quot;association_term&quot;:</span>
+</span><span id="__span-11-19"><a id="__codelineno-11-19" name="__codelineno-11-19" href="#__codelineno-11-19"></a>            <span class="c1"># &quot;standardized&quot; / &quot;raw_cosine&quot; / &quot;off&quot;</span>
+</span><span id="__span-11-20"><a id="__codelineno-11-20" name="__codelineno-11-20" href="#__codelineno-11-20"></a>            <span class="s2">&quot;linking&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;n_identities_before&quot;</span><span class="p">:</span> <span class="mi">5</span><span class="p">,</span> <span class="s2">&quot;n_identities&quot;</span><span class="p">:</span> <span class="mi">4</span><span class="p">,</span> <span class="s2">&quot;n_merges&quot;</span><span class="p">:</span> <span class="mi">1</span><span class="p">,</span>
+</span><span id="__span-11-21"><a id="__codelineno-11-21" name="__codelineno-11-21" href="#__codelineno-11-21"></a>                        <span class="s2">&quot;n_forced_merges&quot;</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">&quot;n_swaps&quot;</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">&quot;n_untracked&quot;</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">&quot;notes&quot;</span><span class="p">:</span> <span class="p">[</span><span class="o">...</span><span class="p">]},</span>
+</span><span id="__span-11-22"><a id="__codelineno-11-22" name="__codelineno-11-22" href="#__codelineno-11-22"></a>        <span class="p">}</span>
+</span><span id="__span-11-23"><a id="__codelineno-11-23" name="__codelineno-11-23" href="#__codelineno-11-23"></a>    <span class="p">],</span>
+</span><span id="__span-11-24"><a id="__codelineno-11-24" name="__codelineno-11-24" href="#__codelineno-11-24"></a><span class="p">}</span>
 </span></code></pre></div>
 <p><code>video</code> is the video's index in <code>labels.videos</code>; a video with no frames has no
 entry. <code>linking</code> appears only when linking ran. A classic run with
@@ -11889,10 +11944,10 @@ the input's record as lineage under <code>provenance["input_provenance"]["tracki
 <h3 id="worked-examples">Worked examples<a class="headerlink" href="#worked-examples" title="Permanent link">&para;</a></h3>
 <p>Detect, embed and track a video in one command. Four animals; appearance-aware
 BoT-SORT; identity linking with a closed set:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>video.mp4<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="w">    </span>-m<span class="w"> </span>models/centroid/<span class="w"> </span>-m<span class="w"> </span>models/centered_instance/<span class="w"> </span>-m<span class="w"> </span>models/embedding/<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a><span class="w">    </span>-t<span class="w"> </span>--tracker<span class="w"> </span>botsort<span class="w"> </span>--link_tracklets<span class="w"> </span>--max_tracks<span class="w"> </span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="w">    </span>-o<span class="w"> </span>tracked.slp
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>video.mp4<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="w">    </span>-m<span class="w"> </span>models/centroid/<span class="w"> </span>-m<span class="w"> </span>models/centered_instance/<span class="w"> </span>-m<span class="w"> </span>models/embedding/<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-12-3"><a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a><span class="w">    </span>-t<span class="w"> </span>--tracker<span class="w"> </span>botsort<span class="w"> </span>--link_tracklets<span class="w"> </span>--max_tracks<span class="w"> </span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-12-4"><a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a><span class="w">    </span>-o<span class="w"> </span>tracked.slp
 </span></code></pre></div>
 <p>This is the fused route of the <a href="../embedding-tracking/#workflow-3-detect-embed-and-track-a-video-fused">embedding tracking
 guide</a>. The
@@ -11902,62 +11957,63 @@ vectors. Linking then joins tracks across gaps and keeps at most 4 per video.
 clarity. Add <code>--save_embeddings slp</code> to keep the vectors for later retracking.</p>
 <p>Retrack an existing prediction file with ByteTrack. No model and no GPU are
 needed:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>predictions.slp<span class="w"> </span>-t<span class="w"> </span>--tracker<span class="w"> </span>bytetrack<span class="w"> </span>-o<span class="w"> </span>bytetrack.slp
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>predictions.slp<span class="w"> </span>-t<span class="w"> </span>--tracker<span class="w"> </span>bytetrack<span class="w"> </span>-o<span class="w"> </span>bytetrack.slp
 </span></code></pre></div>
 <p>Score the result against tracked ground truth. The legacy identity block and the
 TrackEval-faithful <code>mot</code> block (CLEAR-MOT, IDF1, HOTA) are both printed and
 saved:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>sleap-nn<span class="w"> </span>eval-tracking<span class="w"> </span>-g<span class="w"> </span>ground_truth.slp<span class="w"> </span>-p<span class="w"> </span>bytetrack.slp<span class="w"> </span>-s<span class="w"> </span>bytetrack_metrics.json
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>sleap-nn<span class="w"> </span>eval-tracking<span class="w"> </span>-g<span class="w"> </span>ground_truth.slp<span class="w"> </span>-p<span class="w"> </span>bytetrack.slp<span class="w"> </span>-s<span class="w"> </span>bytetrack_metrics.json
 </span></code></pre></div>
 <p>To compare trackers, retrack the <strong>same</strong> prediction file once per tracker and
 score each output. The difference is then the tracker's and not the detector's.</p>
 <hr />
 <h2 id="track-only-mode">Track-Only Mode<a class="headerlink" href="#track-only-mode" title="Permanent link">&para;</a></h2>
 <p>Assign tracks to existing predictions (no inference):</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>labels.slp<span class="w"> </span>--tracking
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>labels.slp<span class="w"> </span>--tracking
 </span></code></pre></div>
 <p>Note: Omit <code>--model_paths</code> for track-only mode.</p>
 <p>Each video is tracked independently: a track never spans two videos, and track
 names continue across videos (<code>track_0</code>, <code>track_1</code> in the first; <code>track_2</code>, … in the
 next) so no two videos share one. Everything tracking does not assign -- masks
-on a pose-tracked file, ROIs, centroids, suggestions -- is carried through to the
-output unchanged.</p>
+on a pose-tracked file, boxes not linked to a pose, ROIs, centroids, suggestions --
+is carried through to the output unchanged. A box linked to a pose takes the
+pose's track.</p>
 <p>With specific frames:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>labels.slp<span class="w"> </span>-t<span class="w"> </span>--frames<span class="w"> </span><span class="m">0</span>-100<span class="w"> </span>--video_index<span class="w"> </span><span class="m">0</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>labels.slp<span class="w"> </span>-t<span class="w"> </span>--frames<span class="w"> </span><span class="m">0</span>-100<span class="w"> </span>--video_index<span class="w"> </span><span class="m">0</span>
 </span></code></pre></div>
 <hr />
 <h2 id="limit-instances">Limit Instances<a class="headerlink" href="#limit-instances" title="Permanent link">&para;</a></h2>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="c1"># Maximum 5 instances per frame</span>
-</span><span id="__span-16-2"><a id="__codelineno-16-2" name="__codelineno-16-2" href="#__codelineno-16-2"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>video.mp4<span class="w"> </span>-m<span class="w"> </span>models/<span class="w"> </span>--max_instances<span class="w"> </span><span class="m">5</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a><span class="c1"># Maximum 5 instances per frame</span>
+</span><span id="__span-17-2"><a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>video.mp4<span class="w"> </span>-m<span class="w"> </span>models/<span class="w"> </span>--max_instances<span class="w"> </span><span class="m">5</span>
 </span></code></pre></div>
 <hr />
 <h2 id="example-configurations">Example Configurations<a class="headerlink" href="#example-configurations" title="Permanent link">&para;</a></h2>
 <h3 id="fast-animals">Fast Animals<a class="headerlink" href="#fast-animals" title="Permanent link">&para;</a></h3>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>video.mp4<span class="w"> </span>-m<span class="w"> </span>models/<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-17-2"><a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a><span class="w">    </span>-t<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-17-3"><a id="__codelineno-17-3" name="__codelineno-17-3" href="#__codelineno-17-3"></a><span class="w">    </span>--use_flow<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-17-4"><a id="__codelineno-17-4" name="__codelineno-17-4" href="#__codelineno-17-4"></a><span class="w">    </span>--of_img_scale<span class="w"> </span><span class="m">0</span>.5
-</span></code></pre></div>
-<h3 id="crowded-scenes">Crowded Scenes<a class="headerlink" href="#crowded-scenes" title="Permanent link">&para;</a></h3>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-18-1"><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>video.mp4<span class="w"> </span>-m<span class="w"> </span>models/<span class="w"> </span><span class="se">\</span>
 </span><span id="__span-18-2"><a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a><span class="w">    </span>-t<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-18-3"><a id="__codelineno-18-3" name="__codelineno-18-3" href="#__codelineno-18-3"></a><span class="w">    </span>--candidates_method<span class="w"> </span>local_queues<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-18-4"><a id="__codelineno-18-4" name="__codelineno-18-4" href="#__codelineno-18-4"></a><span class="w">    </span>--tracking_window_size<span class="w"> </span><span class="m">10</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-18-5"><a id="__codelineno-18-5" name="__codelineno-18-5" href="#__codelineno-18-5"></a><span class="w">    </span>--max_tracks<span class="w"> </span><span class="m">10</span>
+</span><span id="__span-18-3"><a id="__codelineno-18-3" name="__codelineno-18-3" href="#__codelineno-18-3"></a><span class="w">    </span>--use_flow<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-18-4"><a id="__codelineno-18-4" name="__codelineno-18-4" href="#__codelineno-18-4"></a><span class="w">    </span>--of_img_scale<span class="w"> </span><span class="m">0</span>.5
 </span></code></pre></div>
-<h3 id="high-accuracy">High Accuracy<a class="headerlink" href="#high-accuracy" title="Permanent link">&para;</a></h3>
+<h3 id="crowded-scenes">Crowded Scenes<a class="headerlink" href="#crowded-scenes" title="Permanent link">&para;</a></h3>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-19-1"><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>video.mp4<span class="w"> </span>-m<span class="w"> </span>models/<span class="w"> </span><span class="se">\</span>
 </span><span id="__span-19-2"><a id="__codelineno-19-2" name="__codelineno-19-2" href="#__codelineno-19-2"></a><span class="w">    </span>-t<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-19-3"><a id="__codelineno-19-3" name="__codelineno-19-3" href="#__codelineno-19-3"></a><span class="w">    </span>--scoring_method<span class="w"> </span>oks<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-19-4"><a id="__codelineno-19-4" name="__codelineno-19-4" href="#__codelineno-19-4"></a><span class="w">    </span>--scoring_reduction<span class="w"> </span>mean<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-19-5"><a id="__codelineno-19-5" name="__codelineno-19-5" href="#__codelineno-19-5"></a><span class="w">    </span>--track_matching_method<span class="w"> </span>hungarian
+</span><span id="__span-19-3"><a id="__codelineno-19-3" name="__codelineno-19-3" href="#__codelineno-19-3"></a><span class="w">    </span>--candidates_method<span class="w"> </span>local_queues<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-19-4"><a id="__codelineno-19-4" name="__codelineno-19-4" href="#__codelineno-19-4"></a><span class="w">    </span>--tracking_window_size<span class="w"> </span><span class="m">10</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-19-5"><a id="__codelineno-19-5" name="__codelineno-19-5" href="#__codelineno-19-5"></a><span class="w">    </span>--max_tracks<span class="w"> </span><span class="m">10</span>
+</span></code></pre></div>
+<h3 id="high-accuracy">High Accuracy<a class="headerlink" href="#high-accuracy" title="Permanent link">&para;</a></h3>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-20-1"><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>video.mp4<span class="w"> </span>-m<span class="w"> </span>models/<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-20-2"><a id="__codelineno-20-2" name="__codelineno-20-2" href="#__codelineno-20-2"></a><span class="w">    </span>-t<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-20-3"><a id="__codelineno-20-3" name="__codelineno-20-3" href="#__codelineno-20-3"></a><span class="w">    </span>--scoring_method<span class="w"> </span>oks<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-20-4"><a id="__codelineno-20-4" name="__codelineno-20-4" href="#__codelineno-20-4"></a><span class="w">    </span>--scoring_reduction<span class="w"> </span>mean<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-20-5"><a id="__codelineno-20-5" name="__codelineno-20-5" href="#__codelineno-20-5"></a><span class="w">    </span>--track_matching_method<span class="w"> </span>hungarian
 </span></code></pre></div>
 <hr />
 <h2 id="evaluating-identity-persistence">Evaluating Identity Persistence<a class="headerlink" href="#evaluating-identity-persistence" title="Permanent link">&para;</a></h2>
 <p><code>sleap-nn eval</code> scores detection and localization -- whether the animal was found,
 and where. It says nothing about whether a track kept the <strong>right</strong> animal.
 <code>sleap-nn eval-tracking</code> scores that:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-20-1"><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a>sleap-nn<span class="w"> </span>eval-tracking<span class="w"> </span>-g<span class="w"> </span>ground_truth.slp<span class="w"> </span>-p<span class="w"> </span>tracked_predictions.slp
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-21-1"><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a>sleap-nn<span class="w"> </span>eval-tracking<span class="w"> </span>-g<span class="w"> </span>ground_truth.slp<span class="w"> </span>-p<span class="w"> </span>tracked_predictions.slp
 </span></code></pre></div>
 <p>Both files must be tracked: the ground truth needs <code>track</code> set on the detections
 you want scored, and the prediction needs tracks from <code>sleap-nn track</code> or
@@ -12190,12 +12246,12 @@ be scored as extra trajectories.</p>
 actually moved across the arena between two "consecutive" frames. Every
 index-based check passes and the metrics come out looking authoritative.</p>
 <p><code>eval-tracking</code> measures this and warns. The check is exposed directly:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-21-1"><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sleap_nn.evaluation</span><span class="w"> </span><span class="kn">import</span> <span class="n">motion_diagnostic</span>
-</span><span id="__span-21-2"><a id="__codelineno-21-2" name="__codelineno-21-2" href="#__codelineno-21-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">sleap_io</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">sio</span>
-</span><span id="__span-21-3"><a id="__codelineno-21-3" name="__codelineno-21-3" href="#__codelineno-21-3"></a>
-</span><span id="__span-21-4"><a id="__codelineno-21-4" name="__codelineno-21-4" href="#__codelineno-21-4"></a><span class="n">motion_diagnostic</span><span class="p">(</span><span class="n">sio</span><span class="o">.</span><span class="n">load_slp</span><span class="p">(</span><span class="s2">&quot;labels.slp&quot;</span><span class="p">),</span> <span class="s2">&quot;pose&quot;</span><span class="p">)</span>
-</span><span id="__span-21-5"><a id="__codelineno-21-5" name="__codelineno-21-5" href="#__codelineno-21-5"></a><span class="c1"># continuous video:     {&#39;step_over_size&#39;: 0.06, &#39;is_continuous&#39;: True, ...}</span>
-</span><span id="__span-21-6"><a id="__codelineno-21-6" name="__codelineno-21-6" href="#__codelineno-21-6"></a><span class="c1"># sparse training split: {&#39;step_over_size&#39;: 8.74, &#39;is_continuous&#39;: False, ...}</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-22-1"><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sleap_nn.evaluation</span><span class="w"> </span><span class="kn">import</span> <span class="n">motion_diagnostic</span>
+</span><span id="__span-22-2"><a id="__codelineno-22-2" name="__codelineno-22-2" href="#__codelineno-22-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">sleap_io</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">sio</span>
+</span><span id="__span-22-3"><a id="__codelineno-22-3" name="__codelineno-22-3" href="#__codelineno-22-3"></a>
+</span><span id="__span-22-4"><a id="__codelineno-22-4" name="__codelineno-22-4" href="#__codelineno-22-4"></a><span class="n">motion_diagnostic</span><span class="p">(</span><span class="n">sio</span><span class="o">.</span><span class="n">load_slp</span><span class="p">(</span><span class="s2">&quot;labels.slp&quot;</span><span class="p">),</span> <span class="s2">&quot;pose&quot;</span><span class="p">)</span>
+</span><span id="__span-22-5"><a id="__codelineno-22-5" name="__codelineno-22-5" href="#__codelineno-22-5"></a><span class="c1"># continuous video:     {&#39;step_over_size&#39;: 0.06, &#39;is_continuous&#39;: True, ...}</span>
+</span><span id="__span-22-6"><a id="__codelineno-22-6" name="__codelineno-22-6" href="#__codelineno-22-6"></a><span class="c1"># sparse training split: {&#39;step_over_size&#39;: 8.74, &#39;is_continuous&#39;: False, ...}</span>
 </span></code></pre></div>
 <p><code>step_over_size</code> is how far the same animal moves per frame relative to its
 own body size. At the high end, consecutive detections of one animal do not
@@ -12210,39 +12266,39 @@ a renumbered <code>.pkg.slp</code> split (every gap reads as 1) still is.
 animal -- the value <code>--euclidean_scale</code> asks for.</p>
 </div>
 <h3 id="python-api">Python API<a class="headerlink" href="#python-api" title="Permanent link">&para;</a></h3>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-22-1"><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">sleap_io</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">sio</span>
-</span><span id="__span-22-2"><a id="__codelineno-22-2" name="__codelineno-22-2" href="#__codelineno-22-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sleap_nn.evaluation</span><span class="w"> </span><span class="kn">import</span> <span class="n">identity_metrics</span>
-</span><span id="__span-22-3"><a id="__codelineno-22-3" name="__codelineno-22-3" href="#__codelineno-22-3"></a>
-</span><span id="__span-22-4"><a id="__codelineno-22-4" name="__codelineno-22-4" href="#__codelineno-22-4"></a><span class="n">gt</span> <span class="o">=</span> <span class="n">sio</span><span class="o">.</span><span class="n">load_slp</span><span class="p">(</span><span class="s2">&quot;ground_truth.slp&quot;</span><span class="p">)</span>
-</span><span id="__span-22-5"><a id="__codelineno-22-5" name="__codelineno-22-5" href="#__codelineno-22-5"></a><span class="n">pred</span> <span class="o">=</span> <span class="n">sio</span><span class="o">.</span><span class="n">load_slp</span><span class="p">(</span><span class="s2">&quot;tracked_predictions.slp&quot;</span><span class="p">)</span>
-</span><span id="__span-22-6"><a id="__codelineno-22-6" name="__codelineno-22-6" href="#__codelineno-22-6"></a>
-</span><span id="__span-22-7"><a id="__codelineno-22-7" name="__codelineno-22-7" href="#__codelineno-22-7"></a><span class="n">metrics</span> <span class="o">=</span> <span class="n">identity_metrics</span><span class="p">(</span><span class="n">gt</span><span class="p">,</span> <span class="n">pred</span><span class="p">,</span> <span class="s2">&quot;pose&quot;</span><span class="p">)</span>
-</span><span id="__span-22-8"><a id="__codelineno-22-8" name="__codelineno-22-8" href="#__codelineno-22-8"></a><span class="nb">print</span><span class="p">(</span><span class="n">metrics</span><span class="o">.</span><span class="n">summary</span><span class="p">())</span>
-</span><span id="__span-22-9"><a id="__codelineno-22-9" name="__codelineno-22-9" href="#__codelineno-22-9"></a><span class="c1"># IDSW=32  IDF1=0.8491 (P=0.8491 R=0.8491; matched-only 0.8491)  MT/PT/ML=5/0/0 ...</span>
-</span><span id="__span-22-10"><a id="__codelineno-22-10" name="__codelineno-22-10" href="#__codelineno-22-10"></a>
-</span><span id="__span-22-11"><a id="__codelineno-22-11" name="__codelineno-22-11" href="#__codelineno-22-11"></a><span class="n">metrics</span><span class="o">.</span><span class="n">as_dict</span><span class="p">()[</span><span class="s2">&quot;id_switches&quot;</span><span class="p">]</span>  <span class="c1"># 32</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-23-1"><a id="__codelineno-23-1" name="__codelineno-23-1" href="#__codelineno-23-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">sleap_io</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">sio</span>
+</span><span id="__span-23-2"><a id="__codelineno-23-2" name="__codelineno-23-2" href="#__codelineno-23-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sleap_nn.evaluation</span><span class="w"> </span><span class="kn">import</span> <span class="n">identity_metrics</span>
+</span><span id="__span-23-3"><a id="__codelineno-23-3" name="__codelineno-23-3" href="#__codelineno-23-3"></a>
+</span><span id="__span-23-4"><a id="__codelineno-23-4" name="__codelineno-23-4" href="#__codelineno-23-4"></a><span class="n">gt</span> <span class="o">=</span> <span class="n">sio</span><span class="o">.</span><span class="n">load_slp</span><span class="p">(</span><span class="s2">&quot;ground_truth.slp&quot;</span><span class="p">)</span>
+</span><span id="__span-23-5"><a id="__codelineno-23-5" name="__codelineno-23-5" href="#__codelineno-23-5"></a><span class="n">pred</span> <span class="o">=</span> <span class="n">sio</span><span class="o">.</span><span class="n">load_slp</span><span class="p">(</span><span class="s2">&quot;tracked_predictions.slp&quot;</span><span class="p">)</span>
+</span><span id="__span-23-6"><a id="__codelineno-23-6" name="__codelineno-23-6" href="#__codelineno-23-6"></a>
+</span><span id="__span-23-7"><a id="__codelineno-23-7" name="__codelineno-23-7" href="#__codelineno-23-7"></a><span class="n">metrics</span> <span class="o">=</span> <span class="n">identity_metrics</span><span class="p">(</span><span class="n">gt</span><span class="p">,</span> <span class="n">pred</span><span class="p">,</span> <span class="s2">&quot;pose&quot;</span><span class="p">)</span>
+</span><span id="__span-23-8"><a id="__codelineno-23-8" name="__codelineno-23-8" href="#__codelineno-23-8"></a><span class="nb">print</span><span class="p">(</span><span class="n">metrics</span><span class="o">.</span><span class="n">summary</span><span class="p">())</span>
+</span><span id="__span-23-9"><a id="__codelineno-23-9" name="__codelineno-23-9" href="#__codelineno-23-9"></a><span class="c1"># IDSW=32  IDF1=0.8491 (P=0.8491 R=0.8491; matched-only 0.8491)  MT/PT/ML=5/0/0 ...</span>
+</span><span id="__span-23-10"><a id="__codelineno-23-10" name="__codelineno-23-10" href="#__codelineno-23-10"></a>
+</span><span id="__span-23-11"><a id="__codelineno-23-11" name="__codelineno-23-11" href="#__codelineno-23-11"></a><span class="n">metrics</span><span class="o">.</span><span class="n">as_dict</span><span class="p">()[</span><span class="s2">&quot;id_switches&quot;</span><span class="p">]</span>  <span class="c1"># 32</span>
 </span></code></pre></div>
 <p>Comparing tracker settings is the common case, so there is a table renderer for it:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-23-1"><a id="__codelineno-23-1" name="__codelineno-23-1" href="#__codelineno-23-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sleap_nn.evaluation</span><span class="w"> </span><span class="kn">import</span> <span class="n">compare_identity_metrics</span>
-</span><span id="__span-23-2"><a id="__codelineno-23-2" name="__codelineno-23-2" href="#__codelineno-23-2"></a>
-</span><span id="__span-23-3"><a id="__codelineno-23-3" name="__codelineno-23-3" href="#__codelineno-23-3"></a><span class="nb">print</span><span class="p">(</span><span class="n">compare_identity_metrics</span><span class="p">({</span>
-</span><span id="__span-23-4"><a id="__codelineno-23-4" name="__codelineno-23-4" href="#__codelineno-23-4"></a>    <span class="s2">&quot;fixed_window&quot;</span><span class="p">:</span> <span class="n">identity_metrics</span><span class="p">(</span><span class="n">gt</span><span class="p">,</span> <span class="n">pred_fixed</span><span class="p">,</span> <span class="s2">&quot;pose&quot;</span><span class="p">),</span>
-</span><span id="__span-23-5"><a id="__codelineno-23-5" name="__codelineno-23-5" href="#__codelineno-23-5"></a>    <span class="s2">&quot;flow&quot;</span><span class="p">:</span> <span class="n">identity_metrics</span><span class="p">(</span><span class="n">gt</span><span class="p">,</span> <span class="n">pred_flow</span><span class="p">,</span> <span class="s2">&quot;pose&quot;</span><span class="p">),</span>
-</span><span id="__span-23-6"><a id="__codelineno-23-6" name="__codelineno-23-6" href="#__codelineno-23-6"></a>    <span class="s2">&quot;kalman&quot;</span><span class="p">:</span> <span class="n">identity_metrics</span><span class="p">(</span><span class="n">gt</span><span class="p">,</span> <span class="n">pred_kalman</span><span class="p">,</span> <span class="s2">&quot;pose&quot;</span><span class="p">),</span>
-</span><span id="__span-23-7"><a id="__codelineno-23-7" name="__codelineno-23-7" href="#__codelineno-23-7"></a><span class="p">}))</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-24-1"><a id="__codelineno-24-1" name="__codelineno-24-1" href="#__codelineno-24-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sleap_nn.evaluation</span><span class="w"> </span><span class="kn">import</span> <span class="n">compare_identity_metrics</span>
+</span><span id="__span-24-2"><a id="__codelineno-24-2" name="__codelineno-24-2" href="#__codelineno-24-2"></a>
+</span><span id="__span-24-3"><a id="__codelineno-24-3" name="__codelineno-24-3" href="#__codelineno-24-3"></a><span class="nb">print</span><span class="p">(</span><span class="n">compare_identity_metrics</span><span class="p">({</span>
+</span><span id="__span-24-4"><a id="__codelineno-24-4" name="__codelineno-24-4" href="#__codelineno-24-4"></a>    <span class="s2">&quot;fixed_window&quot;</span><span class="p">:</span> <span class="n">identity_metrics</span><span class="p">(</span><span class="n">gt</span><span class="p">,</span> <span class="n">pred_fixed</span><span class="p">,</span> <span class="s2">&quot;pose&quot;</span><span class="p">),</span>
+</span><span id="__span-24-5"><a id="__codelineno-24-5" name="__codelineno-24-5" href="#__codelineno-24-5"></a>    <span class="s2">&quot;flow&quot;</span><span class="p">:</span> <span class="n">identity_metrics</span><span class="p">(</span><span class="n">gt</span><span class="p">,</span> <span class="n">pred_flow</span><span class="p">,</span> <span class="s2">&quot;pose&quot;</span><span class="p">),</span>
+</span><span id="__span-24-6"><a id="__codelineno-24-6" name="__codelineno-24-6" href="#__codelineno-24-6"></a>    <span class="s2">&quot;kalman&quot;</span><span class="p">:</span> <span class="n">identity_metrics</span><span class="p">(</span><span class="n">gt</span><span class="p">,</span> <span class="n">pred_kalman</span><span class="p">,</span> <span class="s2">&quot;pose&quot;</span><span class="p">),</span>
+</span><span id="__span-24-7"><a id="__codelineno-24-7" name="__codelineno-24-7" href="#__codelineno-24-7"></a><span class="p">}))</span>
 </span></code></pre></div>
 <p>Always compare arms over the <strong>same</strong> detections -- retrack one prediction file
 with different tracker settings rather than re-running inference -- so the
 difference you read is the tracker's and not the detector's. In Python,
 <code>apply_tracking</code> / <code>Predictor.retrack</code> track the <code>Labels</code> you pass <strong>in place</strong>
 (and return it), so give each arm its own copy:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-24-1"><a id="__codelineno-24-1" name="__codelineno-24-1" href="#__codelineno-24-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sleap_nn.inference.tracking</span><span class="w"> </span><span class="kn">import</span> <span class="n">TrackerConfig</span><span class="p">,</span> <span class="n">apply_tracking</span>
-</span><span id="__span-24-2"><a id="__codelineno-24-2" name="__codelineno-24-2" href="#__codelineno-24-2"></a>
-</span><span id="__span-24-3"><a id="__codelineno-24-3" name="__codelineno-24-3" href="#__codelineno-24-3"></a><span class="n">untracked</span> <span class="o">=</span> <span class="n">sio</span><span class="o">.</span><span class="n">load_slp</span><span class="p">(</span><span class="s2">&quot;predictions.slp&quot;</span><span class="p">)</span>
-</span><span id="__span-24-4"><a id="__codelineno-24-4" name="__codelineno-24-4" href="#__codelineno-24-4"></a><span class="n">arms</span> <span class="o">=</span> <span class="p">{</span>
-</span><span id="__span-24-5"><a id="__codelineno-24-5" name="__codelineno-24-5" href="#__codelineno-24-5"></a>    <span class="n">w</span><span class="p">:</span> <span class="n">apply_tracking</span><span class="p">(</span><span class="n">untracked</span><span class="o">.</span><span class="n">copy</span><span class="p">(),</span> <span class="n">TrackerConfig</span><span class="p">(</span><span class="n">appearance_weight</span><span class="o">=</span><span class="n">w</span><span class="p">))</span>
-</span><span id="__span-24-6"><a id="__codelineno-24-6" name="__codelineno-24-6" href="#__codelineno-24-6"></a>    <span class="k">for</span> <span class="n">w</span> <span class="ow">in</span> <span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">0.3</span><span class="p">)</span>
-</span><span id="__span-24-7"><a id="__codelineno-24-7" name="__codelineno-24-7" href="#__codelineno-24-7"></a><span class="p">}</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-25-1"><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">sleap_nn.inference.tracking</span><span class="w"> </span><span class="kn">import</span> <span class="n">TrackerConfig</span><span class="p">,</span> <span class="n">apply_tracking</span>
+</span><span id="__span-25-2"><a id="__codelineno-25-2" name="__codelineno-25-2" href="#__codelineno-25-2"></a>
+</span><span id="__span-25-3"><a id="__codelineno-25-3" name="__codelineno-25-3" href="#__codelineno-25-3"></a><span class="n">untracked</span> <span class="o">=</span> <span class="n">sio</span><span class="o">.</span><span class="n">load_slp</span><span class="p">(</span><span class="s2">&quot;predictions.slp&quot;</span><span class="p">)</span>
+</span><span id="__span-25-4"><a id="__codelineno-25-4" name="__codelineno-25-4" href="#__codelineno-25-4"></a><span class="n">arms</span> <span class="o">=</span> <span class="p">{</span>
+</span><span id="__span-25-5"><a id="__codelineno-25-5" name="__codelineno-25-5" href="#__codelineno-25-5"></a>    <span class="n">w</span><span class="p">:</span> <span class="n">apply_tracking</span><span class="p">(</span><span class="n">untracked</span><span class="o">.</span><span class="n">copy</span><span class="p">(),</span> <span class="n">TrackerConfig</span><span class="p">(</span><span class="n">appearance_weight</span><span class="o">=</span><span class="n">w</span><span class="p">))</span>
+</span><span id="__span-25-6"><a id="__codelineno-25-6" name="__codelineno-25-6" href="#__codelineno-25-6"></a>    <span class="k">for</span> <span class="n">w</span> <span class="ow">in</span> <span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">0.3</span><span class="p">)</span>
+</span><span id="__span-25-7"><a id="__codelineno-25-7" name="__codelineno-25-7" href="#__codelineno-25-7"></a><span class="p">}</span>
 </span></code></pre></div>
 <hr />
 <h2 id="troubleshooting">Troubleshooting<a class="headerlink" href="#troubleshooting" title="Permanent link">&para;</a></h2>

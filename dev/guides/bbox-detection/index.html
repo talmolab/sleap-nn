@@ -10372,9 +10372,11 @@ list are decoded at &frac12;, &frac14; or &#8539; size, as in <code>bbox_detr</c
 then letterboxed (or squashed) on the CPU, on 8 threads for image lists. Every
 frame comes out the same size, so batches fill whatever the mix of image sizes.
 The boxes are mapped back to each frame's original pixels.</p>
-<p>Tracking is not supported for detector output (the tracker works on poses and
-masks). The legacy <code>sleap-nn track</code> / <code>run_inference</code> pipeline refuses detectors and
-points to <code>sleap-nn predict</code>.</p>
+<p>Detector output can be tracked: add <code>-t</code> (and optionally <code>--tracker</code>, e.g.
+<code>--tracker bytetrack</code>) and the boxes are tracked by their IoU. See <a href="../tracking/#bounding-boxes">Bounding
+boxes</a> in the tracking guide. The legacy <code>sleap-nn
+track</code> / <code>run_inference</code> pipeline refuses detectors and points to <code>sleap-nn
+predict</code>.</p>
 <h3 id="export-onnx-tensorrt">Export (ONNX / TensorRT)<a class="headerlink" href="#export-onnx-tensorrt" title="Permanent link">&para;</a></h3>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>sleap-nn<span class="w"> </span><span class="nb">export</span><span class="w"> </span>models/my_detector<span class="w"> </span>-o<span class="w"> </span>models/my_detector/exported<span class="w"> </span>--format<span class="w"> </span>onnx
 </span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-m<span class="w"> </span>models/my_detector/exported<span class="w"> </span>-i<span class="w"> </span>video.mp4<span class="w"> </span>-o<span class="w"> </span>boxes.slp
