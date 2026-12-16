@@ -11617,6 +11617,13 @@ URL's file name.</p>
 <td><code>auto</code></td>
 </tr>
 <tr>
+<td><code>--chirality_sign_enforce</code></td>
+<td>Top-down</td>
+<td>Optional post-hoc 2D anatomical chirality guard for non-factored pose models: <code>none</code> (default, off), <code>positive</code> (bottom-up camera), or <code>negative</code> (top-down camera); swaps configured L/R keypoint pairs when the 2D signed ear/body cross product disagrees with the declared view (alias <code>--chirality-sign-enforce</code>)</td>
+<td><code>none</code>, <code>positive</code>, <code>negative</code></td>
+<td><code>none</code></td>
+</tr>
+<tr>
 <td><code>--pose_nms_oks_threshold</code></td>
 <td>Top-down</td>
 <td>Stage-2 Pose-OKS duplicate NMS threshold in <code>[0, 1]</code> for top-down inference (alias <code>--pose-nms-oks-threshold</code>)</td>
@@ -12270,7 +12277,7 @@ exist there: they are ignored without a warning. Refined-peaks
 paired with an exported detector/centroid directory) run natively and honor
 <code>--peak_threshold</code>, <code>--probpose_threshold</code>, <code>--probpose_vis_threshold</code>,
 <code>--probpose_drop_occluded</code>, <code>--probpose_score_mode</code>, <code>--probpose_save_metadata</code>,
-<code>--chirality_view</code>, <code>--pose_nms_oks_threshold</code>, and <code>--pose_nms_box_iou</code> post-graph; exported
+<code>--chirality_view</code>, <code>--chirality_sign_enforce</code>, <code>--pose_nms_oks_threshold</code>, and <code>--pose_nms_box_iou</code> post-graph; exported
 keypoint <code>bbox_detr</code> detectors also honor <code>--bbox_vis_beta</code>, <code>--peak_threshold</code>,
 and <code>--bbox_nms_iou</code>. <code>--nodes</code> / <code>--node_prefix</code> keep the selected nodes of the
 full graph's outputs (<code>single_instance</code>, <code>centered_instance</code> and combined top-down
