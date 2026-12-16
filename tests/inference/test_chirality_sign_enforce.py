@@ -543,3 +543,214 @@ def test_centered_instance_layer_chirality_sign_enforce_and_cli():
     }
     assert "--chirality-sign-enforce" in opt_strings
     assert "--chirality_sign_enforce" in opt_strings
+
+
+class _MockProbPoseBackend:
+    """Backend emitting positive-handedness predictions + 3-ch ProbPose + E[OKS]."""
+
+    device = "cpu"
+    dtype = torch.float32
+    runtime = "mock"
+    input_channels = 3
+
+    def __init__(self, *, refined_peaks: bool, probs: torch.Tensor, pts: torch.Tensor):
+        self.outputs_refined_peaks = refined_peaks
+        self.does_baked_postproc = refined_peaks
+        self._probs = probs  # (N, 3) in (0, 1)
+        self._pts = pts  # (N, 2) multiples of output_stride=4
+        self._eoks = 0.84
+
+    def to(self, device=None, dtype=None):
+        """Return self (no device moves)."""
+        return self
+
+    def warmup(self, input_shape):
+        """No-op warmup."""
+
+    def __call__(self, x):
+        """Return either refined-peaks dict or raw confmaps + ProbPoseHead logits."""
+        B = x.shape[0]
+        N = self._pts.shape[0]
+        if self.outputs_refined_peaks:
+            return {
+                "peaks_px": self._pts.unsqueeze(0).expand(B, -1, -1).clone(),
+                "peak_vals": torch.full((B, N), 0.9, dtype=torch.float32),
+                "probpose": self._probs.unsqueeze(0).expand(B, -1, -1).clone(),
+                "probpose_eoks": torch.full((B,), self._eoks, dtype=torch.float32),
+            }
+        # Raw confmap path: place sharp isolated peaks at (x/4, y/4) on a 16x16 grid.
+        confmaps = torch.zeros((B, N, 16, 16), dtype=torch.float32)
+        for ni in range(N):
+            gx = int(round(float(self._pts[ni, 0]) / 4.0))
+            gy = int(round(float(self._pts[ni, 1]) / 4.0))
+            confmaps[:, ni, gy, gx] = 0.9
+        pp_logits = torch.logit(self._probs.clamp(1e-4, 1.0 - 1e-4))
+        eoks_logit = torch.logit(torch.tensor(self._eoks, dtype=torch.float32))
+        return {
+            "CenteredInstanceConfmapsHead": confmaps,
+            "ProbPoseHead": pp_logits.unsqueeze(0).expand(B, -1, -1).clone(),
+            "ProbPoseEOKS": eoks_logit.expand(B).clone(),
+        }
+
+
+@pytest.mark.parametrize("refined_peaks", [True, False])
+def test_chirality_sign_enforce_swaps_probpose_and_visibility_in_lockstep(
+    refined_peaks,
+):
+    """Swapping L/R moves coords, calibrated scores, Point.visible, and metadata together."""
+    import json
+
+    import numpy as np
+
+    skel = sio.Skeleton(
+        nodes=["nose", "left_ear", "right_ear", "tail_base"],
+        symmetries=[("left_ear", "right_ear")],
+    )
+    # Multiples of stride=4 so raw peak finding matches exact pixel coords.
+    # nose=(32, 8), tail_base=(32, 52) -> u=(0, -44); left_ear=(44, 20), right_ear=(20, 20)
+    # -> v=(+24, 0), u x v = +1056 > 0 (positive handedness).
+    pts = torch.tensor(
+        [[32.0, 8.0], [44.0, 20.0], [20.0, 20.0], [32.0, 52.0]], dtype=torch.float32
+    )
+    # left_ear is occluded (p_vis=0.20 < 0.5), right_ear is visible (p_vis=0.88 >= 0.5).
+    probs = torch.tensor(
+        [
+            [0.99, 0.97, 0.01],  # nose
+            [0.91, 0.20, 0.04],  # left_ear (occluded)
+            [0.96, 0.88, 0.02],  # right_ear (visible)
+            [0.95, 0.93, 0.03],  # tail_base
+        ],
+        dtype=torch.float32,
+    )
+
+    def _run(sign_enforce: str):
+        layer = CenteredInstanceLayer(
+            backend=_MockProbPoseBackend(
+                refined_peaks=refined_peaks, probs=probs, pts=pts
+            ),
+            output_stride=4,
+            preprocess_config=PreprocessConfig(scale=1.0),
+            postprocess_config=PostprocessConfig(
+                peak_threshold=0.0,
+                refinement="none",
+                probpose_vis_threshold=0.5,
+                probpose_score_mode="visible",
+                probpose_save_metadata="all",
+                chirality_sign_enforce=sign_enforce,
+            ),
+        )
+        _attach_chirality_geometry_from_skeleton(layer, skel)
+        out = layer.predict(torch.zeros((1, 3, 64, 64), dtype=torch.uint8))
+        return out, out.to_instances(skeleton=skel)[0]
+
+    # Target "negative": triggers L/R swap on all four outputs in lockstep.
+    out_sw, inst_sw = _run("negative")
+    xy_sw = inst_sw.numpy(invisible_as_nan=False)
+    assert xy_sw[1, 0] == pytest.approx(20.0, abs=1e-3)
+    assert xy_sw[2, 0] == pytest.approx(44.0, abs=1e-3)
+    # Visibility flags swapped: left_ear is now visible, right_ear is now occluded.
+    assert list(inst_sw.points["visible"]) == [True, True, False, True]
+    assert list(out_sw.pred_point_visible[0, 0].tolist()) == [True, True, False, True]
+    # Calibrated scores (p_visible) swapped alongside coordinates.
+    assert np.allclose(inst_sw.points["score"], [0.97, 0.88, 0.20, 0.93], atol=1e-3)
+    # ProbPose per-node JSON metadata arrays swapped in lockstep.
+    assert np.allclose(
+        json.loads(inst_sw.metadata["probpose_in_crop"]),
+        [0.99, 0.96, 0.91, 0.95],
+        atol=1e-3,
+    )
+    assert np.allclose(
+        json.loads(inst_sw.metadata["probpose_visible"]),
+        [0.97, 0.88, 0.20, 0.93],
+        atol=1e-3,
+    )
+    assert np.allclose(
+        json.loads(inst_sw.metadata["probpose_oob"]),
+        [0.01, 0.02, 0.04, 0.03],
+        atol=1e-3,
+    )
+    assert inst_sw.metadata["probpose_eoks"] == pytest.approx(0.84, abs=1e-3)
+
+    # Control ("positive"): no swap; original order preserved.
+    _, inst_keep = _run("positive")
+    xy_keep = inst_keep.numpy(invisible_as_nan=False)
+    assert xy_keep[1, 0] == pytest.approx(44.0, abs=1e-3)
+    assert xy_keep[2, 0] == pytest.approx(20.0, abs=1e-3)
+    assert list(inst_keep.points["visible"]) == [True, False, True, True]
+    assert np.allclose(inst_keep.points["score"], [0.97, 0.20, 0.88, 0.93], atol=1e-3)
+    assert np.allclose(
+        json.loads(inst_keep.metadata["probpose_visible"]),
+        [0.97, 0.20, 0.88, 0.93],
+        atol=1e-3,
+    )
+
+
+def test_chirality_sign_enforce_lockstep_with_drop_occluded():
+    """Dropped occluded NaN points swap to the opposite side with visibility & metadata."""
+    import json
+
+    import numpy as np
+
+    skel = sio.Skeleton(
+        nodes=[
+            "nose",
+            "left_ear",
+            "right_ear",
+            "left_paw",
+            "right_paw",
+            "tail_base",
+        ],
+        symmetries=[("left_ear", "right_ear"), ("left_paw", "right_paw")],
+    )
+    pts = torch.tensor(
+        [
+            [32.0, 8.0],  # nose
+            [44.0, 20.0],  # left_ear (positive handedness)
+            [20.0, 20.0],  # right_ear
+            [40.0, 36.0],  # left_paw (occluded -> dropped to NaN)
+            [24.0, 36.0],  # right_paw (visible)
+            [32.0, 52.0],  # tail_base
+        ],
+        dtype=torch.float32,
+    )
+    probs = torch.tensor(
+        [
+            [0.99, 0.98, 0.01],
+            [0.95, 0.92, 0.02],
+            [0.94, 0.91, 0.03],
+            [0.88, 0.15, 0.05],  # left_paw occluded
+            [0.93, 0.86, 0.04],  # right_paw visible
+            [0.97, 0.96, 0.01],
+        ],
+        dtype=torch.float32,
+    )
+    layer = CenteredInstanceLayer(
+        backend=_MockProbPoseBackend(refined_peaks=True, probs=probs, pts=pts),
+        output_stride=4,
+        preprocess_config=PreprocessConfig(scale=1.0),
+        postprocess_config=PostprocessConfig(
+            peak_threshold=0.0,
+            probpose_vis_threshold=0.5,
+            probpose_drop_occluded=True,
+            probpose_score_mode="in_crop",
+            probpose_save_metadata="all",
+            chirality_sign_enforce="negative",
+        ),
+    )
+    _attach_chirality_geometry_from_skeleton(layer, skel)
+    out = layer.predict(torch.zeros((1, 3, 64, 64), dtype=torch.uint8))
+    inst = out.to_instances(skeleton=skel)[0]
+    xy = inst.numpy(invisible_as_nan=False)
+
+    # After swap: left_paw gets right_paw's finite coords (24, 36) + visible=True;
+    # right_paw gets left_paw's dropped NaN + visible=False + NaN score.
+    assert np.allclose(xy[3], [24.0, 36.0], atol=1e-3)
+    assert np.isnan(xy[4]).all()
+    assert list(inst.points["visible"]) == [True, True, True, True, False, True]
+    assert inst.points["score"][3] == pytest.approx(0.93, abs=1e-3)
+    assert np.isnan(inst.points["score"][4])
+    assert np.allclose(
+        json.loads(inst.metadata["probpose_visible"]),
+        [0.98, 0.91, 0.92, 0.86, 0.15, 0.96],
+        atol=1e-3,
+    )
