@@ -542,3 +542,82 @@ def test_cli_probpose_drop_occluded_forwarding(monkeypatch, tmp_path, flag):
     assert isinstance(result.exception, _Stop), result.output
     # An omitted flag must not override the model's config with False.
     assert captured["probpose_drop_occluded"] is (True if flag else None)
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Non-streaming part merge keeps ProbPose visibility and metadata
+# ─────────────────────────────────────────────────────────────────────────
+
+
+def test_merge_part_predictions_keeps_visibility_and_probpose_metadata():
+    from sleap_nn.inference.keypoint_crops import (
+        KeypointCropRule,
+        instance_boxes,
+        merge_part_predictions,
+    )
+
+    sk = sio.Skeleton(["a", "b", "c"])
+    video = sio.Video(filename="fake.mp4")
+    insts = []
+    # Only node c (not used by the crop rule) is occluded, so the boxes stay put.
+    for off, vis in ((0.0, [True, True, False]), (10.0, [True, True, True])):
+        inst = sio.PredictedInstance.from_numpy(
+            np.array([[off, off], [off + 1, off], [off, off + 2]]),
+            skeleton=sk,
+            point_scores=np.ones(3),
+            score=0.9,
+        )
+        inst.points["visible"] = np.array(vis)
+        inst.metadata = {
+            "probpose_eoks": 0.8,
+            "probpose_in_crop": json.dumps([0.9, 0.8, 0.7]),
+            "probpose_visible": json.dumps([0.9, 0.2, 0.7]),
+            "probpose_oob": json.dumps([0.1, 0.2]),  # wrong length: dropped
+        }
+        insts.append(inst)
+    lf = sio.LabeledFrame(video=video, frame_idx=3, instances=insts)
+    base = sio.Labels([lf], videos=[video], skeletons=[sk])
+    rule = KeypointCropRule(center=["a"], reference=["b"], scale=1.0)
+    boxes, _, _ = instance_boxes(lf, rule)
+
+    # One part instance, for body instance 0: tip0 occluded, tip1 not located.
+    part_sk = sio.Skeleton(["tip0", "tip1"])
+    p = sio.PredictedInstance.from_numpy(
+        np.array([[100.0, 200.0], [np.nan, np.nan]]),
+        skeleton=part_sk,
+        point_scores=np.array([0.5, np.nan]),
+        score=0.7,
+    )
+    p.points["visible"] = np.array([False, False])
+    p.metadata = {"probpose_in_crop": json.dumps([0.6, None])}
+    box = sio.PredictedBoundingBox.from_xyxy(*boxes[0], score=0.7, instance=p)
+    plf = sio.LabeledFrame(video=video, frame_idx=3, instances=[p], bboxes=[box])
+    part = sio.Labels([plf], videos=[video], skeletons=[part_sk])
+
+    merged, counts = merge_part_predictions(base, part, rule, part_prefix="t/")
+    assert counts["n_merged"] == 1
+    m0, m1 = merged[0].instances
+    assert m0.points["visible"].tolist() == [True, True, False, False, False]
+    assert m1.points["visible"].tolist() == [True, True, True, False, False]
+    # The occluded body point keeps its coordinates.
+    np.testing.assert_allclose(m0.numpy(invisible_as_nan=False)[2], [0.0, 2.0])
+    for m in (m0, m1):
+        meta = dict(m.metadata)
+        assert meta["probpose_eoks"] == 0.8
+        assert "probpose_oob" not in meta
+        assert json.loads(meta["probpose_visible"]) == [0.9, 0.2, 0.7, None, None]
+    assert json.loads(m0.metadata["probpose_in_crop"]) == [0.9, 0.8, 0.7, 0.6, None]
+    assert json.loads(m1.metadata["probpose_in_crop"]) == [0.9, 0.8, 0.7, None, None]
+
+    # Without ProbPose, visibility is the located points, as before.
+    for inst in insts:
+        inst.points["visible"] = ~np.isnan(inst.points["xy"]).all(axis=-1)
+        inst.metadata = {}
+    p.points["visible"] = ~np.isnan(p.points["xy"]).all(axis=-1)
+    p.metadata = {}
+    merged, counts = merge_part_predictions(base, part, rule, part_prefix="t/")
+    assert counts["n_merged"] == 1
+    m0, m1 = merged[0].instances
+    assert m0.points["visible"].tolist() == [True, True, True, True, False]
+    assert m1.points["visible"].tolist() == [True, True, True, False, False]
+    assert dict(m0.metadata) == {} and dict(m1.metadata) == {}

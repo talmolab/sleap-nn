@@ -370,6 +370,52 @@ def _merged_skeleton(
     return sk, part_names
 
 
+# Instance metadata holding one JSON-encoded value per node (see
+# ``Outputs._instances_from_numpy``); merged instances extend them to the part nodes.
+_PER_NODE_METADATA_KEYS = ("probpose_in_crop", "probpose_visible", "probpose_oob")
+
+
+def _merged_part_metadata(
+    inst: sio.PredictedInstance,
+    pinst: Optional[sio.PredictedInstance],
+    n_body: int,
+    n_part: int,
+) -> Dict[str, Any]:
+    """The body instance's metadata, per-node arrays extended to the part nodes.
+
+    Per-node arrays take the part instance's values when it has a same-length
+    array under the same key, else ``null`` for every part node. A body array whose
+    length is not the body node count cannot be aligned and is dropped.
+    """
+    import json
+
+    meta = dict(getattr(inst, "metadata", None) or {})
+    part_meta = (
+        dict(getattr(pinst, "metadata", None) or {}) if pinst is not None else {}
+    )
+    for key in _PER_NODE_METADATA_KEYS:
+        if key not in meta:
+            continue
+        try:
+            body_vals = json.loads(meta[key])
+        except (TypeError, ValueError):
+            body_vals = None
+        if not isinstance(body_vals, list) or len(body_vals) != n_body:
+            logger.debug(f"Dropping metadata {key!r}: not one value per body node.")
+            del meta[key]
+            continue
+        part_vals: Any = None
+        if key in part_meta:
+            try:
+                part_vals = json.loads(part_meta[key])
+            except (TypeError, ValueError):
+                part_vals = None
+        if not isinstance(part_vals, list) or len(part_vals) != n_part:
+            part_vals = [None] * n_part
+        meta[key] = json.dumps(body_vals + part_vals, separators=(",", ":"))
+    return meta
+
+
 def merge_part_predictions(
     base: sio.Labels,
     part: sio.Labels,
@@ -428,10 +474,11 @@ def merge_part_predictions(
             if key not in skeletons:
                 skeletons[key] = _merged_skeleton(inst.skeleton, part_sk, part_prefix)
             sk, _ = skeletons[key]
-            xys = inst.numpy(scores=True)
+            # Occluded points (visible=False) keep their coordinates.
+            xys = inst.numpy(scores=True, invisible_as_nan=False)
             pinst = by_inst.get(id(inst))
             if pinst is not None:
-                pxys = pinst.numpy(scores=True)
+                pxys = pinst.numpy(scores=True, invisible_as_nan=False)
                 n_merged += 1
             else:
                 pxys = np.full((len(part_sk.node_names), 3), np.nan)
@@ -444,6 +491,20 @@ def merge_part_predictions(
                 track=inst.track,
                 tracking_score=getattr(inst, "tracking_score", None),
             )
+            # Keep the body's per-point visibility (e.g. ProbPose occlusion flags);
+            # part points are visible where the part instance says so and located.
+            bvis = np.asarray(inst.points["visible"], dtype=bool) & np.isfinite(
+                xys[:, :2]
+            ).all(axis=-1)
+            pvis = (
+                np.asarray(pinst.points["visible"], dtype=bool)
+                if pinst is not None
+                else np.zeros(len(pxys), dtype=bool)
+            ) & np.isfinite(pxys[:, :2]).all(axis=-1)
+            new.points["visible"] = np.concatenate([bvis, pvis])
+            meta = _merged_part_metadata(inst, pinst, len(xys), len(pxys))
+            if meta and hasattr(new, "metadata"):
+                new.metadata = meta
             relink[id(inst)] = new
             new_insts.append(new)
             n_inst += 1
