@@ -2104,13 +2104,19 @@ _DETECTION_STACK_CARRIERS = (
     ("centroid", "pose"),
     ("centered_instance", "pose"),
     ("multi_class_topdown", "pose"),
+    # A box detector alone emits boxes; with a pose model (top-down with boxes)
+    # the stack emits poses (listed first) and each box takes its pose's track.
+    ("bbox_centernet", "bbox"),
+    ("bbox_ssd", "bbox"),
+    ("bbox_detr", "bbox"),
 )
 
 
 def _detection_stack_output(detection_dirs, centroid_only: bool = False):
     """``(carrier, model_types)`` a fused route's detection stack will emit.
 
-    ``carrier`` is ``"pose"`` or ``"mask"`` (see ``_DETECTION_STACK_CARRIERS``), or
+    ``carrier`` is ``"pose"``, ``"mask"`` or ``"bbox"`` (see
+    ``_DETECTION_STACK_CARRIERS``), or
     ``None`` when it cannot be determined (an export directory, an unreadable
     config, an unknown model type): the early check it feeds then stays silent and
     ``apply_tracking`` validates the real labels.
@@ -2173,7 +2179,12 @@ def _check_fused_tracking_early(
         predict_embedding_carrier,
     )
     from sleap_nn.inference.loaders import _load_training_config
-    from sleap_nn.inference.tracking import MASK_CARRIER, check_tracking_plan
+    from sleap_nn.inference.tracking import (
+        BBOX_CARRIER,
+        MASK_CARRIER,
+        POSE_CARRIER,
+        check_tracking_plan,
+    )
 
     carrier, types = _detection_stack_output(detection_dirs, centroid_only)
     if carrier is None:
@@ -2191,7 +2202,8 @@ def _check_fused_tracking_early(
         check_tracking_plan(
             tracker_config,
             has_masks=carrier == MASK_CARRIER,
-            has_predicted_instances=carrier != MASK_CARRIER,
+            has_predicted_instances=carrier == POSE_CARRIER,
+            has_boxes=carrier == BBOX_CARRIER,
             vector_carrier=vector_carrier,
             vectors_from="the only carrier the detection stack emits",
             vectors_kept=vectors_kept,

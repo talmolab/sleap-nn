@@ -223,7 +223,7 @@ class BaseMOTTracker:
 
     Attributes:
         params: Resolved :class:`MOTParams`.
-        carrier: ``"pose"`` or ``"mask"``.
+        carrier: ``"pose"``, ``"mask"`` or ``"bbox"``.
         n_nodes: Skeleton size (pose), ``None`` if unknown.
         kf: The Kalman filter in use.
         kalman_kind: Its name (``"xywh"``, ``"xyah"`` or ``"xysr"``).
@@ -259,7 +259,7 @@ class BaseMOTTracker:
 
         Args:
             params: Resolved parameters (see :meth:`MOTParams.for_tracker`).
-            carrier: ``"pose"`` or ``"mask"``.
+            carrier: ``"pose"``, ``"mask"`` or ``"bbox"``.
             n_nodes: Skeleton size for pose detections (``None`` if unknown; then
                 taken from the detections).
 
@@ -302,7 +302,7 @@ class BaseMOTTracker:
         self._delta_counts: Dict[int, int] = {}
 
         self._similarity_kind: Optional[str] = None
-        if carrier == "mask" or self.n_nodes is not None:
+        if carrier in ("mask", "bbox") or self.n_nodes is not None:
             self._similarity_kind = self._resolve_similarity(self.n_nodes)
 
         # Running body-size evidence without calibration: raw-box diagonals,
@@ -1233,10 +1233,11 @@ class BaseMOTTracker:
     def _resolve_similarity(self, n_nodes: Optional[int]) -> str:
         """Resolve ``params.similarity`` for the carrier and skeleton size."""
         kind = self.params.similarity
-        if self.carrier == "mask":
+        if self.carrier in ("mask", "bbox"):
             if kind == "oks":
+                what = "masks" if self.carrier == "mask" else "bounding boxes"
                 logger.warning(
-                    "similarity='oks' needs keypoints; using 'iou' on masks."
+                    f"similarity='oks' needs keypoints; using 'iou' on {what}."
                 )
                 return "iou"
             return "iou" if kind == "auto" else kind

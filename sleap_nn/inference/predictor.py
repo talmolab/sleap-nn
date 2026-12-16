@@ -3845,14 +3845,9 @@ class Predictor:
                 "for tracking."
             )
 
-        # The tracker operates on poses and masks; a detector emits boxes only.
-        if self.tracker_config is not None and self._is_bbox_layer():
-            raise ValueError(
-                "Tracking is not supported for bounding-box detectors (bbox_*): "
-                "the tracker operates on sio.PredictedInstance / "
-                "sio.PredictedSegmentationMask objects, and this model emits "
-                "sio.PredictedBoundingBox objects."
-            )
+        # A bounding-box detector (bbox_*) emits sio.PredictedBoundingBox objects
+        # to LabeledFrame.bboxes and no pose; apply_tracking detects the box-only
+        # labels and tracks the boxes by box IoU, so tracking is supported.
 
         # Segmentation emits sio.PredictedSegmentationMask objects to
         # LabeledFrame.masks; apply_tracking auto-detects the mask-only labels
