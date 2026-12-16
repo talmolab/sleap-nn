@@ -10704,8 +10704,8 @@ def _get_balanced_dataloaders(
             )
             if frame_weight_key is not None and frame_weights is None:
                 raise ValueError(
-                    "balanced_sampler.frame_weight_key is for bbox_* and "
-                    "crop_pipeline='warp' models."
+                    "balanced_sampler.frame_weight_key is for bbox_* models "
+                    "and crop_pipeline='warp' models."
                 )
             if frame_weights is not None:
                 # `balanced_sampler.frame_weight_key` (experimental).

@@ -330,6 +330,16 @@ class ModelTrainer:
             def _load_lazy(path: str) -> sio.Labels:
                 lb = sio.load_slp(path, open_videos=False)
                 for v in lb.videos:
+                    # Embedded pkg.slp videos store backend_metadata["filename"] = "."
+                    # when loaded with open_videos=False. Resolve "." to the source
+                    # pkg.slp path so saving labels_gt.*.slp with
+                    # restore_original_videos=False still points to the source file.
+                    if (
+                        isinstance(v.backend_metadata, dict)
+                        and v.backend_metadata.get("filename") == "."
+                        and v.filename
+                    ):
+                        v.backend_metadata["filename"] = v.filename
                     v.open_backend = True
                     if getattr(v, "shape", None) is None:
                         try:
