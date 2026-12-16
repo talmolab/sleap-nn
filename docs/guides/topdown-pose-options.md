@@ -190,8 +190,11 @@ and `Outputs.pred_probpose_eoks`), and `--probpose_threshold` /
 `probpose_threshold=`) drops points whose in-crop probability falls below the
 threshold on both checkpoints and exported models.
 
-Two training options adjust what the head and the confidence maps learn from
-occluded points. `data_config.preprocessing.probpose_vis_ignore_files` lists
+`cosine_head: true` replaces the confidence-map head's output convolution with a
+cosine-similarity one (`cosine_scale`).
+
+Two training options adjust what the ProbPose head and the confidence maps
+learn from occluded points. `data_config.preprocessing.probpose_vis_ignore_files` lists
 training or validation files (matched as `file_scales` keys are) whose visibility
 flags are not meaningful, for example 3D reprojections: their `visible` target
 gets no loss, while in-crop and out-of-crop stay trained. Each entry must match
@@ -203,9 +206,6 @@ they still count for the crop box and `instance_filter`. It needs
 `node_loss_mask: true`, and a pattern that matches no node is warned about. Both
 are experimental, need `crop_pipeline: warp`, and are saved to
 `training_config.yaml` only when set.
-
-`cosine_head: true` replaces the confidence-map head's output convolution with a
-cosine-similarity one (`cosine_scale`).
 
 ## ImCorr sub-pixel refinement head
 
