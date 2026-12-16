@@ -11764,7 +11764,7 @@ commands on <code>tcp://127.0.0.1:{controller_port}</code>. Each is enabled inde
 <td><code>frame_weight_key</code></td>
 <td>str</td>
 <td><code>null</code></td>
-<td><strong>Experimental</strong>, <code>bbox_*</code> with <code>per_sample</code>: each training frame's relative sampling weight within its file, read from <code>LabeledFrame.metadata[frame_weight_key]</code> (a number &gt;= 0; frames without the key weigh 1). File shares are unchanged; multiplies with <code>overlap_weight</code></td>
+<td><strong>Experimental</strong>, <code>bbox_*</code> and <code>crop_pipeline='warp'</code> models with <code>per_sample</code>: each training frame's relative sampling weight within its file, read from <code>LabeledFrame.metadata[frame_weight_key]</code> (a number &gt;= 0; frames without the key weigh 1). File shares are unchanged; multiplies with <code>overlap_weight</code></td>
 </tr>
 </tbody>
 </table>
