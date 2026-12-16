@@ -865,3 +865,111 @@ def test_detect_boxes_ignores_legacy_stale_hidden_points(minimal_instance, tmp_p
     assert stats["people_kpts_outside_image"] == 0
     # Labels are not mutated in place (preserves lossless legacy re-save).
     assert np.allclose(old[0].user_instances[0].points["xy"][0], [5000.0, 5000.0])
+
+
+def test_video_metadata_reads_leave_no_reader_open(video_readers, many_videos_slp):
+    """Reading video sizes for training setup closes the readers it opens."""
+    from sleap_nn.data.instance_cropping import _frame_eff_scale
+    from sleap_nn.data.providers import get_max_height_width
+    from sleap_nn.data.utils import check_memory
+
+    labels = sio.load_slp(str(many_videos_slp))
+    in_use = labels.videos[0]
+    in_use[0]
+    reader = in_use.backend._open_reader
+    assert video_readers.open == 1
+    video_readers.opened = 0
+
+    assert get_max_height_width(labels) == (320, 560)
+    assert check_memory(labels) == 320 * 560 * 3 * len(labels)
+    assert _frame_eff_scale(labels[1], (160, 280)) == pytest.approx(0.5)
+
+    # The reader that was open is left alone, the others are closed.
+    assert in_use.backend._open_reader is reader
+    assert video_readers.open == 1
+    assert video_readers.opened == len(labels.videos) - 1  # The shape is kept.
+    in_use.backend.close()
+    assert video_readers.open == 0
+
+
+def test_video_reader_limit(video_readers, many_videos_slp, small_robot_minimal_video):
+    """At most `max_open` videos stay open, the least recently read is closed."""
+    import pickle
+
+    from sleap_nn.data.providers import VideoReaderLimit, read_video_frame
+
+    source = sio.load_video(str(small_robot_minimal_video))
+    expected = [source[i] for i in range(4)]
+    source.close()
+    videos = sio.load_slp(str(many_videos_slp)).videos[:4]
+    video_readers.opened = video_readers.peak = 0
+
+    limit = VideoReaderLimit(2)
+    for i in [0, 1, 2, 0, 3, 3]:
+        np.testing.assert_array_equal(
+            read_video_frame(limit, videos[i], i), expected[i]
+        )
+        assert video_readers.open <= 2
+    assert [v.backend._open_reader is not None for v in videos] == [
+        True,
+        False,
+        False,
+        True,
+    ]
+    assert (video_readers.opened, limit.n_closed, len(limit)) == (5, 3, 2)
+
+    # A video without a backend counts (its read opens it); closing it is harmless.
+    assert limit.use(sio.Video(filename="missing.mp4", open_backend=False)) == 1
+    assert len(limit) == 2 and videos[0].backend._open_reader is None
+    assert limit.n_closed == 4
+
+    # A pickled limit (a dataset in a DataLoader worker) has no videos open.
+    clone = pickle.loads(pickle.dumps(limit))
+    assert (clone.max_open, clone.n_closed, len(clone)) == (2, 4, 0)
+
+    limit.close()
+    assert video_readers.open == 0 and len(limit) == 0
+    assert all(v.backend is not None for v in videos)
+
+
+def test_close_video_reader_then_read(
+    minimal_instance, small_robot_minimal_video, tmp_path
+):
+    """A closed reader reopens on the next read, for each kind of backend."""
+    from PIL import Image
+
+    from sleap_nn.data.providers import (
+        VideoReaderLimit,
+        close_video_reader,
+        read_video_frame,
+    )
+
+    media = sio.load_video(str(small_robot_minimal_video))
+    images = []
+    for i in range(2):
+        images.append(str(tmp_path / f"frame_{i}.png"))
+        Image.fromarray(media[i]).save(images[-1])
+    embedded = sio.load_slp(str(minimal_instance)).videos[0]
+    image_list = sio.load_video(images)
+    assert type(embedded.backend).__name__ == "HDF5Video"
+    assert type(image_list.backend).__name__ == "ImageVideo"
+
+    for video in (media, embedded, image_list):
+        frame = video[1 if len(video) > 1 else 0]
+        backend = video.backend
+        close_video_reader(video)
+        assert video.backend is backend
+        assert getattr(backend, "_open_reader", None) is None
+        np.testing.assert_array_equal(video[1 if len(video) > 1 else 0], frame)
+        close_video_reader(video)
+        close_video_reader(video)  # Closing a closed video does nothing.
+    close_video_reader(sio.Video(filename="missing.mp4", open_backend=False))
+
+    # Image lists hold no reader between reads: going round more of them than the
+    # limit closes nothing that was open (and so does not warn).
+    limit = VideoReaderLimit(1)
+    singles = [sio.load_video([path]) for path in images]
+    for video in singles + singles:
+        read_video_frame(limit, video, 0)
+    assert limit.n_closed == 0
+    media.close()

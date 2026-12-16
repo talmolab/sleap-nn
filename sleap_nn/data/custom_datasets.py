@@ -63,6 +63,9 @@ from sleap_nn.data.normalization import (
     convert_to_rgb,
 )
 from sleap_nn.data.providers import (
+    MAX_OPEN_VIDEOS,
+    VideoReaderLimit,
+    close_video_reader,
     filter_oob_points,
     instance_points,
     located_points,
@@ -70,6 +73,8 @@ from sleap_nn.data.providers import (
     get_max_height_width,
     process_lf,
     process_negative_lf,
+    read_video_frame,
+    video_shape,
 )
 from sleap_nn.data.resizing import apply_pad_to_stride, apply_sizematcher, apply_resizer
 from sleap_nn.data.augmentation import (
@@ -145,6 +150,13 @@ from sleap_nn.config.get_config import get_aug_config
 
 # Minimum number of samples to use parallel caching (overhead not worth it for smaller)
 MIN_SAMPLES_FOR_PARALLEL_CACHING = 20
+
+# Most of its private video copies each thread of `ParallelCacheFiller` keeps open.
+_OPEN_COPIES_PER_CACHE_THREAD = 2
+
+# `ParallelCacheFiller` gives a thread up to this many samples of a video at once
+# (more for large fills; see `ParallelCacheFiller.fill_cache`).
+_MIN_CACHE_RUN = 8
 
 
 def _raise_cache_fill_error(
@@ -254,12 +266,54 @@ def _run_cache_fill_with_dist_sync(fill_fn):
         raise error
 
 
+def _samples_by_video(
+    labels: List[sio.Labels], samples: List[Dict]
+) -> Tuple[List[int], List[sio.Video]]:
+    """The order to cache ``samples`` in, one video after the other, and their videos.
+
+    Videos come in the order of their first sample, and the samples of a video by
+    frame index (ties keep their order). Returns the sample positions in that order
+    and the video of each sample (by position).
+    """
+    rank: Dict[int, int] = {}
+    videos, keys = [], []
+    for sample in samples:
+        labels_idx = sample["labels_idx"]
+        if sample.get("is_negative", False):
+            video = labels[labels_idx].videos[sample["video_idx"]]
+            frame_idx = sample["frame_idx"]
+        else:
+            lf = labels[labels_idx][sample["lf_idx"]]
+            video, frame_idx = lf.video, lf.frame_idx
+        videos.append(video)
+        keys.append((rank.setdefault(id(video), len(rank)), frame_idx))
+    order = sorted(range(len(samples)), key=keys.__getitem__)
+    return order, videos
+
+
+def _video_runs(order: List[int], videos: List[sio.Video], size: int) -> List[List]:
+    """Split ``order`` into runs of at most ``size`` samples of one video each."""
+    runs: List[List[int]] = []
+    for i in order:
+        run = runs[-1] if runs else None
+        if run is not None and len(run) < size and videos[run[-1]] is videos[i]:
+            run.append(i)
+        else:
+            runs.append([i])
+    return runs
+
+
 class ParallelCacheFiller:
     """Parallel implementation of image caching using thread-local video copies.
 
     This class uses ThreadPoolExecutor to parallelize I/O-bound operations when
     caching images to disk or memory. Each worker thread gets its own copy of
     video objects to ensure thread safety.
+
+    The samples are read in runs of one video (see `_samples_by_video`), so a thread
+    reads a video's frames together and few threads open each video. Each thread
+    keeps at most `_OPEN_COPIES_PER_CACHE_THREAD` of its copies open (the least
+    recently used is closed first), and every copy is closed when the fill ends.
 
     Attributes:
         labels: List of sio.Labels objects containing the data.
@@ -296,6 +350,8 @@ class ParallelCacheFiller:
         self._cache_lock = threading.Lock()
         self._local = threading.local()
         self._video_info: Dict = {}
+        # One `VideoReaderLimit` per thread, over that thread's video copies.
+        self._copy_limits: List[VideoReaderLimit] = []
 
         # Prepare video copies for thread-local access
         self._prepare_video_copies()
@@ -336,9 +392,31 @@ class ParallelCacheFiller:
             # Create a thread-local copy
             video_copy = deepcopy(video)
             video_copy.open_backend = True
+            try:
+                # A backend, so that `_copy_limit` can close its reader. Opening the
+                # backend reads nothing; a video that cannot be opened fails on read.
+                video_copy.open()
+            except Exception:
+                pass
             self._local.videos[vid_id] = video_copy
 
-        return self._local.videos[vid_id]
+        video_copy = self._local.videos[vid_id]
+        self._copy_limit().use(video_copy)
+        return video_copy
+
+    def _copy_limit(self) -> VideoReaderLimit:
+        """The calling thread's limit on its open video copies."""
+        limit = getattr(self._local, "limit", None)
+        if limit is None:
+            limit = self._local.limit = VideoReaderLimit(_OPEN_COPIES_PER_CACHE_THREAD)
+            with self._cache_lock:
+                self._copy_limits.append(limit)
+        return limit
+
+    def _close_copies(self) -> None:
+        """Close every video copy still open, once no thread reads them."""
+        for limit in self._copy_limits:
+            limit.close()
 
     def _process_sample(
         self, sample: Dict
@@ -382,13 +460,18 @@ class ParallelCacheFiller:
         except Exception as e:
             return labels_idx, lf_idx, None, f"{type(e).__name__}: {str(e)}"
 
+    def _process_run(self, run: List[int]) -> List[Tuple]:
+        """`_process_sample` for the samples at the positions in ``run``, in order."""
+        return [self._process_sample(self.lf_idx_list[i]) for i in run]
+
     def fill_cache(
         self, progress_callback=None
     ) -> Tuple[Dict, List[Tuple[int, int, str]]]:
         """Fill the cache in parallel.
 
         Args:
-            progress_callback: Optional callback(completed_count) for progress updates.
+            progress_callback: Optional callback(completed_count), called once per
+                sample.
 
         Returns:
             Tuple of (cache_dict, list_of_errors).
@@ -396,27 +479,37 @@ class ParallelCacheFiller:
         errors = []
         completed = 0
 
-        with ThreadPoolExecutor(max_workers=self.num_workers) as executor:
-            futures = {
-                executor.submit(self._process_sample, sample): sample
-                for sample in self.lf_idx_list
-            }
+        order, videos = _samples_by_video(self.labels, self.lf_idx_list)
+        # A run is read by one thread, which opens its copy of the video once. Up
+        # to `_MIN_CACHE_RUN` samples of a video stay in one run (opening a copy
+        # costs more than reading a few frames); longer videos are split so that
+        # the threads share them (even a single video) and stay busy to the end.
+        size = max(
+            _MIN_CACHE_RUN, math.ceil(len(order) / (8 * max(1, self.num_workers)))
+        )
+        runs = _video_runs(order, videos, size)
+        try:
+            with ThreadPoolExecutor(max_workers=self.num_workers) as executor:
+                futures = [executor.submit(self._process_run, run) for run in runs]
+                try:
+                    for future in as_completed(futures):
+                        for labels_idx, lf_idx, img, error in future.result():
+                            if error:
+                                errors.append((labels_idx, lf_idx, error))
+                            elif self.cache_type == "memory" and img is not None:
+                                with self._cache_lock:
+                                    self.cache[(labels_idx, lf_idx)] = img
 
-            for future in as_completed(futures):
-                labels_idx, lf_idx, img, error = future.result()
-
-                if error:
-                    errors.append((labels_idx, lf_idx, error))
-                elif self.cache_type == "memory" and img is not None:
-                    with self._cache_lock:
-                        self.cache[(labels_idx, lf_idx)] = img
-
-                completed += 1
-                if progress_callback:
-                    progress_callback(completed)
-
-        # Restore original video states
-        self._restore_videos()
+                            completed += 1
+                            if progress_callback:
+                                progress_callback(completed)
+                finally:
+                    for future in futures:
+                        future.cancel()
+        finally:
+            # The threads are done: close their copies, then restore the videos.
+            self._close_copies()
+            self._restore_videos()
 
         return self.cache, errors
 
@@ -1122,6 +1215,8 @@ class BaseDataset(Dataset):
             )
 
         self.labels_list = None
+        #: Bounds the videos kept open while streaming (see `_read_video_frame`).
+        self.video_limit = VideoReaderLimit(MAX_OPEN_VIDEOS)
         # this is to ensure that the labels are not passed to the multiprocessing pool when caching is enabled
         # (h5py objects can't be pickled error with num_workers > 0) in mac and windows
         if self.cache_img is None:
@@ -1430,6 +1525,19 @@ class BaseDataset(Dataset):
         state.pop("_frame_lru_store", None)
         return state
 
+    def _read_video_frame(
+        self, video: sio.Video, frame_idx: int, downscale: int = 1
+    ) -> np.ndarray:
+        """Read a frame from a video, keeping at most `video_limit.max_open` open.
+
+        Every frame the dataset streams from a video (no image cache) is read here:
+        ``video[frame_idx]``, or ``video.get_frame(frame_idx, downscale)``. A video
+        file holds a decoder while open, so beyond `MAX_OPEN_VIDEOS` (by default)
+        the least recently read video is closed, and reopens if read again; a
+        warning says so the first time.
+        """
+        return read_video_frame(self.video_limit, video, frame_idx, downscale)
+
     def _frame_sized_hw(self, lf: sio.LabeledFrame) -> Tuple[int, int]:
         """Return a labeled frame's ``(H, W)`` after ``scale`` (sizematcher bypassed).
 
@@ -1437,11 +1545,11 @@ class BaseDataset(Dataset):
         the ``int(dim * scale)`` truncation used by :func:`resize_image` so grid
         origins align with the sized frame produced by ``apply_resizer``.
         """
-        shape = getattr(lf.video, "shape", None)
+        shape = video_shape(lf.video)
         if shape is not None and len(shape) >= 3:
             height, width = int(shape[1]), int(shape[2])
         else:
-            img = lf.image
+            img = self._read_video_frame(lf.video, lf.frame_idx)
             height, width = int(img.shape[0]), int(img.shape[1])
         if self.scale != 1.0:
             height = int(height * self.scale)
@@ -1587,6 +1695,10 @@ class BaseDataset(Dataset):
     ):
         """Sequential implementation of cache filling.
 
+        Reads the samples one video after the other (see `_samples_by_video`) and
+        closes each video's reader after its last sample, so one is open at a time.
+        The memory cache keeps the order of the samples.
+
         Args:
             labels: List of sio.Labels objects.
             total_samples: Total number of samples to cache.
@@ -1595,33 +1707,47 @@ class BaseDataset(Dataset):
         """
 
         def process_samples(progress=None, task=None):
-            for sample in self.lf_idx_list:
-                labels_idx = sample["labels_idx"]
-                lf_idx = sample["lf_idx"]
-                try:
-                    if sample.get("is_negative", False):
-                        video_idx = sample["video_idx"]
-                        frame_idx = sample["frame_idx"]
-                        img = labels[labels_idx].videos[video_idx][frame_idx]
-                    else:
-                        img = labels[labels_idx][lf_idx].image
-                    if img.shape[-1] == 1:
-                        img = np.squeeze(img)
-                    if self.cache_img == "disk":
-                        f_name = (
-                            f"{self.cache_img_path}/sample_{labels_idx}_{lf_idx}.jpg"
+            order, videos = _samples_by_video(labels, self.lf_idx_list)
+            last_of_video = {id(videos[i]): i for i in order}
+            filled = {}
+            video = None
+            try:
+                for i in order:
+                    sample, video = self.lf_idx_list[i], videos[i]
+                    labels_idx = sample["labels_idx"]
+                    lf_idx = sample["lf_idx"]
+                    try:
+                        if sample.get("is_negative", False):
+                            img = video[sample["frame_idx"]]
+                        else:
+                            img = labels[labels_idx][lf_idx].image
+                        if img.shape[-1] == 1:
+                            img = np.squeeze(img)
+                        if self.cache_img == "disk":
+                            f_name = (
+                                f"{self.cache_img_path}/"
+                                f"sample_{labels_idx}_{lf_idx}.jpg"
+                            )
+                            Image.fromarray(img).save(f_name, format="JPEG")
+                        if self.cache_img == "memory":
+                            filled[(labels_idx, lf_idx)] = img
+                    except Exception as e:
+                        _raise_cache_fill_error(
+                            [(labels_idx, lf_idx, f"{type(e).__name__}: {e}")],
+                            total_samples,
+                            cache_type,
                         )
-                        Image.fromarray(img).save(f_name, format="JPEG")
-                    if self.cache_img == "memory":
-                        self.cache[(labels_idx, lf_idx)] = img
-                except Exception as e:
-                    _raise_cache_fill_error(
-                        [(labels_idx, lf_idx, f"{type(e).__name__}: {e}")],
-                        total_samples,
-                        cache_type,
-                    )
-                if progress is not None:
-                    progress.update(task, advance=1)
+                    if last_of_video[id(video)] == i:
+                        close_video_reader(video)
+                    if progress is not None:
+                        progress.update(task, advance=1)
+            finally:
+                if video is not None:
+                    close_video_reader(video)
+            for sample in self.lf_idx_list:
+                key = (sample["labels_idx"], sample["lf_idx"])
+                if key in filled:
+                    self.cache[key] = filled[key]
 
         if use_progress:
             with _cache_progress() as progress:
@@ -1842,7 +1968,7 @@ class BaseDataset(Dataset):
             img = self.cache[(labels_idx, lf_idx)].copy()
         else:
             video = self.labels_list[labels_idx].videos[video_idx]
-            img = video[frame_idx]
+            img = self._read_video_frame(video, frame_idx)
         if img.ndim == 2:
             img = np.expand_dims(img, axis=2)
 
@@ -1990,7 +2116,7 @@ class BottomUpDataset(BaseDataset):
             else:
                 lf = self.labels_list[labels_idx][lf_idx]
                 instances = lf.instances
-                img = lf.image
+                img = self._read_video_frame(lf.video, lf.frame_idx)
 
             if img.ndim == 2:
                 img = np.expand_dims(img, axis=2)
@@ -2181,7 +2307,7 @@ class BottomUpMultiClassDataset(BaseDataset):
             else:
                 lf = self.labels_list[labels_idx][lf_idx]
                 instances = lf.instances
-                img = lf.image
+                img = self._read_video_frame(lf.video, lf.frame_idx)
 
             if img.ndim == 2:
                 img = np.expand_dims(img, axis=2)
@@ -2718,7 +2844,7 @@ class CenteredInstanceDataset(BaseDataset):
         else:
             lf = self.labels_list[labels_idx][lf_idx]
             instances_list = lf.instances
-            img = lf.image
+            img = self._read_video_frame(lf.video, lf.frame_idx)
         if img.ndim == 2:
             img = np.expand_dims(img, axis=2)
 
@@ -3076,7 +3202,7 @@ class CenteredInstanceSegmentationDataset(CenteredInstanceDataset):
         else:
             lf = self.labels_list[labels_idx][lf_idx]
             instances_list = lf.instances
-            img = lf.image
+            img = self._read_video_frame(lf.video, lf.frame_idx)
         if img.ndim == 2:
             img = np.expand_dims(img, axis=2)
 
@@ -4104,11 +4230,13 @@ class EmbeddingDataset(BaseDataset):
         place (``__getitem__`` copies before any transform).
         """
         if self._frame_cache is None:
-            return self.labels_list[labels_idx][lf_idx].image
+            lf = self.labels_list[labels_idx][lf_idx]
+            return self._read_video_frame(lf.video, lf.frame_idx)
         key = (labels_idx, lf_idx)
         img = self._frame_cache.get(key)
         if img is None:
-            img = self.labels_list[labels_idx][lf_idx].image
+            lf = self.labels_list[labels_idx][lf_idx]
+            img = self._read_video_frame(lf.video, lf.frame_idx)
             self._frame_cache.put(key, img)
         return img
 
@@ -4469,7 +4597,7 @@ class TopDownCenteredInstanceMultiClassDataset(CenteredInstanceDataset):
         else:
             lf = self.labels_list[labels_idx][lf_idx]
             instances_list = lf.instances
-            img = lf.image
+            img = self._read_video_frame(lf.video, lf.frame_idx)
 
         if img.ndim == 2:
             img = np.expand_dims(img, axis=2)
@@ -4901,7 +5029,7 @@ class CentroidDataset(BaseDataset):
             else:
                 lf = self.labels_list[labels_idx][lf_idx]
                 instances = lf.instances
-                img = lf.image
+                img = self._read_video_frame(lf.video, lf.frame_idx)
             if img.ndim == 2:
                 img = np.expand_dims(img, axis=2)
 
@@ -5149,7 +5277,7 @@ class SingleInstanceDataset(BaseDataset):
             else:
                 lf = self.labels_list[labels_idx][lf_idx]
                 instances = lf.instances
-                img = lf.image
+                img = self._read_video_frame(lf.video, lf.frame_idx)
             if img.ndim == 2:
                 img = np.expand_dims(img, axis=2)
 
@@ -5310,7 +5438,7 @@ class SingleInstanceTiledDataset(BaseDataset):
         else:
             lf = self.labels_list[labels_idx][lf_idx]
             instances = lf.instances
-            img = lf.image
+            img = self._read_video_frame(lf.video, lf.frame_idx)
         if img.ndim == 2:
             img = np.expand_dims(img, axis=2)
         return img, instances
@@ -5907,7 +6035,7 @@ class BottomUpSegmentationDataset(BaseDataset):
                 img = self.cache[(labels_idx, lf_idx)].copy()
         else:
             lf = self.labels_list[labels_idx][lf_idx]
-            img = lf.image
+            img = self._read_video_frame(lf.video, lf.frame_idx)
 
         if img.ndim == 2:
             img = np.expand_dims(img, axis=2)
@@ -6165,7 +6293,7 @@ class SemanticSegmentationDataset(BaseDataset):
                 img = self.cache[(labels_idx, lf_idx)].copy()
         else:
             lf = self.labels_list[labels_idx][lf_idx]
-            img = lf.image
+            img = self._read_video_frame(lf.video, lf.frame_idx)
 
         if img.ndim == 2:
             img = np.expand_dims(img, axis=2)
@@ -6597,7 +6725,7 @@ class BBoxDataset(BaseDataset):
             img = self.cache[(labels_idx, lf_idx)].copy()
         else:
             video = self.labels_list[labels_idx].videos[sample["video_idx"]]
-            img = video[sample["frame_idx"]]
+            img = self._read_video_frame(video, sample["frame_idx"])
         if img.ndim == 2:
             img = np.expand_dims(img, axis=2)
         return img
@@ -6721,7 +6849,7 @@ class BBoxDataset(BaseDataset):
         downscale = self._decode_downscale(height, width)
         if downscale == 1:
             return self._read_image(sample), None
-        img = video.get_frame(frame_idx, downscale=downscale)  # (H, W, C)
+        img = self._read_video_frame(video, frame_idx, downscale)  # (H, W, C)
         if img.shape[:2] == (height, width):
             return img, None  # This format/backend has no reduced decode.
         return img, (img.shape[1] / width, img.shape[0] / height)
@@ -7844,7 +7972,7 @@ class BottomUpSegmentationTiledDataset(BaseDataset):
                 img = self.cache[(labels_idx, lf_idx)].copy()
         else:
             lf = self.labels_list[labels_idx][lf_idx]
-            img = lf.image
+            img = self._read_video_frame(lf.video, lf.frame_idx)
         if img.ndim == 2:
             img = np.expand_dims(img, axis=2)
         return img
@@ -8266,7 +8394,7 @@ class SemanticSegmentationTiledDataset(BaseDataset):
                 img = self.cache[(labels_idx, lf_idx)].copy()
         else:
             lf = self.labels_list[labels_idx][lf_idx]
-            img = lf.image
+            img = self._read_video_frame(lf.video, lf.frame_idx)
         if img.ndim == 2:
             img = np.expand_dims(img, axis=2)
         return img

@@ -9,7 +9,7 @@ from sleap_nn.config.utils import get_model_type_from_cfg
 import psutil
 import numpy as np
 from loguru import logger
-from sleap_nn.data.providers import get_max_instances
+from sleap_nn.data.providers import get_max_instances, video_shape
 
 
 def ensure_list(x: Any) -> List[Any]:
@@ -208,7 +208,7 @@ def check_memory(
     # Images are always uint8 (1 byte per element) when read from video backends.
     total_bytes = 0
     for vid_id, video in videos.items():
-        shape = video.shape
+        shape = video_shape(video)
         if shape is None or len(shape) < 4:
             raise ValueError(
                 "Cannot determine video shape for memory estimation. "

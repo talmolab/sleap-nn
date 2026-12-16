@@ -52,6 +52,9 @@ data_config:
 
 !!! tip "With caching, you can use `num_workers > 0`"
 
+!!! note "Projects with many videos"
+    While it streams frames, each data loader worker keeps at most 32 videos open per dataset (64 with `crop_pipeline: warp`); training and validation count separately. A project with more videos closes and reopens them as it reads, which is slow. The cache options read each video once, one at a time, and keep none open afterwards.
+
 ---
 
 ## Preprocessing

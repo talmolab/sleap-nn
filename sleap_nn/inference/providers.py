@@ -27,7 +27,6 @@ import threading
 import weakref
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from copy import deepcopy
 from typing import (
     TYPE_CHECKING,
@@ -45,6 +44,8 @@ import attrs
 import numpy as np
 import torch
 from loguru import logger
+
+from sleap_nn.data.providers import _closing_new_reader
 
 if TYPE_CHECKING:
     import sleap_io as sio
@@ -89,23 +90,6 @@ def _check_video_readable_cached(video: "sio.Video", frames: Optional[list]) -> 
 # Most private video copies a ``LabelsProvider`` prefetch thread keeps open at a time.
 # Each one of a video file holds a decoder: tens of MB and a set of threads.
 _MAX_OPEN_COPIES = 8
-
-
-@contextmanager
-def _closing_new_reader(backend: Any) -> Iterator[None]:
-    """Close the reader the block opens on ``backend``, unless it had one before.
-
-    Asking a sleap-io backend for its ``shape`` or ``fps`` can open a reader, which
-    then stays open. The backend itself stays usable: it reopens on the next read.
-    """
-    inner = getattr(backend, "inner", backend)  # A crop reads through its `inner`.
-    had_reader = getattr(inner, "_open_reader", None) is not None
-    try:
-        yield
-    finally:
-        close = getattr(inner, "close", None)
-        if not had_reader and close is not None:
-            close()
 
 
 def _shape_and_fps(video: "sio.Video") -> tuple:
