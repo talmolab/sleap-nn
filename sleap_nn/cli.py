@@ -3612,6 +3612,18 @@ def _run_in_memory_new_flow(
         "bbox_nms_iou": kwargs.get("bbox_nms_iou"),
         "bbox_vis_beta": kwargs.get("bbox_vis_beta"),
         "probpose_threshold": kwargs.get("probpose_threshold"),
+        "probpose_vis_threshold": kwargs.get("probpose_vis_threshold"),
+        "probpose_drop_occluded": kwargs.get("probpose_drop_occluded"),
+        "probpose_score_mode": (
+            kwargs["probpose_score_mode"].lower()
+            if kwargs.get("probpose_score_mode") is not None
+            else None
+        ),
+        "probpose_save_metadata": (
+            kwargs["probpose_save_metadata"].lower()
+            if isinstance(kwargs.get("probpose_save_metadata"), str)
+            else kwargs.get("probpose_save_metadata")
+        ),
         "chirality_view": (
             kwargs["chirality_view"].lower()
             if kwargs.get("chirality_view") is not None
@@ -4176,6 +4188,18 @@ def _run_stream_to_file(
         "bbox_nms_iou": kwargs.get("bbox_nms_iou"),
         "bbox_vis_beta": kwargs.get("bbox_vis_beta"),
         "probpose_threshold": kwargs.get("probpose_threshold"),
+        "probpose_vis_threshold": kwargs.get("probpose_vis_threshold"),
+        "probpose_drop_occluded": kwargs.get("probpose_drop_occluded"),
+        "probpose_score_mode": (
+            kwargs["probpose_score_mode"].lower()
+            if kwargs.get("probpose_score_mode") is not None
+            else None
+        ),
+        "probpose_save_metadata": (
+            kwargs["probpose_save_metadata"].lower()
+            if isinstance(kwargs.get("probpose_save_metadata"), str)
+            else kwargs.get("probpose_save_metadata")
+        ),
         "chirality_view": (
             kwargs["chirality_view"].lower()
             if kwargs.get("chirality_view") is not None
@@ -4636,6 +4660,50 @@ def _common_inference_options(f):
             help="Minimum ProbPose in-crop probability to retain predicted "
             "keypoints (centered_instance models with ProbPose head). Default: "
             "0.0 (disabled).",
+        ),
+        click.option(
+            "--probpose_vis_threshold",
+            "--probpose-vis-threshold",
+            "probpose_vis_threshold",
+            type=float,
+            default=None,
+            help="ProbPose visibility threshold in [0, 1] used to populate "
+            "per-point PredictedInstance.points['visible'] (True=visible, "
+            "False=occluded while retaining finite xy). Default: off (None).",
+        ),
+        click.option(
+            "--probpose_drop_occluded",
+            "--probpose-drop-occluded",
+            "probpose_drop_occluded",
+            is_flag=True,
+            default=False,
+            help="Drop keypoints predicted as occluded (p_visible < "
+            "--probpose-vis-threshold, default 0.5) to NaN instead of keeping "
+            "them with visible=False.",
+        ),
+        click.option(
+            "--probpose_score_mode",
+            "--probpose-score-mode",
+            "probpose_score_mode",
+            type=click.Choice(
+                ["peak", "in_crop", "visible", "peak_x_in_crop"],
+                case_sensitive=False,
+            ),
+            default=None,
+            help="Which score to write into PredictedInstance.points['score'] "
+            "when a ProbPose head is present: 'peak' (default heatmap peak "
+            "sharpness), 'in_crop' (calibrated p_in_crop), 'visible' "
+            "(calibrated p_visible), or 'peak_x_in_crop'.",
+        ),
+        click.option(
+            "--probpose_save_metadata",
+            "--probpose-save-metadata",
+            "probpose_save_metadata",
+            type=click.Choice(["none", "eoks", "all"], case_sensitive=False),
+            default=None,
+            help="Persist ProbPose outputs in PredictedInstance.metadata: "
+            "'none' (default), 'eoks' (instance E[OKS] scalar), or 'all' "
+            "(E[OKS] plus per-point in_crop/visible/oob probabilities).",
         ),
         click.option(
             "--chirality_view",

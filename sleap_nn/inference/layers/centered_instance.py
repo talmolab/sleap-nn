@@ -94,6 +94,58 @@ class CenteredInstanceLayer(InferenceLayer):
         self.flip_idx = flip_idx
         self.prompt_flip_idx = prompt_flip_idx
 
+    def _apply_probpose(
+        self,
+        peaks_BIN2: torch.Tensor,
+        vals_BIN: torch.Tensor,
+        pred_probpose: Optional[torch.Tensor],
+    ):
+        """Apply ProbPose in_crop/visible gating and optional calibrated point scoring."""
+        pred_point_visible = None
+        cfg = self.postprocess_config
+        if pred_probpose is not None:
+            pp_thr = float(cfg.probpose_threshold or 0.0)
+            if pp_thr > 0.0:
+                absent = pred_probpose[..., 0] < pp_thr
+                peaks_BIN2 = peaks_BIN2.masked_fill(absent.unsqueeze(-1), float("nan"))
+                vals_BIN = vals_BIN.masked_fill(absent, float("nan"))
+            vis_thr = cfg.probpose_vis_threshold
+            if vis_thr is None and bool(cfg.probpose_drop_occluded):
+                vis_thr = 0.5
+            if vis_thr is not None:
+                pred_point_visible = (
+                    pred_probpose[..., 1] >= float(vis_thr)
+                ) & torch.isfinite(peaks_BIN2[..., 0])
+                if bool(cfg.probpose_drop_occluded):
+                    occl = ~pred_point_visible
+                    peaks_BIN2 = peaks_BIN2.masked_fill(
+                        occl.unsqueeze(-1), float("nan")
+                    )
+                    vals_BIN = vals_BIN.masked_fill(occl, float("nan"))
+            score_mode = cfg.probpose_score_mode
+            if score_mode != "peak":
+                finite_xy = torch.isfinite(peaks_BIN2[..., 0])
+                if score_mode == "in_crop":
+                    scored = pred_probpose[..., 0]
+                elif score_mode == "visible":
+                    scored = pred_probpose[..., 1]
+                elif score_mode == "peak_x_in_crop":
+                    scored = vals_BIN * pred_probpose[..., 0]
+                else:
+                    scored = vals_BIN
+                vals_BIN = torch.where(
+                    finite_xy, scored, torch.full_like(scored, float("nan"))
+                )
+        meta_mode = cfg.probpose_save_metadata
+        probpose_metadata_mode = meta_mode if meta_mode != "none" else None
+        return (
+            peaks_BIN2,
+            vals_BIN,
+            pred_probpose,
+            pred_point_visible,
+            probpose_metadata_mode,
+        )
+
     @property
     def prompt_channels(self) -> int:
         """Number of spatial prompt channels expected by the wrapped model (0 if off)."""
@@ -433,13 +485,13 @@ class CenteredInstanceLayer(InferenceLayer):
             pred_probpose = None
             if "probpose" in raw_out:
                 pred_probpose = raw_out["probpose"].detach().float().unsqueeze(1)
-                pp_thr = float(self.postprocess_config.probpose_threshold or 0.0)
-                if pp_thr > 0.0:
-                    absent = pred_probpose[..., 0] < pp_thr
-                    peaks_BIN2 = peaks_BIN2.masked_fill(
-                        absent.unsqueeze(-1), float("nan")
-                    )
-                    vals_BIN = vals_BIN.masked_fill(absent, float("nan"))
+            (
+                peaks_BIN2,
+                vals_BIN,
+                pred_probpose,
+                pred_point_visible,
+                probpose_metadata_mode,
+            ) = self._apply_probpose(peaks_BIN2, vals_BIN, pred_probpose)
 
             pred_probpose_eoks = None
             if "probpose_eoks" in raw_out:
@@ -459,7 +511,9 @@ class CenteredInstanceLayer(InferenceLayer):
                 pred_keypoints=peaks_BIN2,
                 pred_peak_values=vals_BIN,
                 pred_probpose=pred_probpose,
+                pred_point_visible=pred_point_visible,
                 pred_probpose_eoks=pred_probpose_eoks,
+                probpose_metadata_mode=probpose_metadata_mode,
                 pred_chirality=pred_chirality,
                 preprocess_info=info,
             )
@@ -523,17 +577,19 @@ class CenteredInstanceLayer(InferenceLayer):
         peaks_BIN2 = peaks.unsqueeze(1)
         vals_BIN = vals.unsqueeze(1)
 
-        # Experimental ProbPose head: per-node probabilities, and (with
-        # `probpose_threshold > 0`) points it calls not in the crop are dropped.
+        # Experimental ProbPose head: per-node probabilities, visibility flags,
+        # optional calibrated scoring, and absent/occluded gating.
         pred_probpose = None
         if isinstance(raw_out, dict) and "ProbPoseHead" in raw_out:
             pp_logits = raw_out["ProbPoseHead"].detach().float()
             pred_probpose = torch.sigmoid(pp_logits).unsqueeze(1)  # (B, 1, N, 3)
-            pp_thr = float(self.postprocess_config.probpose_threshold or 0.0)
-            if pp_thr > 0.0:
-                absent = pred_probpose[..., 0] < pp_thr  # (B, 1, N)
-                peaks_BIN2 = peaks_BIN2.masked_fill(absent.unsqueeze(-1), float("nan"))
-                vals_BIN = vals_BIN.masked_fill(absent, float("nan"))
+        (
+            peaks_BIN2,
+            vals_BIN,
+            pred_probpose,
+            pred_point_visible,
+            probpose_metadata_mode,
+        ) = self._apply_probpose(peaks_BIN2, vals_BIN, pred_probpose)
 
         pred_probpose_eoks = None
         if isinstance(raw_out, dict) and "ProbPoseEOKS" in raw_out:
@@ -553,7 +609,9 @@ class CenteredInstanceLayer(InferenceLayer):
             pred_keypoints=peaks_BIN2,
             pred_peak_values=vals_BIN,
             pred_probpose=pred_probpose,
+            pred_point_visible=pred_point_visible,
             pred_probpose_eoks=pred_probpose_eoks,
+            probpose_metadata_mode=probpose_metadata_mode,
             pred_chirality=pred_chirality,
             preprocess_info=info,
         )

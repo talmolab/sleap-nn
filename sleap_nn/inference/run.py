@@ -567,6 +567,10 @@ def _build_predictor(
     bbox_nms_iou,
     bbox_vis_beta=None,
     probpose_threshold=None,
+    probpose_vis_threshold=None,
+    probpose_drop_occluded=None,
+    probpose_score_mode=None,
+    probpose_save_metadata=None,
     chirality_prior=None,
     chirality_view=None,
     pose_nms_oks_threshold=None,
@@ -690,6 +694,14 @@ def _build_predictor(
             build_kwargs["bbox_vis_beta"] = bbox_vis_beta
         if probpose_threshold is not None:
             build_kwargs["probpose_threshold"] = probpose_threshold
+        if probpose_vis_threshold is not None:
+            build_kwargs["probpose_vis_threshold"] = probpose_vis_threshold
+        if probpose_drop_occluded is not None:
+            build_kwargs["probpose_drop_occluded"] = probpose_drop_occluded
+        if probpose_score_mode is not None:
+            build_kwargs["probpose_score_mode"] = probpose_score_mode
+        if probpose_save_metadata is not None:
+            build_kwargs["probpose_save_metadata"] = probpose_save_metadata
         if chirality_prior is not None:
             build_kwargs["chirality_prior"] = chirality_prior
         if chirality_view is not None:
@@ -783,6 +795,14 @@ def _build_predictor(
             build_kwargs["bbox_vis_beta"] = bbox_vis_beta
         if probpose_threshold is not None:
             build_kwargs["probpose_threshold"] = probpose_threshold
+        if probpose_vis_threshold is not None:
+            build_kwargs["probpose_vis_threshold"] = probpose_vis_threshold
+        if probpose_drop_occluded is not None:
+            build_kwargs["probpose_drop_occluded"] = probpose_drop_occluded
+        if probpose_score_mode is not None:
+            build_kwargs["probpose_score_mode"] = probpose_score_mode
+        if probpose_save_metadata is not None:
+            build_kwargs["probpose_save_metadata"] = probpose_save_metadata
         if chirality_prior is not None:
             build_kwargs["chirality_prior"] = chirality_prior
         if chirality_view is not None:
@@ -864,6 +884,10 @@ def predict(
     bbox_nms_iou: Optional[float] = None,
     bbox_vis_beta: Optional[float] = None,
     probpose_threshold: Optional[float] = None,
+    probpose_vis_threshold: Optional[float] = None,
+    probpose_drop_occluded: Optional[bool] = None,
+    probpose_score_mode: Optional[str] = None,
+    probpose_save_metadata: Optional[Union[bool, str]] = None,
     chirality_prior: Optional[str] = None,
     chirality_view: Optional[str] = None,
     pose_nms_oks_threshold: Optional[float] = None,
@@ -1027,6 +1051,15 @@ def predict(
             (``None`` / ``0.0`` disables rescoring).
         probpose_threshold: Minimum ProbPose in-crop probability to retain
             predicted keypoints (``None`` / ``0.0`` disables filtering).
+        probpose_vis_threshold: Optional ProbPose visibility threshold in
+            ``[0, 1]`` to populate ``PredictedInstance.points["visible"]``.
+        probpose_drop_occluded: If ``True``, drop predicted occluded keypoints
+            to ``NaN``.
+        probpose_score_mode: Point score mode (``"peak"``, ``"in_crop"``,
+            ``"visible"``, or ``"peak_x_in_crop"``).
+        probpose_save_metadata: Persist ProbPose outputs in
+            ``PredictedInstance.metadata`` (``"none"``, ``"eoks"``, ``"all"``,
+            or ``bool``).
         chirality_prior: Handedness prior (``"auto"``, ``"positive"``, or
             ``"negative"``) for view-factored chirality pose models.
         chirality_view: CLI alias for ``chirality_prior``.
@@ -1328,6 +1361,10 @@ def predict(
         bbox_nms_iou=bbox_nms_iou,
         bbox_vis_beta=bbox_vis_beta,
         probpose_threshold=probpose_threshold,
+        probpose_vis_threshold=probpose_vis_threshold,
+        probpose_drop_occluded=probpose_drop_occluded,
+        probpose_score_mode=probpose_score_mode,
+        probpose_save_metadata=probpose_save_metadata,
         chirality_prior=chirality_prior,
         chirality_view=chirality_view,
         pose_nms_oks_threshold=pose_nms_oks_threshold,
@@ -1461,6 +1498,10 @@ def open_stream(
     bbox_nms_iou: Optional[float] = None,
     bbox_vis_beta: Optional[float] = None,
     probpose_threshold: Optional[float] = None,
+    probpose_vis_threshold: Optional[float] = None,
+    probpose_drop_occluded: Optional[bool] = None,
+    probpose_score_mode: Optional[str] = None,
+    probpose_save_metadata: Optional[Union[bool, str]] = None,
     chirality_prior: Optional[str] = None,
     chirality_view: Optional[str] = None,
     pose_nms_oks_threshold: Optional[float] = None,
@@ -1514,6 +1555,10 @@ def open_stream(
         bbox_nms_iou: As for :func:`predict` (box detectors).
         bbox_vis_beta: As for :func:`predict`.
         probpose_threshold: As for :func:`predict`.
+        probpose_vis_threshold: As for :func:`predict`.
+        probpose_drop_occluded: As for :func:`predict`.
+        probpose_score_mode: As for :func:`predict`.
+        probpose_save_metadata: As for :func:`predict`.
         chirality_prior: As for :func:`predict`.
         chirality_view: As for :func:`predict`.
         pose_nms_oks_threshold: As for :func:`predict`.
@@ -1599,6 +1644,10 @@ def open_stream(
         bbox_nms_iou=bbox_nms_iou,
         bbox_vis_beta=bbox_vis_beta,
         probpose_threshold=probpose_threshold,
+        probpose_vis_threshold=probpose_vis_threshold,
+        probpose_drop_occluded=probpose_drop_occluded,
+        probpose_score_mode=probpose_score_mode,
+        probpose_save_metadata=probpose_save_metadata,
         chirality_prior=chirality_prior,
         chirality_view=chirality_view,
         pose_nms_oks_threshold=pose_nms_oks_threshold,

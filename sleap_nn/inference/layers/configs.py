@@ -126,6 +126,12 @@ class PostprocessConfig:
     max_instances: Optional[int] = None
     bbox_vis_beta: Optional[float] = None
     probpose_threshold: float = 0.0
+    probpose_vis_threshold: Optional[float] = None
+    probpose_drop_occluded: bool = False
+    probpose_score_mode: Literal["peak", "in_crop", "visible", "peak_x_in_crop"] = (
+        "peak"
+    )
+    probpose_save_metadata: Literal["none", "eoks", "all"] = "none"
     chirality_prior: Literal["auto", "positive", "negative"] = "auto"
 
     pose_nms_oks_threshold: Optional[float] = None
@@ -148,6 +154,28 @@ class PostprocessConfig:
             raise ValueError(
                 "chirality_prior must be 'auto', 'positive', or 'negative'; "
                 f"got {self.chirality_prior!r}."
+            )
+        if self.probpose_vis_threshold is not None and not (
+            0.0 <= float(self.probpose_vis_threshold) <= 1.0
+        ):
+            raise ValueError(
+                "probpose_vis_threshold must be None or in [0, 1]; "
+                f"got {self.probpose_vis_threshold!r}."
+            )
+        if self.probpose_score_mode not in (
+            "peak",
+            "in_crop",
+            "visible",
+            "peak_x_in_crop",
+        ):
+            raise ValueError(
+                "probpose_score_mode must be 'peak', 'in_crop', 'visible', or "
+                f"'peak_x_in_crop'; got {self.probpose_score_mode!r}."
+            )
+        if self.probpose_save_metadata not in ("none", "eoks", "all"):
+            raise ValueError(
+                "probpose_save_metadata must be 'none', 'eoks', or 'all'; "
+                f"got {self.probpose_save_metadata!r}."
             )
         if self.pose_nms_oks_threshold is not None and not (
             0.0 <= float(self.pose_nms_oks_threshold) <= 1.0
