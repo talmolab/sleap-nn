@@ -110,7 +110,7 @@ def _worker_draws(rank, worker_init_fn=rank_worker_init_fn):
     loader = DataLoader(
         _RngDraws(),
         batch_size=2,
-        num_workers=2,
+        num_workers=1,
         worker_init_fn=(
             functools.partial(worker_init_fn, rank=rank) if worker_init_fn else None
         ),

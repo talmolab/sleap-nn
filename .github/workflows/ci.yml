@@ -80,13 +80,14 @@ jobs:
         run: uv run --frozen --no-group gpu --extra torch-cpu ruff check sleap_nn/
 
   tests:
-    # As of Oct 2026: mac ~19-21 min and Windows ~14-21 min are the slowest
-    # jobs (slow VMs + torch-on-Windows); ubuntu ~10-13 min. 35 gives headroom
-    # for load variance while still catching genuine hangs. (The mac job used
-    # to blow past 45 min because MPS compute intermittently hangs / OOMs on
-    # the virtualized macOS runner (macos-14 at the time, now macos-15); that
-    # is now neutralized by SLEAP_NN_DISABLE_MPS below.)
-    timeout-minutes: 35
+    # As of Dec 2026, mac is the slowest job: pytest takes about 27-31 min there on
+    # a typical runner, and the same tests run up to 1.16x slower on the slowest
+    # runners seen. At 35 min, jobs whose tests had all passed were cancelled.
+    # Hangs are caught by pytest's faulthandler_timeout below, so this limit is
+    # only a backstop. (The mac job used to blow past 45 min because MPS compute
+    # intermittently hangs / OOMs on the virtualized macOS runner (macos-14 at the
+    # time, now macos-15); that is now neutralized by SLEAP_NN_DISABLE_MPS below.)
+    timeout-minutes: 40
     env:
       CUDA_VISIBLE_DEVICES: ""
       USE_CUDA: "0"
