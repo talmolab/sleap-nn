@@ -286,6 +286,13 @@ class PreprocessingConfig:
             targets in labelled order, and its chirality logit is trained towards
             the "do not swap" class. Training only. Written to
             `training_config.yaml` only when set. *Default*: `None`.
+        probpose_vis_ignore_files: (list of str) **Experimental.**
+            `centered_instance` with `crop_pipeline: warp` and a ProbPose head
+            only: training or validation files whose ProbPose `visible` channel
+            gets no loss (for files whose visibility flags are not meaningful),
+            while `in_crop` and `oob` stay supervised. Entries match files as
+            `file_scales` keys do. Training only. Written to
+            `training_config.yaml` only when set. *Default*: `None`.
         crop_truncate_p: (float) **Experimental.** `crop_pipeline: warp` training
             only: probability of a border-truncating crop, zoomed in by
             `1 / U(crop_truncate_scale_min, crop_truncate_scale_max)` and shifted
@@ -509,6 +516,12 @@ class PreprocessingConfig:
             instance.validate_chirality_no_swap_files()
         ),
     )
+    probpose_vis_ignore_files: Optional[List[str]] = field(
+        default=None,
+        validator=lambda instance, attr, value: (
+            instance.validate_probpose_vis_ignore_files()
+        ),
+    )
 
     def validate_chirality_no_swap_files(self):
         """`chirality_no_swap_files`: a list of non-empty file names."""
@@ -524,6 +537,23 @@ class PreprocessingConfig:
             if not isinstance(name, str) or not name:
                 raise ValueError(
                     "chirality_no_swap_files entries must be non-empty file names, "
+                    f"got {name!r}."
+                )
+
+    def validate_probpose_vis_ignore_files(self):
+        """`probpose_vis_ignore_files`: a list of non-empty file names."""
+        names = self.probpose_vis_ignore_files
+        if names is None:
+            return
+        if isinstance(names, str):
+            raise ValueError(
+                "probpose_vis_ignore_files must be a list of file names, got the "
+                f"string {names!r}."
+            )
+        for name in names:
+            if not isinstance(name, str) or not name:
+                raise ValueError(
+                    "probpose_vis_ignore_files entries must be non-empty file names, "
                     f"got {name!r}."
                 )
 
@@ -1258,6 +1288,15 @@ class DataConfig:
             estimated coordinates (sleap-io >= 0.10; COCO ``v=1``) are trained as
             Gaussians at those coordinates; if ``False`` they get zero loss. Crop sizes,
             crop boxes and centroids use them either way. *Default*: ``True``.
+        supervise_occluded_exclude_nodes: (list of str) **Experimental.**
+            ``centered_instance`` with ``preprocessing.crop_pipeline: warp`` only:
+            node name patterns (``fnmatch`` wildcards, matched case-sensitively
+            and then case-insensitively) whose occluded points (labeled, not
+            visible) get zero localization loss even with
+            ``supervise_occluded: True``, for nodes whose estimated occluded
+            coordinates are unreliable. A ProbPose head still trains on them.
+            Written to ``training_config.yaml`` only when set.
+            *Default*: ``None``.
         node_group_weights: (NodeGroupWeightsConfig) Loss weights by node-name
             group on top of the per-node masking, e.g. so that the nodes every
             dataset of a merged skeleton shares and each dataset's own nodes carry
@@ -1344,6 +1383,12 @@ class DataConfig:
         default="absent", validator=validators.in_(("absent", "ignore"))
     )
     supervise_occluded: bool = True
+    supervise_occluded_exclude_nodes: Optional[List[str]] = field(
+        default=None,
+        validator=lambda instance, attr, value: (
+            instance.validate_supervise_occluded_exclude_nodes()
+        ),
+    )
     node_group_weights: Optional[NodeGroupWeightsConfig] = None
     skeletons: Optional[list] = None
     identity: Optional[IdentityConfig] = None
@@ -1356,6 +1401,23 @@ class DataConfig:
     bbox_padding: float = field(default=0.0, validator=validators.ge(0))
     instance_filter: Optional[InstanceFilterConfig] = None
     merge_skeletons: bool = False
+
+    def validate_supervise_occluded_exclude_nodes(self):
+        """`supervise_occluded_exclude_nodes`: a list of non-empty name patterns."""
+        names = self.supervise_occluded_exclude_nodes
+        if names is None:
+            return
+        if isinstance(names, str):
+            raise ValueError(
+                "supervise_occluded_exclude_nodes must be a list of node name "
+                f"patterns, got the string {names!r}."
+            )
+        for name in names:
+            if not isinstance(name, str) or not name:
+                raise ValueError(
+                    "supervise_occluded_exclude_nodes entries must be non-empty "
+                    f"node name patterns, got {name!r}."
+                )
 
 
 def data_mapper(legacy_config: dict) -> DataConfig:

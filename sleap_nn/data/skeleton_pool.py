@@ -33,8 +33,10 @@ MERGE_MODEL_TYPES = ("bottomup", "centroid", "single_instance")
 #: leaves out of a saved config while they hold their default.
 OPT_IN_KEYS = (
     ("data_config", "merge_skeletons", False),
+    ("data_config", "supervise_occluded_exclude_nodes", None),
     ("data_config.preprocessing", "file_scales", None),
     ("data_config.preprocessing", "chirality_no_swap_files", None),
+    ("data_config.preprocessing", "probpose_vis_ignore_files", None),
 )
 
 #: The head-config path whose ``part_names`` orders the union skeleton.

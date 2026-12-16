@@ -734,6 +734,58 @@ def resolve_chirality_no_swap(
     return out
 
 
+def check_probpose_vis_ignore_files(
+    names: Optional[Sequence[str]], *labels_lists: List[sio.Labels]
+) -> None:
+    """Refuse ``probpose_vis_ignore_files`` entries that match no file, or several."""
+    if not names:
+        return
+    labels = [lb for lbs in labels_lists for lb in lbs or []]
+    unknown, ambiguous = [], {}
+    for key in names:
+        files = {_file_scale_source(lb) for lb in labels if key in file_scale_keys(lb)}
+        if not files:
+            unknown.append(key)
+        elif len(files) > 1:
+            ambiguous[key] = sorted(files)
+    if unknown:
+        raise ValueError(
+            f"preprocessing.probpose_vis_ignore_files names {sorted(unknown)}, which "
+            "match no training or validation file (entries match a file by its "
+            "path, its file name, or its file name up to the first '.')."
+        )
+    if ambiguous:
+        raise ValueError(
+            "preprocessing.probpose_vis_ignore_files entries match more than one "
+            "file: "
+            + "; ".join(f"{k!r} -> {v}" for k, v in ambiguous.items())
+            + ". Use the file's path or full file name."
+        )
+
+
+def resolve_probpose_vis_ignore(
+    labels: List[sio.Labels], names: Optional[Sequence[str]]
+) -> Optional[List[bool]]:
+    """Per labels file, whether ProbPose channel 1 (visible) supervision is masked."""
+    if not names:
+        return None
+    keys = set(names)
+    out = [any(k in keys for k in file_scale_keys(lb)) for lb in labels]
+    logger.info(
+        "Files exempt from ProbPose channel-1 (visible) supervision: "
+        + (
+            ", ".join(
+                (file_scale_keys(lb) or [str(i)])[-1]
+                for i, (lb, ex) in enumerate(zip(labels, out))
+                if ex
+            )
+            or "none"
+        )
+        + f" ({sum(out)} of {len(out)})"
+    )
+    return out
+
+
 def _check_chirality_no_swap_config(config: DictConfig, model_type: str) -> None:
     """Refuse ``chirality_no_swap_files`` where nothing would read it.
 
@@ -757,6 +809,56 @@ def _check_chirality_no_swap_config(config: DictConfig, model_type: str) -> None
             "view-factored left/right swap; it needs "
             "head_configs.centered_instance.confmaps.chirality_view_factored: true."
         )
+
+
+def _check_warp_only_options(config: DictConfig, model_type: str) -> None:
+    """Refuse warp-pipeline-only options where nothing would read them.
+
+    ``data_config.supervise_occluded_exclude_nodes`` and
+    ``data_config.preprocessing.probpose_vis_ignore_files`` are read by the
+    ``crop_pipeline="warp"`` centered-instance dataset only; the latter also
+    needs a ProbPose head.
+
+    Raises:
+        ValueError: If either is set where it would be silently ignored.
+    """
+    is_warp = (
+        model_type == "centered_instance"
+        and OmegaConf.select(
+            config, "data_config.preprocessing.crop_pipeline", default="legacy"
+        )
+        == "warp"
+    )
+    if (
+        OmegaConf.select(
+            config, "data_config.supervise_occluded_exclude_nodes", default=None
+        )
+        and not is_warp
+    ):
+        raise ValueError(
+            "data_config.supervise_occluded_exclude_nodes is supported for the "
+            "centered_instance model type with preprocessing.crop_pipeline='warp' "
+            f"only (model type {model_type!r})."
+        )
+    if OmegaConf.select(
+        config, "data_config.preprocessing.probpose_vis_ignore_files", default=None
+    ):
+        if not is_warp:
+            raise ValueError(
+                "preprocessing.probpose_vis_ignore_files is supported for the "
+                "centered_instance model type with preprocessing.crop_pipeline="
+                f"'warp' only (model type {model_type!r})."
+            )
+        if not OmegaConf.select(
+            config,
+            "model_config.head_configs.centered_instance.confmaps.probpose_head",
+            default=False,
+        ):
+            raise ValueError(
+                "preprocessing.probpose_vis_ignore_files masks the ProbPose "
+                "'visible' target; it needs "
+                "head_configs.centered_instance.confmaps.probpose_head: true."
+            )
 
 
 class BaseDataset(Dataset):
@@ -8506,6 +8608,8 @@ def _get_warp_centered_instance_datasets(
     teacher_crop_size=None,
     train_no_swap: Optional[List[bool]] = None,
     val_no_swap: Optional[List[bool]] = None,
+    train_vis_ignore: Optional[List[bool]] = None,
+    val_vis_ignore: Optional[List[bool]] = None,
 ):
     """Train/val datasets of ``preprocessing.crop_pipeline="warp"`` (centered instance).
 
@@ -8607,6 +8711,9 @@ def _get_warp_centered_instance_datasets(
         crop_truncate_scale_min=_opt(pre, "crop_truncate_scale_min", 0.55),
         crop_truncate_scale_max=_opt(pre, "crop_truncate_scale_max", 0.85),
         crop_truncate_shift=_opt(pre, "crop_truncate_shift", 0.25),
+        supervise_occluded_exclude_nodes=OmegaConf.select(
+            config, "data_config.supervise_occluded_exclude_nodes", default=None
+        ),
         **node_weight_kwargs,
     )
     train_dataset = WarpCenteredInstanceDataset(
@@ -8621,10 +8728,15 @@ def _get_warp_centered_instance_datasets(
         base_seed=OmegaConf.select(config, "trainer_config.seed", default=0) or 0,
         teacher_crop_size=teacher_crop_size,
         chirality_no_swap=train_no_swap,
+        probpose_vis_ignore=train_vis_ignore,
         **common,
     )
     val_dataset = WarpCenteredInstanceDataset(
-        labels=val_labels, apply_aug=False, chirality_no_swap=val_no_swap, **common
+        labels=val_labels,
+        apply_aug=False,
+        chirality_no_swap=val_no_swap,
+        probpose_vis_ignore=val_vis_ignore,
+        **common,
     )
     return train_dataset, val_dataset
 
@@ -8928,6 +9040,16 @@ def get_train_val_datasets(
         check_chirality_no_swap_files(no_swap_files, train_labels, val_labels)
         train_no_swap = resolve_chirality_no_swap(train_labels, no_swap_files)
         val_no_swap = resolve_chirality_no_swap(val_labels, no_swap_files)
+    vis_ignore_files = OmegaConf.select(
+        config, "data_config.preprocessing.probpose_vis_ignore_files", default=None
+    )
+    _check_warp_only_options(config, model_type)
+    train_vis_ignore = val_vis_ignore = None
+    if vis_ignore_files:
+        vis_ignore_files = list(vis_ignore_files)
+        check_probpose_vis_ignore_files(vis_ignore_files, train_labels, val_labels)
+        train_vis_ignore = resolve_probpose_vis_ignore(train_labels, vis_ignore_files)
+        val_vis_ignore = resolve_probpose_vis_ignore(val_labels, vis_ignore_files)
     if model_type in (
         "single_instance",
         "centered_instance",
@@ -9124,6 +9246,8 @@ def get_train_val_datasets(
             teacher_crop_size=teacher_crop_size,
             train_no_swap=train_no_swap,
             val_no_swap=val_no_swap,
+            train_vis_ignore=train_vis_ignore,
+            val_vis_ignore=val_vis_ignore,
         )
 
     elif model_type == "centered_instance":

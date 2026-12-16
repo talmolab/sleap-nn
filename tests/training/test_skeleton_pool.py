@@ -416,13 +416,17 @@ def test_saved_config_leaves_out_unused_keys():
     cfg = OmegaConf.structured(TrainingJobConfig())
     out = config_for_saving(cfg)
     assert "merge_skeletons" not in out.data_config
+    assert "supervise_occluded_exclude_nodes" not in out.data_config
     assert "file_scales" not in out.data_config.preprocessing
     assert "chirality_no_swap_files" not in out.data_config.preprocessing
+    assert "probpose_vis_ignore_files" not in out.data_config.preprocessing
     # Everything else is saved as before.
     ref = OmegaConf.to_container(cfg)
     del ref["data_config"]["merge_skeletons"]
+    del ref["data_config"]["supervise_occluded_exclude_nodes"]
     del ref["data_config"]["preprocessing"]["file_scales"]
     del ref["data_config"]["preprocessing"]["chirality_no_swap_files"]
+    del ref["data_config"]["preprocessing"]["probpose_vis_ignore_files"]
     assert OmegaConf.to_container(out) == ref
     cfg.data_config.merge_skeletons = True
     cfg.data_config.preprocessing.file_scales = {"a": 0.5}

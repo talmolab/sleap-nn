@@ -3,12 +3,15 @@
 Grounded in Purkrabek & Matas, "Probabilistic Approach to 2D Human Pose
 Estimation" (CVPR 2025): predicts per-keypoint calibrated probabilities for:
 
-  0. ``in_crop``: keypoint is anatomically visible AND located inside the crop
-     bounds ``[0, W-1] x [0, H-1]``.
-  1. ``visible``: keypoint is visible / present in the frame (even if clipped
-     outside the crop window).
-  2. ``oob``: keypoint exists in the frame but lies outside the crop bounds
+  0. ``in_crop``: keypoint has a location (visible or occluded with estimated
+     coordinates) AND lies inside the crop bounds ``[0, W-1] x [0, H-1]``.
+  1. ``visible``: keypoint is visible (not occluded) AND lies inside the crop.
+  2. ``oob``: keypoint has a location but lies outside the crop bounds
      (truncated at the boundary).
+
+The loss mask may be per channel (``(B, 3, K)``), so e.g. ``visible`` can go
+unsupervised for files whose visibility flags are not meaningful while
+``in_crop`` and ``oob`` stay supervised.
 
 Design:
   * Lightweight: a shared 1x1 local feature projection, global average + max
@@ -300,7 +303,10 @@ def compute_probpose_loss(
     Args:
         logits: ``(B, K, 3)`` raw logits ``[in_crop, visible, oob]``.
         targets: ``(B, 3, K)`` float32 binary targets in ``{0, 1}``.
-        mask: ``(B, K)`` float32 schema mask (1 where node is labeled, 0 else).
+        mask: ``(B, K)`` or ``(B, 3, K)`` float32 mask (1 where a node/channel
+            is supervised, 0 else). A 3-channel mask lets per-file opt-outs
+            mask channel 1 (``visible``) on 3D-reprojected datasets while
+            keeping ``in_crop`` and ``oob`` supervised.
         weights: Optional ``(B, K)`` per-node loss weights (e.g. node-group
             weights) applied to the masked nodes; the loss is then normalized by
             their sum instead of the node count. ``None`` (default): every masked
@@ -308,35 +314,57 @@ def compute_probpose_loss(
 
     Returns:
         ``(loss, metrics)`` where ``metrics`` holds detached diagnostics
-        (``in_crop_acc``, ``in_crop_bce``, ``vis_bce``, ``oob_bce``).
+        (``in_crop_acc``, ``in_crop_bce``, ``vis_acc``, ``vis_bce``, ``oob_bce``)
+        and the raw ``vis_correct`` / ``vis_bce_sum`` / ``vis_count`` sums the
+        ``visible`` means are computed from (for pooling over batches).
     """
     logits_f = logits.float().transpose(1, 2)  # (B, 3, K)
     targets_f = targets.to(device=logits.device, dtype=torch.float32)
-    mask_f = (mask.to(device=logits.device, dtype=torch.float32) > 0).float()  # (B, K)
+    mask_raw = (mask.to(device=logits.device, dtype=torch.float32) > 0).float()
+    if mask_raw.ndim == 2:
+        mask_3 = mask_raw.unsqueeze(1).expand(-1, 3, -1)  # (B, 3, K)
+    elif mask_raw.ndim == 3 and mask_raw.shape[1] == 3:
+        mask_3 = mask_raw
+    else:
+        raise ValueError(
+            f"probpose mask must have shape (B, K) or (B, 3, K), got {tuple(mask_raw.shape)}."
+        )
 
     bce = F.binary_cross_entropy_with_logits(logits_f, targets_f, reduction="none")
-    w = mask_f.unsqueeze(1)  # (B, 1, K)
-    denom = mask_f.sum().clamp_min(1.0)
+    d0 = mask_3[:, 0].sum().clamp_min(1.0)
+    d1 = mask_3[:, 1].sum().clamp_min(1.0)
+    d2 = mask_3[:, 2].sum().clamp_min(1.0)
 
-    in_crop_bce = (bce[:, 0] * mask_f).sum() / denom
-    vis_bce = (bce[:, 1] * mask_f).sum() / denom
-    oob_bce = (bce[:, 2] * mask_f).sum() / denom
+    in_crop_bce = (bce[:, 0] * mask_3[:, 0]).sum() / d0
+    vis_bce = (bce[:, 1] * mask_3[:, 1]).sum() / d1
+    oob_bce = (bce[:, 2] * mask_3[:, 2]).sum() / d2
     if weights is None:
-        loss = (bce * w).sum() / (denom * 3.0)
+        loss = (bce * mask_3).sum() / mask_3.sum().clamp_min(1.0)
     else:
-        lw = mask_f * weights.to(device=logits.device, dtype=torch.float32).reshape(
-            mask_f.shape
+        lw_k = weights.to(device=logits.device, dtype=torch.float32).reshape(
+            mask_3.shape[0], mask_3.shape[2]
         )
-        loss = (bce * lw.unsqueeze(1)).sum() / (lw.sum().clamp_min(1e-8) * 3.0)
+        lw = mask_3 * lw_k.unsqueeze(1)
+        loss = (bce * lw).sum() / lw.sum().clamp_min(1e-8)
 
     with torch.no_grad():
         pred_in = (logits_f[:, 0] >= 0.0).float()
-        in_crop_acc = ((pred_in == targets_f[:, 0]).float() * mask_f).sum() / denom
+        in_crop_acc = ((pred_in == targets_f[:, 0]).float() * mask_3[:, 0]).sum() / d0
+        pred_vis = (logits_f[:, 1] >= 0.0).float()
+        vis_correct = ((pred_vis == targets_f[:, 1]).float() * mask_3[:, 1]).sum()
+        vis_acc = vis_correct / d1
         metrics = {
             "in_crop_acc": in_crop_acc,
             "in_crop_bce": in_crop_bce.detach(),
+            "vis_acc": vis_acc,
             "vis_bce": vis_bce.detach(),
             "oob_bce": oob_bce.detach(),
+            # Raw sums for pooling the `visible` metrics over an epoch: a batch
+            # may supervise no `visible` target at all (every sample from a
+            # `probpose_vis_ignore_files` file), where the means above read 0.
+            "vis_correct": vis_correct,
+            "vis_bce_sum": (bce[:, 1] * mask_3[:, 1]).sum().detach(),
+            "vis_count": mask_3[:, 1].sum(),
         }
     return loss, metrics
 
