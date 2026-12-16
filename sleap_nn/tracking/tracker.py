@@ -37,6 +37,7 @@ from sleap_nn.tracking.utils import (
     get_mask,
     get_embedding,
     count_valid_points,
+    is_bounding_box,
     is_segmentation_mask,
     compute_euclidean_distance,
     compute_iou,
@@ -787,10 +788,11 @@ class Tracker:
         # Pre-cull is pose-only (cull_frame_instances uses score / bbox) and only
         # ever removes predictions: user-labeled frames reach here with
         # `lf.user_instances`, which are passed through untouched. Segmentation
-        # masks are scoped out of cull for the MVP (apply_tracking rejects the
-        # pre-cull flags in mask mode, so this is belt-and-braces).
-        masks_input = bool(untracked_instances) and is_segmentation_mask(
-            untracked_instances[0]
+        # masks and bounding boxes are scoped out of cull (apply_tracking rejects
+        # the pre-cull flags in mask and box mode, so this is belt-and-braces).
+        masks_input = bool(untracked_instances) and (
+            is_segmentation_mask(untracked_instances[0])
+            or is_bounding_box(untracked_instances[0])
         )
         if (
             not masks_input
@@ -1941,7 +1943,7 @@ class KalmanShiftTracker(Tracker):
                 continue
             newest = max(
                 feats,
-                key=lambda tf: (tf.frame_idx if tf.frame_idx is not None else -1),
+                key=lambda tf: tf.frame_idx if tf.frame_idx is not None else -1,
             )
             frame_idx = (
                 int(newest.frame_idx)

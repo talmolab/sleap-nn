@@ -279,9 +279,11 @@ then letterboxed (or squashed) on the CPU, on 8 threads for image lists. Every
 frame comes out the same size, so batches fill whatever the mix of image sizes.
 The boxes are mapped back to each frame's original pixels.
 
-Tracking is not supported for detector output (the tracker works on poses and
-masks). The legacy `sleap-nn track` / `run_inference` pipeline refuses detectors and
-points to `sleap-nn predict`.
+Detector output can be tracked: add `-t` (and optionally `--tracker`, e.g.
+`--tracker bytetrack`) and the boxes are tracked by their IoU. See [Bounding
+boxes](tracking.md#bounding-boxes) in the tracking guide. The legacy `sleap-nn
+track` / `run_inference` pipeline refuses detectors and points to `sleap-nn
+predict`.
 
 ### Export (ONNX / TensorRT)
 

@@ -23,10 +23,14 @@ import numpy as np
 import sleap_io as sio
 
 from sleap_nn.tracking.mot.params import SCORE_MODES
-from sleap_nn.tracking.utils import get_embedding, is_segmentation_mask
+from sleap_nn.tracking.utils import (
+    get_embedding,
+    is_bounding_box,
+    is_segmentation_mask,
+)
 
 # Valid `carrier` values of `extract_detections`.
-CARRIERS = ("pose", "mask")
+CARRIERS = ("pose", "mask", "bbox")
 
 # A raw box narrower than this (px) on either axis is degenerate: a single
 # visible node, coincident nodes, or nodes collinear on an image axis.
@@ -247,6 +251,24 @@ def _mask_geometry(objs: Sequence) -> Tuple[np.ndarray, np.ndarray]:
     return raw, nonempty
 
 
+def _box_geometry(objs: Sequence) -> Tuple[np.ndarray, np.ndarray]:
+    """Raw ``xyxy`` boxes from each bounding box's own extent, and validity flags.
+
+    The extent is the box itself, or the axis-aligned extent of a rotated box
+    (``BoundingBox.bounds``); a box with a NaN / infinite corner or a negative
+    side is invalid.
+    """
+    raw = np.full((len(objs), 4), np.nan, dtype=np.float64)
+    valid = np.zeros(len(objs), dtype=bool)
+    for i, obj in enumerate(objs):
+        x1, y1, x2, y2 = (float(v) for v in obj.bounds)
+        if not np.isfinite([x1, y1, x2, y2]).all() or x2 < x1 or y2 < y1:
+            continue
+        raw[i] = (x1, y1, x2, y2)
+        valid[i] = True
+    return raw, valid
+
+
 def _usable_vector(obj) -> Optional[Tuple[np.ndarray, float]]:
     """A detection's appearance vector (float64, flat) and its L2 norm, if usable.
 
@@ -326,9 +348,11 @@ def extract_detections(
     """Build :class:`FrameDetections` from one frame's sleap-io detections.
 
     Geometry: a pose's raw box is the extent of its visible (finite) nodes; a
-    mask's is ``mask.bbox`` (image space), and an empty mask is invalid. Each
+    mask's is ``mask.bbox`` (image space), and an empty mask is invalid; a
+    bounding box's is its own extent (``bounds``), and a NaN box is invalid. Each
     object is dispatched with
-    :func:`~sleap_nn.tracking.utils.is_segmentation_mask`. A valid detection is
+    :func:`~sleap_nn.tracking.utils.is_segmentation_mask` /
+    :func:`~sleap_nn.tracking.utils.is_bounding_box`. A valid detection is
     DEGENERATE when it is a pose with a single visible node or its raw box is
     narrower than 1 px on either axis: its raw and padded boxes then both become
     the square of side ``pseudo_box_size`` centered on its centroid (with
@@ -338,16 +362,17 @@ def extract_detections(
     Scores (``score_mode``), then non-finite -> 1.0 and clipped to ``[0, 1]``:
 
     - ``"auto"``: predicted pose -> mean point score over its visible nodes
-      (``obj.score`` if none is finite); predicted mask -> ``obj.score``; user
-      ``Instance`` / user mask (no ``score``) -> 1.0.
+      (``obj.score`` if none is finite); predicted mask / box -> ``obj.score``;
+      user ``Instance`` / user mask / user box (no ``score``) -> 1.0.
     - ``"instance"``: ``obj.score`` (1.0 if absent).
     - ``"none"``: 1.0 everywhere.
 
     Args:
-        objs: The frame's detections: pose instances (``carrier="pose"``) or
-            segmentation masks (``carrier="mask"``).
+        objs: The frame's detections: pose instances (``carrier="pose"``),
+            segmentation masks (``carrier="mask"``) or bounding boxes
+            (``carrier="bbox"``).
         frame_idx: Frame index of the detections.
-        carrier: ``"pose"`` or ``"mask"``.
+        carrier: ``"pose"``, ``"mask"`` or ``"bbox"``.
         box_padding: Fraction of ``max(w, h)`` added to each side of the box.
         pseudo_box_size: Side (px) of the square box used for degenerate
             geometry (a single visible node, or a raw box narrower than 1 px).
@@ -363,7 +388,8 @@ def extract_detections(
 
     Returns:
         The frame's :class:`FrameDetections`. ``keypoints`` is ``None`` for the
-        mask carrier; on the pose carrier a (stray) mask gets an all-NaN row.
+        mask and box carriers; on the pose carrier a (stray) mask or box gets an
+        all-NaN row.
 
     Raises:
         ValueError: On an unknown ``carrier`` or ``score_mode``.
@@ -377,8 +403,10 @@ def extract_detections(
     objs = list(objs)
     n = len(objs)
     is_mask = np.array([is_segmentation_mask(o) for o in objs], dtype=bool)
-    pose_idx = np.flatnonzero(~is_mask)
+    is_box = np.array([is_bounding_box(o) for o in objs], dtype=bool)
+    pose_idx = np.flatnonzero(~is_mask & ~is_box)
     mask_idx = np.flatnonzero(is_mask)
+    box_idx = np.flatnonzero(is_box)
 
     raw = np.full((n, 4), np.nan, dtype=np.float64)
     valid = np.zeros(n, dtype=bool)
@@ -410,6 +438,17 @@ def extract_detections(
         n_visible[mask_idx] = nonempty.astype(np.int64)
         if score_mode != "none":
             scores[mask_idx] = [_instance_score(o) for o in mask_objs]
+
+    # Bounding-box detections: geometry from the box itself; score is the box's
+    # own (a user box has no `score` -> 1.0), as for masks.
+    if len(box_idx) > 0:
+        box_objs = [objs[i] for i in box_idx]
+        box_raw, box_valid = _box_geometry(box_objs)
+        raw[box_idx] = box_raw
+        valid[box_idx] = box_valid
+        n_visible[box_idx] = box_valid.astype(np.int64)
+        if score_mode != "none":
+            scores[box_idx] = [_instance_score(o) for o in box_objs]
 
     scores = np.clip(np.where(np.isfinite(scores), scores, 1.0), 0.0, 1.0)
     valid &= np.isfinite(raw).all(axis=1)

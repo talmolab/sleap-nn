@@ -1911,7 +1911,7 @@ def link_tracklets(
     Args:
         frames: ``(frame_idx, objects)`` per frame in temporal order: the tracked
             detections (``.track`` set or ``None``) of ONE video.
-        carrier: ``"pose"`` or ``"mask"``.
+        carrier: ``"pose"``, ``"mask"`` or ``"bbox"``.
         calibration: The video's calibration (computes one from ``frames`` if
             ``None``, with ``time_base`` and ``body_size``). Appearance is used
             only where it reports ``appearance_for_linking``. Its resolved

@@ -292,7 +292,7 @@ def test_rejects_parameters_of_another_tracker():
     with pytest.raises(ValueError, match="sort"):
         SORTTracker(MOTParams.for_tracker("bytetrack"))
     with pytest.raises(ValueError, match="carrier"):
-        SORTTracker(MOTParams.for_tracker("sort"), carrier="bbox")
+        SORTTracker(MOTParams.for_tracker("sort"), carrier="ellipse")
 
 
 def test_paper_preset_removes_tracks_after_two_misses():

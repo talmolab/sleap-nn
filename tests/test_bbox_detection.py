@@ -635,7 +635,7 @@ def test_bbox_train_predict_eval(
             make_labels=True,
         )
 
-    # The NMS knob reaches the decoder; tracking is refused (boxes only).
+    # The NMS knob reaches the decoder; tracking runs on the boxes themselves.
     nms = Predictor.from_model_paths(
         [run_dir.as_posix()], device="cpu", bbox_nms_iou=0.3
     )
@@ -644,9 +644,13 @@ def test_bbox_train_predict_eval(
     assert pred.layer.decoder.iou_threshold == default_iou
     from sleap_nn.inference.tracking import TrackerConfig
 
-    nms.tracker_config = TrackerConfig()
-    with pytest.raises(ValueError, match="not supported for bounding-box"):
-        nms.predict(minimal_instance.as_posix())
+    nms.tracker_config = TrackerConfig(
+        features_explicit=False, scoring_method_explicit=False
+    )
+    tracked = nms.predict(minimal_instance.as_posix())
+    boxes = [b for lf in tracked for b in lf.bboxes]
+    assert all(b.track is not None for b in boxes)
+    assert {b.track for b in boxes} <= set(tracked.tracks)
 
     _check_onnx_export_parity(run_dir, minimal_instance, labels, tmp_path)
 
