@@ -4943,12 +4943,15 @@ def _common_inference_options(f):
             "--mask_backend",
             "--mask-backend",
             "mask_backend",
-            type=click.Choice(["sam", "sam3"], case_sensitive=False),
+            type=click.Choice(["sam", "sam3", "sam3-onnx"], case_sensitive=False),
             default=None,
-            help="Produce instance masks from the poses in the input .slp using "
-            "a SAM backend: 'sam' (SAM1, needs --sam_checkpoint) or 'sam3' "
-            "(needs --sam3_model_id). No trained segmentation model is used, so "
-            "do not pass --model_paths. Off by default.",
+            help="Produce instance masks from the poses (or, with "
+            "--sam_prompt_mode boxes, the boxes) in the input .slp using a SAM "
+            "backend: 'sam' (SAM1, needs --sam_checkpoint), 'sam3' (the gated "
+            "facebook/sam3 weights: needs a Hugging Face sign-in) or 'sam3-onnx' "
+            "(SAM3's ungated ONNX export, no sign-in; the sam3-onnx extra). No "
+            "trained segmentation model is used, so do not pass --model_paths. "
+            "Off by default.",
         ),
         click.option(
             "--sam_checkpoint",
@@ -4970,11 +4973,13 @@ def _common_inference_options(f):
             "--sam_prompt_mode",
             "--sam-prompt-mode",
             "sam_prompt_mode",
-            type=click.Choice(["pose", "centroid", "box"]),
+            type=click.Choice(["pose", "centroid", "box", "boxes"]),
             default="pose",
-            help="How poses are turned into SAM prompts: 'pose' (all keypoints "
-            "as point prompts), 'centroid' (single anchor point), or 'box' "
-            "(instance bounding box).",
+            help="How SAM is prompted: 'pose' (all keypoints as point prompts), "
+            "'centroid' (single anchor point), 'box' (a box around each "
+            "instance's keypoints), or 'boxes' (each bounding box already in the "
+            "file, e.g. drawn in the SLEAP app; each mask takes its box's name "
+            "and category).",
         ),
         click.option(
             "--sam_anchor_ind",

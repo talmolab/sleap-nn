@@ -119,6 +119,29 @@ SAM3 also runs **all instances of a frame in a single batched forward pass**
 weights, so it is exercised manually / nightly; the recipe (floor, cleanup,
 batched call) is unit-tested against a mocked SAM3.
 
+## SAM3 through ONNX Runtime (no sign-in)
+
+`mask_backend="sam3-onnx"` runs the same SAM3 tracker from its **ungated** ONNX
+export, [`onnx-community/sam3-tracker-ONNX`](https://huggingface.co/onnx-community/sam3-tracker-ONNX)
+— the files the SLEAP app runs in the browser — so it needs **no Hugging Face
+account or sign-in** and no torch SAM install. Install the `[sam3-onnx]` extra
+(`onnxruntime`, or `onnxruntime-gpu` on Linux/Windows x86-64, plus
+`huggingface_hub`); the files download on first use.
+
+```bash
+sleap-nn predict -i boxes.slp --mask_backend sam3-onnx --sam_prompt_mode boxes -o masks.slp
+```
+
+- **Same recipe as `"sam3"`:** CLAHE, one image encoding per frame, the best of
+  SAM's three candidates, speckle cleanup, the raw predicted-IoU as the score.
+- **Precision:** the image encoder is fp16 on CUDA and int8 on the CPU (the
+  fastest CPU variant; ~7 s per 1024 x 768 frame on an Apple M3, ~0.1 s per extra
+  box on an encoded frame). macOS runs on the CPU: ONNX Runtime's CoreML provider
+  can't run the quantized encoder.
+- `--sam3_model_id` may name another repo or a local directory with the files.
+- The weights are Meta's SAM 3 weights under the
+  [SAM License](https://github.com/facebookresearch/sam3/blob/main/LICENSE).
+
 ## CLI
 
 The same masks are produced from the `sleap-nn predict` command (and its hidden
@@ -192,6 +215,7 @@ Every flag also has a dash-spelled alias (`--mask-backend`, `--sam-checkpoint`,
 | **pose** | every visible keypoint as a positive point **+** the padded keypoint box | a pose | cleanest; the product rule below |
 | **centroid** | a single positive point (anchor node or the mean keypoint) | a centroid | under-covers; box kept only for candidate rejection |
 | **box** | the padded pose box, no points | a pose | leaks between adjacent animals; secondary |
+| **boxes** | each bounding box already in the file (`LabeledFrame.bboxes`), as drawn | boxes | e.g. boxes drawn in the SLEAP app; each mask takes its box's `name`, `category` and `track`, so a caller can match masks to boxes |
 
 **Product rule:** in `"pose"` mode, an instance with no visible keypoints falls
 back to its centroid as a single point. No negative points are used for

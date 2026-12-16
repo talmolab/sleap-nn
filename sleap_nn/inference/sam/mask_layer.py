@@ -23,7 +23,9 @@ import torch
 from sleap_nn.inference.outputs import Outputs
 from sleap_nn.inference.sam.backends import MaskBackend
 from sleap_nn.inference.sam.prompts import (
+    FILE_BOXES_MODE,
     SamPrompt,
+    file_box_prompt,
     prompt_for_instance,
     visible_keypoints,
 )
@@ -88,10 +90,10 @@ class SamSegmentationLayer:
         disjointify_masks: bool = False,
     ) -> None:
         """Stash the backend and prompt knobs."""
-        if prompt_mode not in ("pose", "centroid", "box"):
+        if prompt_mode not in ("pose", "centroid", "box", FILE_BOXES_MODE):
             raise ValueError(
-                f"SamSegmentationLayer prompt_mode must be 'pose'/'centroid'/'box', "
-                f"got {prompt_mode!r}."
+                "SamSegmentationLayer prompt_mode must be 'pose'/'centroid'/'box'/"
+                f"'{FILE_BOXES_MODE}', got {prompt_mode!r}."
             )
         self.backend = backend
         self.prompt_mode = prompt_mode
@@ -110,14 +112,20 @@ class SamSegmentationLayer:
             return kpts_vis.mean(0).astype(np.float32)
         return None
 
-    def masks_for_frame(self, image, instances: Sequence) -> List[dict]:
-        """Produce one ``pred_masks`` dict per posed instance for a frame.
+    def masks_for_frame(
+        self, image, instances: Sequence, bboxes: Sequence = ()
+    ) -> List[dict]:
+        """Produce one ``pred_masks`` dict per posed instance (or box) for a frame.
 
         Args:
             image: The frame image (``(H, W)`` / ``(H, W, C)`` / ``(C, H, W)``).
             instances: The frame's ``sio.PredictedInstance`` (or ``sio.Instance``)
                 pose/centroid instances. Instances with no visible keypoints (and
                 no usable centroid) are skipped.
+            bboxes: The frame's ``sio.BoundingBox`` es, the prompts in the
+                ``"boxes"`` mode (one mask per box; ``instances`` unused). Each
+                mask takes its box's ``name``, ``category``, ``track`` and (when
+                predicted) ``instance``, so a caller can match masks to boxes.
 
         Returns:
             A list of ``pred_masks`` dicts ``{"mask", "score", "scale",
@@ -127,6 +135,8 @@ class SamSegmentationLayer:
         """
         gray = _frame_gray(image)
         h, w = gray.shape
+        if self.prompt_mode == FILE_BOXES_MODE:
+            return self._masks_for_boxes(gray, bboxes)
         prompts: List[SamPrompt] = []
         kept = []  # (instance, kpts_vis)
         for inst in instances:
@@ -173,6 +183,45 @@ class SamSegmentationLayer:
             )
         return out
 
+    def _masks_for_boxes(self, gray: np.ndarray, bboxes: Sequence) -> List[dict]:
+        """The ``"boxes"`` mode: one SAM prompt per box in the file."""
+        h, w = gray.shape
+        prompts: List[SamPrompt] = []
+        kept = []
+        for box in bboxes:
+            try:
+                prompts.append(
+                    file_box_prompt(np.asarray(box.xyxy, dtype=np.float32), (h, w))
+                )
+            except ValueError:
+                continue  # a degenerate box, or one outside the image
+            kept.append(box)
+        if not prompts:
+            return []
+        masks, scores = self.backend.masks(gray, prompts)
+        out: List[dict] = []
+        for box, mask, score in zip(kept, masks, scores):
+            if mask is None or not mask.any():
+                continue
+            inst = getattr(box, "instance", None)
+            out.append(
+                {
+                    "mask": np.ascontiguousarray(mask, dtype=bool),
+                    "score": float(score),
+                    "scale": (1.0, 1.0),
+                    "offset": (0.0, 0.0),
+                    "instance": (
+                        inst if inst is not None and _is_predicted(inst) else None
+                    ),
+                    "track": getattr(box, "track", None),
+                    "tracking_score": None,
+                    "name": getattr(box, "name", "") or "",
+                    "category": _category_name(getattr(box, "category", None)),
+                    "source": "sam3",
+                }
+            )
+        return out
+
     def predict_labels(self, labels) -> "List[List[dict]]":
         """Build ``pred_masks`` for every labeled frame of a ``sio.Labels``.
 
@@ -185,7 +234,8 @@ class SamSegmentationLayer:
             dicts; frames are index-aligned to ``labels.labeled_frames``.
         """
         return [
-            self.masks_for_frame(lf.image, lf.instances) for lf in labels.labeled_frames
+            self.masks_for_frame(lf.image, lf.instances, getattr(lf, "bboxes", ()))
+            for lf in labels.labeled_frames
         ]
 
 
@@ -210,3 +260,10 @@ def _tracking_score(inst) -> Optional[float]:
         return float(ts)
     except (TypeError, ValueError):
         return None
+
+
+def _category_name(category) -> str:
+    """A box's category as a plain name (sleap-io may hold a ``Category`` or a str)."""
+    if category is None:
+        return ""
+    return str(getattr(category, "name", category) or "")

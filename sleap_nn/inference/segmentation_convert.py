@@ -26,6 +26,9 @@ def build_predicted_segmentation_mask(
     instance: "Optional[sio.PredictedInstance]" = None,
     track: "Optional[sio.Track]" = None,
     tracking_score: Optional[float] = None,
+    name: str = "",
+    category: str = "",
+    source: str = "",
 ) -> "sio.PredictedSegmentationMask":
     """Build a ``sio.PredictedSegmentationMask`` from a boolean mask array.
 
@@ -46,6 +49,10 @@ def build_predicted_segmentation_mask(
         track: Optional ``sio.Track`` set on the mask's ``track`` field (PLAN L8).
         tracking_score: Optional track-assignment confidence set on the mask's
             ``tracking_score`` field.
+        name: Optional ``name`` for the mask (e.g. the prompt box's name, so a
+            caller can tell which box a SAM mask came from).
+        category: Optional ``category`` name.
+        source: Optional ``source`` tag (e.g. ``"sam3"``).
 
     Returns:
         A ``sio.PredictedSegmentationMask`` (RLE-backed) carrying ``score`` and
@@ -62,6 +69,12 @@ def build_predicted_segmentation_mask(
         kwargs["track"] = track
     if tracking_score is not None:
         kwargs["tracking_score"] = float(tracking_score)
+    if name:
+        kwargs["name"] = str(name)
+    if category:
+        kwargs["category"] = str(category)
+    if source:
+        kwargs["source"] = str(source)
     return sio.PredictedSegmentationMask.from_numpy(
         mask,
         score=float(score),

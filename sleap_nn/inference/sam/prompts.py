@@ -40,6 +40,12 @@ SAM_BOX_MARGIN_MIN: float = 15.0
 #: per-instance when no keypoints are visible (the product rule).
 PROMPT_MODES: Tuple[str, ...] = ("pose", "centroid", "box")
 
+#: Prompt mode that uses the bounding boxes already in the file (each
+#: ``LabeledFrame.bboxes`` box is one SAM prompt), not the instances: e.g. boxes
+#: a user drew in the SLEAP app for SAM to segment. Frame-level, so it is not one
+#: of the per-instance :data:`PROMPT_MODES`.
+FILE_BOXES_MODE: str = "boxes"
+
 
 @dataclass
 class SamPrompt:
@@ -321,4 +327,41 @@ def prompt_for_instance(
         )
     raise ValueError(
         "pose prompt has no visible keypoints and no centroid fallback was " "provided."
+    )
+
+
+def file_box_prompt(xyxy: np.ndarray, hw: Tuple[int, int]) -> SamPrompt:
+    """Box prompt from a box in the file (:data:`FILE_BOXES_MODE`).
+
+    The box is used as drawn (clipped to the image), with no margin: a user's
+    box already frames the object. It is both the SAM prompt and the reject box,
+    so :func:`backends._pick` drops a candidate far larger than the box.
+
+    Args:
+        xyxy: ``[x1, y1, x2, y2]`` box corners in image pixels.
+        hw: ``(height, width)`` of the image.
+
+    Returns:
+        A box-only :class:`SamPrompt` with ``mode="boxes"``.
+
+    Raises:
+        ValueError: If the box is not finite or has no area inside the image.
+    """
+    h, w = hw
+    b = np.asarray(xyxy, dtype=np.float32).reshape(4)
+    if not np.isfinite(b).all():
+        raise ValueError("file_box_prompt requires a finite box.")
+    x1, x2 = sorted((float(b[0]), float(b[2])))
+    y1, y2 = sorted((float(b[1]), float(b[3])))
+    x1, x2 = max(0.0, x1), min(float(w), x2)
+    y1, y2 = max(0.0, y1), min(float(h), y2)
+    if x2 - x1 < 1 or y2 - y1 < 1:
+        raise ValueError("file_box_prompt requires a box with area inside the image.")
+    box = np.array([x1, y1, x2, y2], dtype=np.float32)
+    return SamPrompt(
+        point_coords=None,
+        point_labels=None,
+        box=box,
+        reject_box=box.copy(),
+        mode=FILE_BOXES_MODE,
     )

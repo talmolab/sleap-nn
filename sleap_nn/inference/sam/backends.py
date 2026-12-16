@@ -698,3 +698,299 @@ class Sam3Backend(MaskBackend):
                     f"SAM3 returned a {m.shape} mask for a {(h, w)} image."
                 )
         return out_masks, out_scores
+
+
+#: The ungated ONNX export of SAM3's tracker (image encoder + prompt decoder),
+#: the same files the SLEAP app runs in the browser. Downloads with no Hugging
+#: Face sign-in, unlike ``facebook/sam3``. The weights are Meta's SAM 3 weights,
+#: under the SAM License.
+SAM3_ONNX_REPO = "onnx-community/sam3-tracker-ONNX"
+#: SAM3's image input is a fixed 1008 x 1008 square (the frame is resized to it).
+SAM3_ONNX_SIZE = 1008
+#: Image-encoder precisions the ONNX repo ships (``"auto"`` picks one).
+SAM3_ONNX_ENCODERS = ("fp32", "fp16", "int8", "q4", "q4f16")
+
+
+def _sam3_onnx_providers(device: str) -> List[str]:
+    """ONNX Runtime execution providers for ``device``.
+
+    CUDA when asked for (or ``"auto"``) and available, else the CPU. The CoreML provider is
+    never used: it can't run the quantized encoders (measured at ~200 s per frame
+    on an M3, against ~7 s on its CPU) and it rejects the decoder's empty point
+    input that box-only prompts need.
+    """
+    import onnxruntime as ort
+
+    available = ort.get_available_providers()
+    dev = str(device).lower()
+    if (
+        dev.startswith("cuda") or dev == "auto"
+    ) and "CUDAExecutionProvider" in available:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]
+
+
+def _sam3_onnx_encoder_variant(encoder: str, providers: Sequence[str]) -> str:
+    """The encoder precision to load.
+
+    ``encoder`` as given, or for ``"auto"`` fp16 on CUDA and int8 on the CPU
+    (int8 is the fastest CPU variant; q4 measured ~2.7x slower).
+    """
+    encoder = str(encoder).lower()
+    if encoder == "auto":
+        return "fp16" if "CUDAExecutionProvider" in providers else "int8"
+    if encoder not in SAM3_ONNX_ENCODERS:
+        raise ValueError(
+            f"Unknown SAM3 ONNX encoder {encoder!r}; expected 'auto' or one of "
+            f"{SAM3_ONNX_ENCODERS}."
+        )
+    return encoder
+
+
+def _sam3_onnx_files(model_id: str, encoder: str) -> Tuple[str, str]:
+    """Local paths of the encoder and decoder graphs (downloaded if needed).
+
+    ``model_id`` is a Hugging Face repo id or a local directory holding the
+    repo's files (``onnx/`` inside it, or the ``.onnx`` files directly). Each
+    graph's ``.onnx_data`` weights are fetched next to it, where ONNX Runtime
+    looks for them.
+    """
+    enc_name = (
+        "vision_encoder.onnx" if encoder == "fp32" else f"vision_encoder_{encoder}.onnx"
+    )
+    dec_name = "prompt_encoder_mask_decoder.onnx"
+    local = Path(model_id).expanduser()
+    if local.is_dir():
+        base = local / "onnx" if (local / "onnx").is_dir() else local
+        paths = (base / enc_name, base / dec_name)
+        for p in paths:
+            if not p.exists():
+                raise FileNotFoundError(f"SAM3 ONNX file not found: {p}")
+        return str(paths[0]), str(paths[1])
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError as e:  # pragma: no cover - exercised only without the extra
+        raise ImportError(
+            "mask_backend='sam3-onnx' requires 'onnxruntime' and 'huggingface_hub': "
+            '`pip install "sleap-nn[sam3-onnx]"`.'
+        ) from e
+    out = []
+    for name in (enc_name, dec_name):
+        path = hf_hub_download(model_id, f"onnx/{name}")
+        hf_hub_download(model_id, f"onnx/{name}_data")
+        out.append(path)
+    return out[0], out[1]
+
+
+def _ort_dtype(type_str: str):
+    """The numpy dtype of an ONNX ``tensor(...)`` input type."""
+    return np.float16 if "float16" in str(type_str) else np.float32
+
+
+class Sam3OnnxBackend(MaskBackend):
+    """SAM3 through ONNX Runtime: no Hugging Face sign-in, no torch model.
+
+    Runs the ungated ONNX export of SAM3's tracker (:data:`SAM3_ONNX_REPO`), the
+    same files the SLEAP app uses in the browser, so the app and sleap-nn give
+    the same masks. Same :class:`MaskBackend` surface and SAM3 recipe as
+    :class:`Sam3Backend`: CLAHE to 3 channels, one image encoding per frame, all
+    of a frame's box-only prompts in one decoder call, :func:`_pick` among SAM's
+    three candidates, then :func:`_cleanup_speckle`, with the raw chosen
+    predicted-IoU as the score. Prompts with points run one decoder call each
+    (the exported decoder takes points for one object at a time; ~0.1 s each).
+
+    Args:
+        encoder_session: ``onnxruntime.InferenceSession`` of the image encoder.
+        decoder_session: ``onnxruntime.InferenceSession`` of the prompt decoder.
+        clahe, max_box_area_factor, clahe_clip_limit, clahe_tile_grid,
+        cleanup_radius, pred_iou_min: As in :class:`Sam3Backend`.
+    """
+
+    pred_iou_min: float = 0.5
+
+    def __init__(
+        self,
+        encoder_session,
+        decoder_session,
+        clahe: bool = True,
+        max_box_area_factor: float = 1.5,
+        clahe_clip_limit: float = 3.0,
+        clahe_tile_grid: Tuple[int, int] = (8, 8),
+        cleanup_radius: int = 3,
+        pred_iou_min: float = 0.5,
+    ) -> None:
+        """Stash the two sessions and the SAM3 recipe knobs."""
+        self.encoder = encoder_session
+        self.decoder = decoder_session
+        self.clahe = bool(clahe)
+        self.max_box_area_factor = float(max_box_area_factor)
+        self.clahe_clip_limit = float(clahe_clip_limit)
+        self.clahe_tile_grid = tuple(clahe_tile_grid)
+        self.cleanup_radius = int(cleanup_radius)
+        self.pred_iou_min = float(pred_iou_min)
+        self._pixel_dtype = _ort_dtype(self.encoder.get_inputs()[0].type)
+        self._decoder_dtypes = {
+            i.name: _ort_dtype(i.type) for i in self.decoder.get_inputs()
+        }
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_id: str = SAM3_ONNX_REPO,
+        device: str = "cpu",
+        encoder: str = "auto",
+        **kwargs,
+    ) -> "Sam3OnnxBackend":
+        """Load the encoder and decoder (downloading them the first time).
+
+        Args:
+            model_id: Hugging Face repo id (default :data:`SAM3_ONNX_REPO`) or a
+                local directory with its files.
+            device: ``"cuda"`` runs on the GPU when ``onnxruntime-gpu`` provides
+                it; anything else runs on the CPU.
+            encoder: Encoder precision, ``"auto"`` (fp16 on CUDA, int8 on the
+                CPU) or one of :data:`SAM3_ONNX_ENCODERS`.
+            **kwargs: Forwarded to :class:`Sam3OnnxBackend`.
+
+        Returns:
+            A ready :class:`Sam3OnnxBackend`.
+        """
+        try:
+            import onnxruntime as ort
+        except ImportError as e:  # pragma: no cover - exercised only without the extra
+            raise ImportError(
+                "mask_backend='sam3-onnx' requires 'onnxruntime': "
+                '`pip install "sleap-nn[sam3-onnx]"`.'
+            ) from e
+        providers = _sam3_onnx_providers(device)
+        variant = _sam3_onnx_encoder_variant(encoder, providers)
+        enc_path, dec_path = _sam3_onnx_files(model_id, variant)
+        enc = ort.InferenceSession(enc_path, providers=providers)
+        dec = ort.InferenceSession(dec_path, providers=providers)
+        return cls(enc, dec, **kwargs)
+
+    def _encode(self, rgb: np.ndarray) -> dict:
+        """Image embeddings of an ``(H, W, 3)`` uint8 image, by decoder input name."""
+        import cv2
+
+        size = SAM3_ONNX_SIZE
+        r = cv2.resize(rgb, (size, size), interpolation=cv2.INTER_LINEAR).astype(
+            np.float32
+        )
+        px = ((r / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)[None]
+        outs = self.encoder.run(
+            None, {self.encoder.get_inputs()[0].name: px.astype(self._pixel_dtype)}
+        )
+        names = [o.name for o in self.encoder.get_outputs()]
+        return {
+            n: o.astype(self._decoder_dtypes.get(n, np.float32))
+            for n, o in zip(names, outs)
+        }
+
+    def _decode(
+        self, emb: dict, points, labels, boxes
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """One decoder call: ``(iou (n_obj, 3), low-res logits (n_obj, 3, h, w))``."""
+        feeds = dict(emb)
+        feeds["input_points"] = points.astype(
+            self._decoder_dtypes.get("input_points", np.float32)
+        )
+        feeds["input_labels"] = labels.astype(np.int64)
+        feeds["input_boxes"] = boxes.astype(
+            self._decoder_dtypes.get("input_boxes", np.float32)
+        )
+        out = dict(
+            zip(
+                [o.name for o in self.decoder.get_outputs()],
+                self.decoder.run(None, feeds),
+            )
+        )
+        return (
+            np.asarray(out["iou_scores"], np.float32)[0],
+            np.asarray(out["pred_masks"], np.float32)[0],
+        )
+
+    def masks(
+        self, image: np.ndarray, prompts: Sequence[SamPrompt]
+    ) -> Tuple[List[np.ndarray], List[float]]:
+        """Encode ``image`` once and answer ``prompts``; see :meth:`MaskBackend.masks`."""
+        import cv2
+
+        prompts = list(prompts)
+        img = np.asarray(image)
+        if img.ndim == 3:
+            img = img[..., 0]
+        img = np.ascontiguousarray(img).astype(np.uint8)
+        h, w = img.shape[:2]
+        out_masks: List[np.ndarray] = [np.zeros((h, w), bool) for _ in prompts]
+        out_scores: List[float] = [0.0 for _ in prompts]
+        if not prompts:
+            return out_masks, out_scores
+
+        rgb = _to_3ch_clahe(
+            img,
+            clahe=self.clahe,
+            clahe_clip_limit=self.clahe_clip_limit,
+            clahe_tile_grid=self.clahe_tile_grid,
+        )
+        emb = self._encode(rgb)
+        scale = np.array([SAM3_ONNX_SIZE / w, SAM3_ONNX_SIZE / h], np.float32)
+
+        def box_of(p: SamPrompt) -> np.ndarray:
+            return (np.asarray(p.box, np.float32).reshape(2, 2) * scale).reshape(1, 4)
+
+        def has_points(p: SamPrompt) -> bool:
+            return p.point_coords is not None and len(p.point_coords) > 0
+
+        # (prompt indices, iou, logits) per decoder call.
+        calls = []
+        box_only = [
+            i for i, p in enumerate(prompts) if p.box is not None and not has_points(p)
+        ]
+        if box_only:
+            boxes = np.concatenate([box_of(prompts[i]) for i in box_only])[None]
+            iou, logits = self._decode(
+                emb,
+                np.zeros((1, 1, 0, 2), np.float32),
+                np.full((1, 1, 0), -1, np.int64),
+                boxes,
+            )
+            calls.append((box_only, iou, logits))
+        for i, p in enumerate(prompts):
+            if i in box_only or not has_points(p):
+                continue
+            pts = (np.asarray(p.point_coords, np.float32).reshape(-1, 2) * scale)[
+                None, None
+            ]
+            lab = (
+                np.asarray(p.point_labels, np.int64).reshape(-1)
+                if p.point_labels is not None
+                else np.ones(len(p.point_coords), np.int64)
+            )[None, None]
+            boxes = (
+                box_of(p)[None]
+                if p.box is not None
+                else np.zeros((1, 0, 4), np.float32)
+            )
+            iou, logits = self._decode(emb, pts, lab, boxes)
+            calls.append(([i], iou, logits))
+
+        for idx, iou, logits in calls:
+            for k, j in enumerate(idx):
+                prompt = prompts[j]
+                cand_masks = np.stack(
+                    [
+                        cv2.resize(c, (w, h), interpolation=cv2.INTER_LINEAR) > 0
+                        for c in logits[k]
+                    ]
+                )
+                cand_scores = iou[k]
+                b = _pick(
+                    cand_masks, cand_scores, prompt.reject_box, self.max_box_area_factor
+                )
+                mask = _cleanup_speckle(
+                    cand_masks[b], _cleanup_seed(prompt), self.cleanup_radius
+                )
+                out_masks[j] = mask.astype(bool)
+                out_scores[j] = float(cand_scores[b])
+        return out_masks, out_scores
