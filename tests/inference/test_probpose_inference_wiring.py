@@ -621,3 +621,105 @@ def test_merge_part_predictions_keeps_visibility_and_probpose_metadata():
     assert m0.points["visible"].tolist() == [True, True, True, True, False]
     assert m1.points["visible"].tolist() == [True, True, True, False, False]
     assert dict(m0.metadata) == {} and dict(m1.metadata) == {}
+
+
+def _probpose_layer(backend=None, **cfg):
+    return CenteredInstanceLayer(
+        backend=backend or _MockRefinedProbPoseBackend(),
+        output_stride=4,
+        preprocess_config=PreprocessConfig(scale=1.0),
+        postprocess_config=PostprocessConfig(peak_threshold=0.0, **cfg),
+    )
+
+
+def test_vis_threshold_alone_drops_absent_points_unless_threshold_given():
+    """A visibility threshold drops p_in_crop < 0.5 unless a threshold was given."""
+    x = torch.zeros((1, 3, 64, 64), dtype=torch.uint8)
+    out = _probpose_layer(probpose_vis_threshold=0.5).predict(x)
+    kp = out.pred_keypoints[0, 0]
+    assert torch.isnan(kp[3]).all()  # tail_base: p_in_crop=0.10 -> dropped
+    assert torch.isfinite(kp[1]).all()  # occluded but in crop: kept
+    assert out.pred_point_visible[0, 0].tolist() == [True, False, True, False]
+
+    # An explicit 0 keeps every point; no visibility threshold drops nothing.
+    for cfg in ({"probpose_vis_threshold": 0.5, "probpose_threshold": 0.0}, {}):
+        kp = _probpose_layer(**cfg).predict(x).pred_keypoints[0, 0]
+        assert torch.isfinite(kp).all()
+
+
+class _TorchProbPoseBackend:
+    """Raw head outputs: confmaps plus optional ProbPose / E[OKS] / chirality."""
+
+    device = "cpu"
+    dtype = torch.float32
+    runtime = "torch"
+    input_channels = 3
+    outputs_refined_peaks = False
+    does_baked_postproc = False
+
+    def __init__(self, aux: bool):
+        self.aux = aux
+
+    def to(self, device=None, dtype=None):
+        return self
+
+    def warmup(self, input_shape):
+        pass
+
+    def __call__(self, x):
+        B = x.shape[0]
+        cms = torch.zeros(B, 2, x.shape[-2] // 4, x.shape[-1] // 4)
+        cms[:, 0, 4, 4] = 0.9
+        cms[:, 1, 8, 9] = 0.8
+        out = {"CenteredInstanceConfmapsHead": cms}
+        if self.aux:
+            pp = torch.tensor([[0.95, 0.9, 0.02], [0.9, 0.2, 0.05]])
+            out["ProbPoseHead"] = torch.logit(pp).expand(B, -1, -1).clone()
+            out["ProbPoseEOKS"] = torch.full((B, 1), 0.5)
+            out["ChiralityHead"] = torch.full((B, 1), -1.0)
+        return out
+
+
+def test_flip_test_keeps_unflipped_auxiliary_outputs():
+    """flip_test keeps ProbPose / E[OKS] / chirality; coordinates stay the same."""
+    x = torch.zeros((1, 3, 64, 64), dtype=torch.uint8)
+    flip = {"flip_test": True, "flip_idx": torch.tensor([0, 1])}
+    plain = _probpose_layer(_TorchProbPoseBackend(aux=False))
+    plain.flip_test, plain.flip_idx = flip["flip_test"], flip["flip_idx"]
+    ref = plain.predict(x)
+    assert ref.pred_probpose is None
+
+    layer = _probpose_layer(_TorchProbPoseBackend(aux=True))
+    layer.flip_test, layer.flip_idx = flip["flip_test"], flip["flip_idx"]
+    out = layer.predict(x)
+    assert torch.equal(out.pred_keypoints, ref.pred_keypoints)
+    assert torch.equal(out.pred_peak_values, ref.pred_peak_values)
+    assert out.pred_probpose is not None
+    assert out.pred_probpose_eoks is not None and out.pred_chirality is not None
+
+    # And the options act on them: score mode and visibility.
+    layer.postprocess_config = PostprocessConfig(
+        peak_threshold=0.0, probpose_vis_threshold=0.5, probpose_score_mode="in_crop"
+    )
+    out = layer.predict(x)
+    assert out.pred_point_visible[0, 0].tolist() == [True, False]
+    assert torch.allclose(out.pred_peak_values[0, 0], torch.tensor([0.95, 0.9]))
+
+
+def test_probpose_options_warn_once_without_probpose_output():
+    """ProbPose options on a model without ProbPose output warn once."""
+    from loguru import logger
+
+    x = torch.zeros((1, 3, 64, 64), dtype=torch.uint8)
+    messages = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+    try:
+        layer = _probpose_layer(
+            _TorchProbPoseBackend(aux=False), probpose_score_mode="in_crop"
+        )
+        layer.predict(x)
+        layer.predict(x)
+        _probpose_layer(_TorchProbPoseBackend(aux=False)).predict(x)  # defaults
+    finally:
+        logger.remove(sink)
+    assert len([m for m in messages if "ProbPose options" in m]) == 1

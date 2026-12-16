@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 import copy
+import functools
 import json
 from pathlib import Path
 import re
@@ -923,15 +924,24 @@ def _resolve_chirality_geometry_from_skeleton(
     ``*/tail_base``), and the pairs to the skeleton symmetries whose two nodes
     carry left/right side tokens (:func:`_bilateral_side`), preferring pairs in
     the anterior node's ``<prefix>/`` namespace.
+
+    ``flip_idx`` is the channel permutation the enforcement swaps with: built
+    from the configured pairs when they resolve (as the model's
+    view-factored ``chirality_flip_idx``), else from the skeleton symmetries.
+
+    Raises:
+        ValueError: If configured pairs overlap, or (without configured pairs)
+            a node has two symmetry partners.
     """
     if not part_names:
         return None, None, None, None
+    from sleap_nn.architectures.model import Model
     from sleap_nn.inference.ops.peaks import flip_idx_from_symmetries
 
     names = [n.name if hasattr(n, "name") else str(n) for n in part_names]
     n2i = {n: i for i, n in enumerate(names)}
-    flip_idx = None
-    if skeleton is not None:
+
+    def _symmetry_flip_idx() -> Optional[torch.Tensor]:
         sym_pairs = []
         for symmetry in getattr(skeleton, "symmetries", None) or []:
             try:
@@ -943,8 +953,16 @@ def _resolve_chirality_geometry_from_skeleton(
                 continue
             if node_a in n2i and node_b in n2i:
                 sym_pairs.append((n2i[node_a], n2i[node_b]))
-        if sym_pairs:
-            flip_idx = flip_idx_from_symmetries(len(names), sym_pairs)
+        if not sym_pairs:
+            return None
+        try:
+            return flip_idx_from_symmetries(len(names), sym_pairs)
+        except ValueError as e:
+            raise ValueError(
+                f"chirality_sign_enforce cannot use the skeleton symmetries: {e} "
+                "Set chirality_bilateral_pairs ([left, right] node pairs) in the "
+                "confmap head config, or turn chirality_sign_enforce off."
+            ) from e
 
     def _cfg(key: str) -> Any:
         if cm_cfg is None:
@@ -1014,7 +1032,11 @@ def _resolve_chirality_geometry_from_skeleton(
                 resolved.append((a, b))
         if resolved:
             pairs = resolved
-    elif flip_idx is not None:
+            perm = Model._build_chirality_flip_idx(names, pairs)
+            return torch.as_tensor(perm, dtype=torch.long), ant_idx, post_idx, pairs
+        return None, ant_idx, post_idx, None
+    flip_idx = _symmetry_flip_idx()
+    if flip_idx is not None:
         fi = flip_idx.tolist()
         all_pairs = []
         for i, j in enumerate(fi):
@@ -1060,11 +1082,13 @@ def _attach_chirality_geometry_from_skeleton(
     cm_cfg: Any = None,
     channel_names: Optional[List[str]] = None,
 ) -> None:
-    """Recompute chirality sign-enforcement geometry on a CenteredInstanceLayer.
+    """Set the chirality sign-enforcement geometry source of a CenteredInstanceLayer.
 
     ``channel_names`` are the layer's output channels in order (the confmap
     ``part_names``, which integer ``cm_cfg`` references index); when omitted,
-    the skeleton's node order is used.
+    the skeleton's node order is used. The geometry is resolved lazily, by
+    :meth:`CenteredInstanceLayer.ensure_chirality_geometry`, only once
+    ``chirality_sign_enforce`` is ``"positive"`` / ``"negative"``.
     """
     target = getattr(layer, "centered_instance_layer", None) or layer
     if not isinstance(target, CenteredInstanceLayer) or skeleton is None:
@@ -1072,14 +1096,11 @@ def _attach_chirality_geometry_from_skeleton(
     names = list(channel_names or getattr(skeleton, "node_names", None) or [])
     if not names:
         return
-    flip_idx, ant_idx, post_idx, pairs = _resolve_chirality_geometry_from_skeleton(
-        skeleton, names, cm_cfg=cm_cfg
+    target.chirality_geometry_fn = functools.partial(
+        _resolve_chirality_geometry_from_skeleton, skeleton, names, cm_cfg=cm_cfg
     )
-    if flip_idx is not None:
-        target.flip_idx = flip_idx
-    target.chirality_anterior_idx = ant_idx
-    target.chirality_posterior_idx = post_idx
-    target.chirality_bilateral_pairs = pairs
+    if target.postprocess_config.chirality_sign_enforce in ("positive", "negative"):
+        target.ensure_chirality_geometry()
 
 
 def _load_export_chirality_cfg(
@@ -1175,23 +1196,14 @@ def _build_centered_instance_layer(
             part_names = None
     if part_names is None and assets is not None and getattr(assets, "skeletons", None):
         part_names = list(assets.skeletons[0].node_names)
-    res_flip, ant_idx, post_idx, bi_pairs = _resolve_chirality_geometry(
-        assets, part_names
-    )
-    flip_idx = getattr(instance_model, "flip_idx", None)
-    if flip_idx is None:
-        flip_idx = res_flip
-    return CenteredInstanceLayer(
+    layer = CenteredInstanceLayer(
         backend=TorchBackend(model=instance_model.torch_model, device=device),
         output_stride=instance_model.output_stride,
         # Refined-peaks exports apply input_scale resize and stride padding inside
         # the graph, so the host layer passes raw crops straight through.
         max_stride=1 if is_refined_peaks else instance_model.max_stride,
         flip_test=getattr(instance_model, "flip_test", False),
-        flip_idx=flip_idx,
-        chirality_anterior_idx=ant_idx,
-        chirality_posterior_idx=post_idx,
-        chirality_bilateral_pairs=bi_pairs,
+        flip_idx=getattr(instance_model, "flip_idx", None),
         preprocess_config=PreprocessConfig(
             scale=1.0 if is_refined_peaks else instance_model.input_scale
         ),
@@ -1203,6 +1215,13 @@ def _build_centered_instance_layer(
             return_confmaps=getattr(instance_model, "return_confmaps", False),
         ),
     )
+    if assets is not None and part_names:
+        # Sign-enforcement geometry is resolved only once enforcement is on, so
+        # the default ("none") never touches the skeleton symmetries.
+        layer.chirality_geometry_fn = functools.partial(
+            _resolve_chirality_geometry, assets, list(part_names)
+        )
+    return layer
 
 
 def _build_centroid_layer_gt_only(assets: Any, backend: Any) -> CentroidLayer:
@@ -1659,6 +1678,51 @@ def _normalize_probpose_save_metadata(
     return val
 
 
+def _check_pose_only_options(
+    layer: Any,
+    *,
+    probpose_threshold: Optional[float] = None,
+    probpose_vis_threshold: Optional[float] = None,
+    probpose_drop_occluded: Optional[bool] = None,
+    probpose_score_mode: Optional[str] = None,
+    probpose_save_metadata: Optional[str] = None,
+    chirality_sign_enforce: Optional[str] = None,
+) -> None:
+    """Warn about ProbPose / sign-enforcement options no layer of ``layer`` uses.
+
+    With sign enforcement on, also resolves the centered-instance layer's
+    chirality geometry now, so an unusable skeleton fails before any frame.
+    """
+    sign_on = chirality_sign_enforce in ("positive", "negative")
+    probpose_set = (
+        bool(probpose_threshold)
+        or probpose_vis_threshold is not None
+        or bool(probpose_drop_occluded)
+        or probpose_score_mode not in (None, "peak")
+        or probpose_save_metadata not in (None, "none")
+    )
+    target = (
+        getattr(layer, "centered_instance_layer", None)
+        or getattr(layer, "inner", None)
+        or layer
+    )
+    if isinstance(target, CenteredInstanceLayer):
+        if sign_on:
+            target.ensure_chirality_geometry()
+        return
+    if sign_on:
+        logger.warning(
+            f"chirality_sign_enforce={chirality_sign_enforce!r} is set but no layer "
+            "of this model supports it (top-down centered-instance models only); "
+            "it is ignored."
+        )
+    if probpose_set:
+        logger.warning(
+            "ProbPose options are set but no layer of this model supports them "
+            "(top-down centered-instance models only); they are ignored."
+        )
+
+
 def _apply_postprocess_knobs(
     layer: Any,
     *,
@@ -1721,13 +1785,26 @@ def _apply_postprocess_knobs(
             layer.centered_instance_layer, CenteredInstanceLayer
         ):
             layer.chirality_prior = chirality_prior
-        return
-
-    target = getattr(layer, "inner", layer)
-    if isinstance(target, BBoxLayer):
-        _update_target(target, bbox_overrides)
-    elif hasattr(target, "postprocess_config"):
-        _update_target(target, {**bbox_overrides, **pose_overrides})
+    else:
+        target = getattr(layer, "inner", layer)
+        if isinstance(target, BBoxLayer):
+            _update_target(target, bbox_overrides)
+        elif hasattr(target, "postprocess_config"):
+            _update_target(target, {**bbox_overrides, **pose_overrides})
+    _check_pose_only_options(
+        layer,
+        **{
+            k: pose_overrides.get(k)
+            for k in (
+                "probpose_threshold",
+                "probpose_vis_threshold",
+                "probpose_drop_occluded",
+                "probpose_score_mode",
+                "probpose_save_metadata",
+                "chirality_sign_enforce",
+            )
+        },
+    )
 
 
 def _build_export_backend(runtime: str, model_path: Path, device: str):
@@ -1813,7 +1890,9 @@ def _select_export_layer(
                         else 0.2
                     ),
                     probpose_threshold=(
-                        0.0 if probpose_threshold is None else float(probpose_threshold)
+                        None
+                        if probpose_threshold is None
+                        else float(probpose_threshold)
                     ),
                     probpose_vis_threshold=(
                         None
@@ -2918,6 +2997,27 @@ class Predictor:
             chirality_prior, chirality_view, default=None
         )
 
+        def _check_export_pose_options(layer: Any) -> None:
+            _check_pose_only_options(
+                layer,
+                probpose_threshold=probpose_threshold,
+                probpose_vis_threshold=probpose_vis_threshold,
+                probpose_drop_occluded=probpose_drop_occluded,
+                probpose_score_mode=(
+                    None
+                    if probpose_score_mode is None
+                    else str(probpose_score_mode).lower()
+                ),
+                probpose_save_metadata=_normalize_probpose_save_metadata(
+                    probpose_save_metadata
+                ),
+                chirality_sign_enforce=(
+                    None
+                    if chirality_sign_enforce is None
+                    else str(chirality_sign_enforce).lower()
+                ),
+            )
+
         if isinstance(export_dir, (list, tuple)):
             if len(export_dir) == 0:
                 raise ValueError("export_dir sequence must not be empty.")
@@ -3055,6 +3155,7 @@ class Predictor:
                         _attach_chirality_geometry_from_skeleton(
                             layer, skeleton, cm_cfg=_cm_cfg, channel_names=_ch_names
                         )
+                        _check_export_pose_options(layer)
                         pair_kwargs: dict = {
                             "layer": layer,
                             "skeleton": skeleton,
@@ -3181,6 +3282,7 @@ class Predictor:
         _attach_chirality_geometry_from_skeleton(
             layer, skeleton, cm_cfg=cm_cfg, channel_names=ch_names
         )
+        _check_export_pose_options(layer)
         kwargs: dict = {
             "layer": layer,
             "skeleton": skeleton,
@@ -5228,21 +5330,29 @@ class Predictor:
                 new_layer.centered_instance_layer, CenteredInstanceLayer
             ):
                 new_layer.chirality_prior = resolved_chirality
-            return new_layer
-
-        targets = self._collect_postprocess_targets(self.layer)
-        if not targets:
-            return self.layer
-        # Non-top-down layers with a postprocess_config always have exactly
-        # one target: the layer itself, or (for a Tiled* wrapper) its .inner.
-        new_target = _copy_with_overrides(targets[0])
-        if hasattr(self.layer, "inner"):
-            # Rewrap: the caller needs a layer that still tiles, not the bare
-            # overridden inner layer on its own.
-            new_layer = copy.copy(self.layer)
-            new_layer.inner = new_target
-            return new_layer
-        return new_target
+        else:
+            targets = self._collect_postprocess_targets(self.layer)
+            if not targets:
+                return self.layer
+            # Non-top-down layers with a postprocess_config always have exactly
+            # one target: the layer itself, or (for a Tiled* wrapper) its .inner.
+            new_layer = _copy_with_overrides(targets[0])
+            if hasattr(self.layer, "inner"):
+                # Rewrap: the caller needs a layer that still tiles, not the bare
+                # overridden inner layer on its own.
+                new_inner = new_layer
+                new_layer = copy.copy(self.layer)
+                new_layer.inner = new_inner
+        _check_pose_only_options(
+            new_layer,
+            probpose_threshold=probpose_threshold,
+            probpose_vis_threshold=probpose_vis_threshold,
+            probpose_drop_occluded=probpose_drop_occluded,
+            probpose_score_mode=norm_score_mode,
+            probpose_save_metadata=norm_meta,
+            chirality_sign_enforce=norm_sign,
+        )
+        return new_layer
 
 
 def _has_linked_box(lf: Any, inst: Any, source: str) -> bool:

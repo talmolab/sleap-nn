@@ -100,6 +100,24 @@ class CenteredInstanceLayer(InferenceLayer):
         self.chirality_anterior_idx = chirality_anterior_idx
         self.chirality_posterior_idx = chirality_posterior_idx
         self.chirality_bilateral_pairs = chirality_bilateral_pairs
+        # Sign-enforcement channel permutation (falls back to ``flip_idx``), and
+        # an optional deferred resolver returning ``(chirality_flip_idx,
+        # anterior_idx, posterior_idx, bilateral_pairs)``: the predictor sets it
+        # so the geometry is only resolved once enforcement is turned on.
+        self.chirality_flip_idx: Optional[torch.Tensor] = None
+        self.chirality_geometry_fn = None
+
+    def ensure_chirality_geometry(self) -> None:
+        """Run the deferred chirality geometry resolver, if any (raises on errors)."""
+        fn = self.chirality_geometry_fn
+        if fn is None:
+            return
+        perm, ant, post, pairs = fn()
+        self.chirality_flip_idx = perm
+        self.chirality_anterior_idx = ant
+        self.chirality_posterior_idx = post
+        self.chirality_bilateral_pairs = pairs
+        self.chirality_geometry_fn = None
 
     def _apply_chirality_sign_enforce(
         self,
@@ -107,15 +125,26 @@ class CenteredInstanceLayer(InferenceLayer):
         vals_BIN: torch.Tensor,
         pred_probpose: Optional[torch.Tensor],
         pred_point_visible: Optional[torch.Tensor] = None,
+        confmaps: Optional[torch.Tensor] = None,
     ):
-        """Apply optional post-hoc 2D chirality sign enforcement."""
+        """Apply optional post-hoc 2D chirality sign enforcement.
+
+        ``confmaps`` (``(B, N, H, W)``, one crop per instance) get the same rows
+        swapped as the keypoints.
+        """
         sign_mode = getattr(self.postprocess_config, "chirality_sign_enforce", "none")
         if sign_mode not in ("positive", "negative"):
-            return peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible
+            return peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible, confmaps
+        self.ensure_chirality_geometry()
+        perm = (
+            self.chirality_flip_idx
+            if self.chirality_flip_idx is not None
+            else self.flip_idx
+        )
         missing = [
             name
             for name, value in (
-                ("flip_idx (skeleton symmetries)", self.flip_idx),
+                ("flip_idx (bilateral pairs or skeleton symmetries)", perm),
                 ("anterior node", self.chirality_anterior_idx),
                 ("posterior node", self.chirality_posterior_idx),
                 ("bilateral pairs", self.chirality_bilateral_pairs or None),
@@ -133,23 +162,28 @@ class CenteredInstanceLayer(InferenceLayer):
                     "chirality_bilateral_pairs in the confmap head config, or "
                     "name nodes 'nose' / 'tail_base' with left/right symmetries."
                 )
-            return peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible
+            return peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible, confmaps
         from sleap_nn.architectures.probpose import enforce_chirality_sign_torch
 
-        peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible = (
+        peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible, swapped = (
             enforce_chirality_sign_torch(
                 peaks_BIN2,
                 anterior_idx=int(self.chirality_anterior_idx),
                 posterior_idx=int(self.chirality_posterior_idx),
                 bilateral_pairs=self.chirality_bilateral_pairs,
-                flip_idx=self.flip_idx,
+                flip_idx=perm,
                 target_sign=sign_mode,
                 vals=vals_BIN,
                 probpose=pred_probpose,
                 point_visible=pred_point_visible,
+                return_swapped=True,
             )
         )
-        return peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible
+        if swapped is not None and confmaps is not None:
+            idx = torch.as_tensor(perm, dtype=torch.long, device=confmaps.device)
+            sw = swapped[:, 0].to(confmaps.device)[:, None, None, None]
+            confmaps = torch.where(sw, confmaps.index_select(1, idx), confmaps)
+        return peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible, confmaps
 
     def _apply_probpose(
         self,
@@ -160,18 +194,42 @@ class CenteredInstanceLayer(InferenceLayer):
         """Apply ProbPose in_crop/visible gating and optional calibrated point scoring."""
         pred_point_visible = None
         cfg = self.postprocess_config
+        vis_thr = cfg.probpose_vis_threshold
+        if vis_thr is None and bool(cfg.probpose_drop_occluded):
+            vis_thr = 0.5
+        has_vis = pred_probpose is not None and pred_probpose.shape[-1] >= 2
+        wants_vis = vis_thr is not None or cfg.probpose_score_mode == "visible"
+        if (pred_probpose is None or (wants_vis and not has_vis)) and (
+            wants_vis
+            or bool(cfg.probpose_threshold)
+            or cfg.probpose_score_mode != "peak"
+            or cfg.probpose_save_metadata != "none"
+        ):
+            if not getattr(self, "_warned_probpose_unusable", False):
+                self._warned_probpose_unusable = True
+                logger.warning(
+                    "ProbPose options are set but the model gives no "
+                    + (
+                        "ProbPose output"
+                        if pred_probpose is None
+                        else "ProbPose visibility channel"
+                    )
+                    + "; they are ignored for it."
+                )
         if pred_probpose is not None:
             # Channel 1 (p_visible) is absent on single-channel heads; skip the
             # visibility gating and the "visible" score mode there.
-            has_vis = pred_probpose.shape[-1] >= 2
-            pp_thr = float(cfg.probpose_threshold or 0.0)
+            pp_thr = cfg.probpose_threshold
+            if pp_thr is None:
+                # Not given: with a visibility threshold, absent / out-of-crop
+                # points (p_in_crop < 0.5) are dropped rather than reported as
+                # occluded points with finite coordinates.
+                pp_thr = 0.5 if vis_thr is not None and has_vis else 0.0
+            pp_thr = float(pp_thr)
             if pp_thr > 0.0:
                 absent = pred_probpose[..., 0] < pp_thr
                 peaks_BIN2 = peaks_BIN2.masked_fill(absent.unsqueeze(-1), float("nan"))
                 vals_BIN = vals_BIN.masked_fill(absent, float("nan"))
-            vis_thr = cfg.probpose_vis_threshold
-            if vis_thr is None and bool(cfg.probpose_drop_occluded):
-                vis_thr = 0.5
             if vis_thr is not None and has_vis:
                 pred_point_visible = (
                     pred_probpose[..., 1] >= float(vis_thr)
@@ -303,6 +361,19 @@ class CenteredInstanceLayer(InferenceLayer):
             input_width=input_width,
         )
 
+    #: Per-instance auxiliary head outputs kept from the unflipped pass under
+    #: flip_test (already in the unflipped pass's channel order, like the fused
+    #: confmaps). Coordinate outputs (ImCorr, SimCC) are not: the fused confmaps
+    #: decide the coordinates.
+    _FLIP_TEST_AUX_KEYS = ("ProbPoseHead", "ProbPoseEOKS", "ChiralityHead")
+
+    def _flip_test_outputs(self, raw: dict, fused: torch.Tensor) -> dict:
+        """The fused confmaps plus the unflipped pass's auxiliary head outputs."""
+        out = {self._TORCH_OUTPUT_KEY: fused}
+        if isinstance(raw, dict):
+            out.update({k: raw[k] for k in self._FLIP_TEST_AUX_KEYS if k in raw})
+        return out
+
     def _run_backend(
         self, x: torch.Tensor, chirality_prior: Optional[str] = None
     ) -> dict:
@@ -387,12 +458,14 @@ class CenteredInstanceLayer(InferenceLayer):
                 return self.postprocess(
                     self._run_backend(x, chirality_prior=prior), info
                 )
-            cms = self._extract_confmaps(self._run_backend(x, chirality_prior=prior))
+            raw = self._run_backend(x, chirality_prior=prior)
             cms_flipped = self._extract_confmaps(
                 self._run_backend(torch.flip(x, dims=[-1]), chirality_prior=flip_prior)
             )
-            fused = self._fuse_flips(cms, cms_flipped, x.shape[-1])
-            return self.postprocess({self._TORCH_OUTPUT_KEY: fused}, info)
+            fused = self._fuse_flips(
+                self._extract_confmaps(raw), cms_flipped, x.shape[-1]
+            )
+            return self.postprocess(self._flip_test_outputs(raw, fused), info)
 
         x, info = self.preprocess(crops)
         packed = self._pack_with_prompts(x, prompts)
@@ -400,14 +473,14 @@ class CenteredInstanceLayer(InferenceLayer):
             return self.postprocess(
                 self._run_backend(packed, chirality_prior=prior), info
             )
-        cms = self._extract_confmaps(self._run_backend(packed, chirality_prior=prior))
+        raw = self._run_backend(packed, chirality_prior=prior)
         cms_flipped = self._extract_confmaps(
             self._run_backend(
                 self._flip_packed(packed, x.shape[2]), chirality_prior=flip_prior
             )
         )
-        fused = self._fuse_flips(cms, cms_flipped, x.shape[-1])
-        return self.postprocess({self._TORCH_OUTPUT_KEY: fused}, info)
+        fused = self._fuse_flips(self._extract_confmaps(raw), cms_flipped, x.shape[-1])
+        return self.postprocess(self._flip_test_outputs(raw, fused), info)
 
     # ──────────────────────────────────────────────────────────────────
     # GT path
@@ -557,8 +630,9 @@ class CenteredInstanceLayer(InferenceLayer):
                 vals_BIN,
                 pred_probpose,
                 pred_point_visible,
+                confmaps,
             ) = self._apply_chirality_sign_enforce(
-                peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible
+                peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible, confmaps
             )
 
             pred_probpose_eoks = None
@@ -663,8 +737,9 @@ class CenteredInstanceLayer(InferenceLayer):
             vals_BIN,
             pred_probpose,
             pred_point_visible,
+            confmaps,
         ) = self._apply_chirality_sign_enforce(
-            peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible
+            peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible, confmaps
         )
 
         pred_probpose_eoks = None

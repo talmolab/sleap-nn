@@ -790,7 +790,7 @@ For pose estimation on cropped instances (top-down stage 2).
 | `sigma` | float | `5.0` | Gaussian spread in pixels |
 | `output_stride` | int | `1` | Output resolution divisor |
 | `loss_weight` | float | `1.0` | Loss weighting |
-| `probpose_head` | bool | `false` | **Experimental.** ProbPose head: per node, in crop / labelled / outside the crop (see [Top-down pose options](../guides/topdown-pose-options.md#probpose-head)) |
+| `probpose_head` | bool | `false` | **Experimental.** ProbPose head: per node, in crop / visible and in crop / outside the crop (models trained with 0.4.0a5 or earlier: in crop / labelled / outside the crop; see [Top-down pose options](../guides/topdown-pose-options.md#probpose-head)) |
 | `probpose_loss_weight` | float | `0.002` | Weight of its loss |
 | `probpose_eoks_head` | bool | `false` | **Experimental.** Also predict each crop's expected OKS |
 | `probpose_eoks_loss_weight` | float | `0.002` | Weight of its loss |
