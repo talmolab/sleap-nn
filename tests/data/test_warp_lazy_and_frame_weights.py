@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pickle
 import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import cv2
@@ -238,7 +239,7 @@ def test_load_lazy_embedded_pkg_slp(minimal_instance, tmp_path):
     shutil.copy(minimal_instance, src)
     lbl = ModelTrainer._load_lazy(str(src))
     vid = lbl.videos[0]
-    assert vid.backend_metadata["filename"] == str(src)
+    assert Path(vid.backend_metadata["filename"]) == src
     assert vid.backend is None
     assert vid.open_backend
     assert vid.shape is not None
@@ -249,7 +250,7 @@ def test_load_lazy_embedded_pkg_slp(minimal_instance, tmp_path):
     out = tmp_path / "labels_gt.train.0.slp"
     lbl.save(str(out), embed=False, restore_original_videos=False)
     reloaded = sio.load_slp(str(out))
-    assert reloaded.videos[0].filename == str(src)
+    assert Path(reloaded.videos[0].filename) == src
     assert reloaded[0].image.shape[:2] == tuple(vid.shape[1:3])
     reloaded.videos[0].close()
 
