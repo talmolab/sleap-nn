@@ -335,7 +335,7 @@ def test_boxes_mode_ignores_instances_and_other_modes_ignore_boxes():
         == 0
     )
     with pytest.raises(ValueError):
-        SamSegmentationLayer(be, prompt_mode="boxs")
+        SamSegmentationLayer(be, prompt_mode="segment-everything")
 
 
 def test_run_sam_segmentation_boxes_mode_end_to_end(minimal_instance, tmp_path):
