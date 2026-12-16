@@ -10491,6 +10491,11 @@
 <td><code>true</code></td>
 </tr>
 <tr>
+<td><code>supervise_occluded_exclude_nodes</code></td>
+<td><strong>Experimental.</strong> <code>centered_instance</code> with <code>preprocessing.crop_pipeline: warp</code> only: list of node name patterns (<code>fnmatch</code> wildcards, e.g. <code>["*paw*"]</code>) whose occluded points get zero localization loss even with <code>supervise_occluded: true</code>; a ProbPose head still trains on them. Saved only when set</td>
+<td><code>null</code></td>
+</tr>
+<tr>
 <td><code>node_group_weights</code></td>
 <td>Loss weights by node-name group on top of <code>node_loss_mask</code>: <code>mode</code> <code>fixed</code> (constant factor per group) or <code>balanced</code> (each sample's total weight split between the groups it labels by share) and <code>groups</code> (prefix -&gt; share, <code>"*"</code> = every other node). See <a href="../../guides/partial-labels/#loss-weights-by-node-group">Loss weights by node group</a></td>
 <td><code>null</code></td>
@@ -11173,6 +11178,12 @@ rotation, scale and translation together with one probability, use
 <td>list</td>
 <td><code>null</code></td>
 <td><strong>Experimental.</strong> <code>centered_instance</code> with <code>chirality_view_factored: true</code> only: training or validation files whose crops are exempt from the view-factored left/right swap (for example side views, where the handedness sign is not meaningful); entries match files as <code>file_scales</code> keys do. Their targets stay in labelled order and the chirality logit learns "do not swap" for them. Training only; saved only when set. See <a href="../../guides/topdown-pose-options/#files-exempt-from-the-swap">Top-down pose options</a></td>
+</tr>
+<tr>
+<td><code>probpose_vis_ignore_files</code></td>
+<td>list</td>
+<td><code>null</code></td>
+<td><strong>Experimental.</strong> <code>centered_instance</code> with <code>crop_pipeline: warp</code> and <code>probpose_head: true</code> only: training or validation files whose ProbPose <code>visible</code> channel gets no loss (for example files whose visibility flags are not meaningful), while <code>in_crop</code> and <code>oob</code> stay supervised; entries match files as <code>file_scales</code> keys do. Training only; saved only when set</td>
 </tr>
 </tbody>
 </table>
