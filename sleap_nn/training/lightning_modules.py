@@ -2689,6 +2689,9 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         #: Per-stage ``[correct, count]`` of the samples exempt from the
         #: view-factored swap (``chirality_no_swap``) this epoch.
         self._epoch_chirality_exempt: Dict[str, torch.Tensor] = {}
+        #: Per-stage ``[correct, bce sum, count]`` of the ProbPose ``visible``
+        #: channel this epoch (pooled, as a batch may supervise none of it).
+        self._epoch_probpose_vis: Dict[str, torch.Tensor] = {}
         #: Whether training files are exempt from the swap
         #: (``data_config.preprocessing.chirality_no_swap_files``; set by
         #: `get_lightning_model_from_config`).
@@ -3156,11 +3159,47 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         """Base epoch logs, then the per-class chirality accuracies."""
         super().on_train_epoch_end()
         self._log_epoch_chirality("train")
+        self._log_epoch_probpose_vis("train")
 
     def on_validation_epoch_end(self):
         """Base epoch logs, then the per-class chirality accuracies."""
         super().on_validation_epoch_end()
         self._log_epoch_chirality("val")
+        self._log_epoch_probpose_vis("val")
+
+    def _accumulate_probpose_vis(self, stage: str, metrics: Dict) -> None:
+        """Add a batch's ProbPose ``visible`` sums to the epoch's (on device)."""
+        sums = torch.stack(
+            [metrics["vis_correct"], metrics["vis_bce_sum"], metrics["vis_count"]]
+        ).detach()
+        store = self.__dict__.setdefault("_epoch_probpose_vis", {})
+        total = store.get(stage)
+        store[stage] = sums if total is None else total + sums
+
+    def _log_epoch_probpose_vis(self, stage: str) -> None:
+        """Log ``{stage}/probpose_vis_acc`` (and ``val/probpose_vis_bce``), pooled.
+
+        Pooled over the epoch's supervised ``visible`` targets rather than
+        averaged over batches, so batches with none of them (all from
+        ``probpose_vis_ignore_files``) do not pull the means towards 0; not
+        logged when the epoch supervised none. A collective under DDP (the sums
+        are reduced across ranks), so every rank of a model with a ProbPose head
+        calls it, and then logs the same keys.
+        """
+        if getattr(self.model, "probpose_head", None) is None:
+            return
+        sums = self.__dict__.get("_epoch_probpose_vis", {}).pop(stage, None)
+        if sums is None:
+            sums = torch.zeros(3, device=self.device)
+        if self.trainer.world_size > 1:
+            sums = self.trainer.strategy.reduce(sums, reduce_op="sum")
+        correct, bce_sum, count = sums.tolist()
+        if count <= 0:
+            return
+        log = dict(prog_bar=False, on_step=False, on_epoch=True, sync_dist=False)
+        self.log(f"{stage}/probpose_vis_acc", correct / count, **log)
+        if stage == "val":
+            self.log("val/probpose_vis_bce", bce_sum / count, **log)
 
     def _probpose_terms(self, outputs, batch, X, y_preds, stage: str, total=None):
         """ProbPose BCE and expected-OKS losses (experimental; logged per epoch).
@@ -3188,9 +3227,8 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 )
                 self._log_epoch(f"{stage}/probpose_loss", pp_loss)
                 self._log_epoch(f"{stage}/probpose_in_crop_acc", metrics["in_crop_acc"])
-                self._log_epoch(f"{stage}/probpose_vis_acc", metrics["vis_acc"])
+                self._accumulate_probpose_vis(stage, metrics)
                 if stage == "val":
-                    self._log_epoch("val/probpose_vis_bce", metrics["vis_bce"])
                     self._log_epoch("val/probpose_oob_bce", metrics["oob_bce"])
                 total = total + self._probpose_loss_weight * pp_loss
             else:
@@ -3642,7 +3680,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 )
                 self._log_epoch("train/probpose_loss", pp_loss.detach())
                 self._log_epoch("train/probpose_in_crop_acc", pp_metrics["in_crop_acc"])
-                self._log_epoch("train/probpose_vis_acc", pp_metrics["vis_acc"])
+                self._accumulate_probpose_vis("train", pp_metrics)
                 if self._probpose_loss_weight > 0.0:
                     total = total + self._probpose_loss_weight * pp_loss
                 else:
@@ -3752,8 +3790,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             )
             self._log_epoch("val/probpose_loss", pp_loss.detach())
             self._log_epoch("val/probpose_in_crop_acc", pp_metrics["in_crop_acc"])
-            self._log_epoch("val/probpose_vis_acc", pp_metrics["vis_acc"])
-            self._log_epoch("val/probpose_vis_bce", pp_metrics["vis_bce"])
+            self._accumulate_probpose_vis("val", pp_metrics)
             self._log_epoch("val/probpose_oob_bce", pp_metrics["oob_bce"])
 
         if "ProbPoseEOKS" in val_outputs and "instance" in batch:

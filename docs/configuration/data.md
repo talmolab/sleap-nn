@@ -31,6 +31,7 @@ data_config:
 | `merge_skeletons` | **Experimental.** Bottom-up, centroid and single-instance models on files with different skeletons, merged by node name (see [guide](../guides/multi-skeleton-pool.md)) | `false` |
 | `unlabeled_points` | Points with no location (NaN, or outside the image/crop after augmentation): `absent` trains them as absent, `ignore` gives them zero loss | `absent` |
 | `supervise_occluded` | Train occluded points that have estimated coordinates (labeled, not visible; COCO `v=1`) at those coordinates; `false` gives them zero loss | `true` |
+| `supervise_occluded_exclude_nodes` | **Experimental.** `centered_instance` with `preprocessing.crop_pipeline: warp` only: list of node name patterns (`fnmatch` wildcards, e.g. `["*paw*"]`) whose occluded points get zero localization loss even with `supervise_occluded: true`; a ProbPose head still trains on them. Saved only when set | `null` |
 | `node_group_weights` | Loss weights by node-name group on top of `node_loss_mask`: `mode` `fixed` (constant factor per group) or `balanced` (each sample's total weight split between the groups it labels by share) and `groups` (prefix -> share, `"*"` = every other node). See [Loss weights by node group](../guides/partial-labels.md#loss-weights-by-node-group) | `null` |
 
 ---
@@ -337,6 +338,7 @@ Used by the `embedding` model type (see the [embedding tracking guide](../guides
 | `crop_centering` | str | `auto` | `embedding` (mask mode) only: crop center: `auto` (mask center of mass), `mask_com` or `bbox` (mask box midpoint) |
 | `file_scales` | dict | `null` | **Experimental.** `bottomup`, `centroid` and `single_instance` (no tiling) only: one input scale per training or validation file, `{file name: scale}`; a key matches a file by its path, its file name, or its file name up to the first `.` (a key matching more than one file is an error). Frames are resized by it, then padded (not stretched) to `max_height` x `max_width`. Training only; saved only when set. See [Frame models on several skeletons](../guides/multi-skeleton-pool.md#one-input-scale-per-file) |
 | `chirality_no_swap_files` | list | `null` | **Experimental.** `centered_instance` with `chirality_view_factored: true` only: training or validation files whose crops are exempt from the view-factored left/right swap (for example side views, where the handedness sign is not meaningful); entries match files as `file_scales` keys do. Their targets stay in labelled order and the chirality logit learns "do not swap" for them. Training only; saved only when set. See [Top-down pose options](../guides/topdown-pose-options.md#files-exempt-from-the-swap) |
+| `probpose_vis_ignore_files` | list | `null` | **Experimental.** `centered_instance` with `crop_pipeline: warp` and `probpose_head: true` only: training or validation files whose ProbPose `visible` channel gets no loss (for example files whose visibility flags are not meaningful), while `in_crop` and `oob` stay supervised; entries match files as `file_scales` keys do. Training only; saved only when set |
 
 ### IntensityConfig (augmentation_config.intensity)
 

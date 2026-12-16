@@ -3,12 +3,15 @@
 Grounded in Purkrabek & Matas, "Probabilistic Approach to 2D Human Pose
 Estimation" (CVPR 2025): predicts per-keypoint calibrated probabilities for:
 
-  0. ``in_crop``: keypoint is anatomically visible AND located inside the crop
-     bounds ``[0, W-1] x [0, H-1]``.
-  1. ``visible``: keypoint is visible / present in the frame (even if clipped
-     outside the crop window).
-  2. ``oob``: keypoint exists in the frame but lies outside the crop bounds
+  0. ``in_crop``: keypoint has a location (visible or occluded with estimated
+     coordinates) AND lies inside the crop bounds ``[0, W-1] x [0, H-1]``.
+  1. ``visible``: keypoint is visible (not occluded) AND lies inside the crop.
+  2. ``oob``: keypoint has a location but lies outside the crop bounds
      (truncated at the boundary).
+
+The loss mask may be per channel (``(B, 3, K)``), so e.g. ``visible`` can go
+unsupervised for files whose visibility flags are not meaningful while
+``in_crop`` and ``oob`` stay supervised.
 
 Design:
   * Lightweight: a shared 1x1 local feature projection, global average + max
@@ -311,7 +314,9 @@ def compute_probpose_loss(
 
     Returns:
         ``(loss, metrics)`` where ``metrics`` holds detached diagnostics
-        (``in_crop_acc``, ``in_crop_bce``, ``vis_acc``, ``vis_bce``, ``oob_bce``).
+        (``in_crop_acc``, ``in_crop_bce``, ``vis_acc``, ``vis_bce``, ``oob_bce``)
+        and the raw ``vis_correct`` / ``vis_bce_sum`` / ``vis_count`` sums the
+        ``visible`` means are computed from (for pooling over batches).
     """
     logits_f = logits.float().transpose(1, 2)  # (B, 3, K)
     targets_f = targets.to(device=logits.device, dtype=torch.float32)
@@ -346,13 +351,20 @@ def compute_probpose_loss(
         pred_in = (logits_f[:, 0] >= 0.0).float()
         in_crop_acc = ((pred_in == targets_f[:, 0]).float() * mask_3[:, 0]).sum() / d0
         pred_vis = (logits_f[:, 1] >= 0.0).float()
-        vis_acc = ((pred_vis == targets_f[:, 1]).float() * mask_3[:, 1]).sum() / d1
+        vis_correct = ((pred_vis == targets_f[:, 1]).float() * mask_3[:, 1]).sum()
+        vis_acc = vis_correct / d1
         metrics = {
             "in_crop_acc": in_crop_acc,
             "in_crop_bce": in_crop_bce.detach(),
             "vis_acc": vis_acc,
             "vis_bce": vis_bce.detach(),
             "oob_bce": oob_bce.detach(),
+            # Raw sums for pooling the `visible` metrics over an epoch: a batch
+            # may supervise no `visible` target at all (every sample from a
+            # `probpose_vis_ignore_files` file), where the means above read 0.
+            "vis_correct": vis_correct,
+            "vis_bce_sum": (bce[:, 1] * mask_3[:, 1]).sum().detach(),
+            "vis_count": mask_3[:, 1].sum(),
         }
     return loss, metrics
 

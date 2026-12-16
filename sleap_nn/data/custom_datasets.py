@@ -811,6 +811,56 @@ def _check_chirality_no_swap_config(config: DictConfig, model_type: str) -> None
         )
 
 
+def _check_warp_only_options(config: DictConfig, model_type: str) -> None:
+    """Refuse warp-pipeline-only options where nothing would read them.
+
+    ``data_config.supervise_occluded_exclude_nodes`` and
+    ``data_config.preprocessing.probpose_vis_ignore_files`` are read by the
+    ``crop_pipeline="warp"`` centered-instance dataset only; the latter also
+    needs a ProbPose head.
+
+    Raises:
+        ValueError: If either is set where it would be silently ignored.
+    """
+    is_warp = (
+        model_type == "centered_instance"
+        and OmegaConf.select(
+            config, "data_config.preprocessing.crop_pipeline", default="legacy"
+        )
+        == "warp"
+    )
+    if (
+        OmegaConf.select(
+            config, "data_config.supervise_occluded_exclude_nodes", default=None
+        )
+        and not is_warp
+    ):
+        raise ValueError(
+            "data_config.supervise_occluded_exclude_nodes is supported for the "
+            "centered_instance model type with preprocessing.crop_pipeline='warp' "
+            f"only (model type {model_type!r})."
+        )
+    if OmegaConf.select(
+        config, "data_config.preprocessing.probpose_vis_ignore_files", default=None
+    ):
+        if not is_warp:
+            raise ValueError(
+                "preprocessing.probpose_vis_ignore_files is supported for the "
+                "centered_instance model type with preprocessing.crop_pipeline="
+                f"'warp' only (model type {model_type!r})."
+            )
+        if not OmegaConf.select(
+            config,
+            "model_config.head_configs.centered_instance.confmaps.probpose_head",
+            default=False,
+        ):
+            raise ValueError(
+                "preprocessing.probpose_vis_ignore_files masks the ProbPose "
+                "'visible' target; it needs "
+                "head_configs.centered_instance.confmaps.probpose_head: true."
+            )
+
+
 class BaseDataset(Dataset):
     """Base class for custom torch Datasets.
 
@@ -8993,6 +9043,7 @@ def get_train_val_datasets(
     vis_ignore_files = OmegaConf.select(
         config, "data_config.preprocessing.probpose_vis_ignore_files", default=None
     )
+    _check_warp_only_options(config, model_type)
     train_vis_ignore = val_vis_ignore = None
     if vis_ignore_files:
         vis_ignore_files = list(vis_ignore_files)

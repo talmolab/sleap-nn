@@ -270,6 +270,12 @@ def build_instance_table(
     n_prompt = len(prompt_nodes) if use_prompt else 0
     K = len(node_names)
     occ_exclude_k = np.zeros(K, dtype=bool)
+    if isinstance(supervise_occluded_exclude_nodes, str):
+        # A bare string would be iterated per character ("*" matches every node).
+        raise ValueError(
+            "supervise_occluded_exclude_nodes must be a list of node name patterns, "
+            f"got the string {supervise_occluded_exclude_nodes!r}."
+        )
     if supervise_occluded and supervise_occluded_exclude_nodes:
         import fnmatch
 
@@ -1508,8 +1514,10 @@ class WarpCenteredInstanceDataset(Dataset):
             (:meth:`WarpAug.intensity` with ``teacher``). ``None`` (default): no
             second crop, samples unchanged.
         emit_probpose: Experimental. Also return ``probpose_targets`` ``(3, K)``
-            (per node: inside the crop, labelled with a location, outside the
-            crop) and ``probpose_mask`` ``(K,)`` (the node weights) for a ProbPose
+            (per node: located inside the crop, visible inside the crop, located
+            outside the crop) and ``probpose_mask`` ``(3, K)`` (per channel: the
+            node weights, restricted to located points for channels 0 and 2, and
+            zeroed for channel 1 on ``probpose_vis_ignore`` files) for a ProbPose
             head.
         crop_truncate_p: Experimental, training only. Probability of a
             border-truncating crop (:meth:`_truncated`): zoomed in by
@@ -2262,7 +2270,7 @@ class WarpCenteredInstanceDataset(Dataset):
             sample["chirality_no_swap"] = bool(self.chirality_no_swap[t.labels_idx[i]])
         if probpose is not None:
             sample["probpose_targets"] = torch.from_numpy(probpose)  # (3, K)
-            sample["probpose_mask"] = torch.from_numpy(probpose_mask)  # (K,)
+            sample["probpose_mask"] = torch.from_numpy(probpose_mask)  # (3, K)
         if teacher is not None:
             sample[TEACHER_IMAGE_KEY] = torch.from_numpy(
                 np.ascontiguousarray(teacher.transpose(2, 0, 1))
