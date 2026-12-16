@@ -801,3 +801,90 @@ def window_soft_argmax_static(
     cx = (px + dx) * float(output_stride)
     cy = (py + dy) * float(output_stride)
     return torch.stack([cx, cy], dim=-1).reshape(B, K, 2)
+
+
+def enforce_chirality_sign_torch(
+    peaks: torch.Tensor,
+    anterior_idx: int,
+    posterior_idx: int,
+    bilateral_pairs: Sequence[Tuple[int, int]],
+    flip_idx: torch.Tensor,
+    target_sign: str,
+    vals: Optional[torch.Tensor] = None,
+    probpose: Optional[torch.Tensor] = None,
+    point_visible: Optional[torch.Tensor] = None,
+    sin_min: float = 0.05,
+) -> Tuple[
+    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+]:
+    """Post-hoc 2D chirality sign enforcement on raw anatomical L/R predictions.
+
+    Computes mean signed sine ``sin((p_ant - p_post) x (p_L - p_R))`` across
+    finite bilateral pairs; for any instance whose observed sign contradicts
+    ``target_sign`` (``"positive"`` for bottom/ventral views, ``"negative"``
+    for top/dorsal views), permutes bilateral channels via ``flip_idx``.
+
+    No-op (inputs returned unchanged) when ``target_sign`` is not
+    ``"positive"``/``"negative"``, there are no ``bilateral_pairs``, an axis
+    index is out of range, ``flip_idx`` does not have one entry per node, or the
+    batch is empty. Instances whose axis is non-finite or shorter than 1 px, or
+    whose ``|mean sin|`` does not exceed ``sin_min``, are left unchanged.
+    """
+    if target_sign not in ("positive", "negative") or not bilateral_pairs:
+        return peaks, vals, probpose, point_visible
+    B, I, N, _ = peaks.shape
+    if not (0 <= anterior_idx < N and 0 <= posterior_idx < N):
+        return peaks, vals, probpose, point_visible
+    if flip_idx is None or B * I == 0:
+        return peaks, vals, probpose, point_visible
+    flip_idx = torch.as_tensor(flip_idx)
+    if flip_idx.numel() != N:
+        return peaks, vals, probpose, point_visible
+
+    pts = peaks.reshape(B * I, N, 2).float()
+    fin = torch.isfinite(pts).all(dim=-1)
+    pts_safe = torch.nan_to_num(pts, nan=0.0)
+    axis_ok = fin[:, anterior_idx] & fin[:, posterior_idx]
+    u = pts_safe[:, anterior_idx] - pts_safe[:, posterior_idx]
+    u_norm = torch.linalg.vector_norm(u, dim=-1)
+    axis_ok = axis_ok & (u_norm > 1.0)
+
+    sin_sum = torch.zeros((B * I,), device=peaks.device, dtype=torch.float32)
+    sin_cnt = torch.zeros((B * I,), device=peaks.device, dtype=torch.float32)
+    for li, ri in bilateral_pairs:
+        if not (0 <= li < N and 0 <= ri < N):
+            continue
+        ok = axis_ok & fin[:, li] & fin[:, ri]
+        v = pts_safe[:, li] - pts_safe[:, ri]
+        v_norm = torch.linalg.vector_norm(v, dim=-1)
+        ok = ok & (v_norm > 0.5)
+        cross = u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]
+        sv = cross / (u_norm * v_norm).clamp_min(1e-6)
+        sin_sum = sin_sum + torch.where(ok, sv, torch.zeros_like(sv))
+        sin_cnt = sin_cnt + ok.float()
+
+    mean_sin = sin_sum / sin_cnt.clamp_min(1.0)
+    if target_sign == "positive":
+        need_swap = (sin_cnt > 0.5) & (mean_sin < -float(sin_min))
+    else:
+        need_swap = (sin_cnt > 0.5) & (mean_sin > float(sin_min))
+    if not bool(need_swap.any()):
+        return peaks, vals, probpose, point_visible
+
+    f_idx = flip_idx.to(device=peaks.device, dtype=torch.long)
+    sw = need_swap.view(B, I)
+    peaks = torch.where(sw[:, :, None, None], peaks.index_select(2, f_idx), peaks)
+    if vals is not None:
+        vals = torch.where(sw[:, :, None], vals.index_select(2, f_idx), vals)
+    if probpose is not None:
+        probpose = torch.where(
+            sw[:, :, None, None], probpose.index_select(2, f_idx), probpose
+        )
+    if point_visible is not None:
+        point_visible = torch.where(
+            sw[:, :, None], point_visible.index_select(2, f_idx), point_visible
+        )
+    return peaks, vals, probpose, point_visible

@@ -3632,6 +3632,11 @@ def _run_in_memory_new_flow(
             if kwargs.get("chirality_view") is not None
             else None
         ),
+        "chirality_sign_enforce": (
+            kwargs["chirality_sign_enforce"].lower()
+            if kwargs.get("chirality_sign_enforce") is not None
+            else None
+        ),
         "pose_nms_oks_threshold": kwargs.get("pose_nms_oks_threshold"),
         "pose_nms_box_iou": kwargs.get("pose_nms_box_iou"),
         "trim_instances": kwargs.get("trim_instances", True),
@@ -4211,6 +4216,11 @@ def _run_stream_to_file(
             if kwargs.get("chirality_view") is not None
             else None
         ),
+        "chirality_sign_enforce": (
+            kwargs["chirality_sign_enforce"].lower()
+            if kwargs.get("chirality_sign_enforce") is not None
+            else None
+        ),
         "pose_nms_oks_threshold": kwargs.get("pose_nms_oks_threshold"),
         "pose_nms_box_iou": kwargs.get("pose_nms_box_iou"),
         "trim_instances": kwargs.get("trim_instances", True),
@@ -4719,6 +4729,17 @@ def _common_inference_options(f):
             default=None,
             help="Handedness prior for view-factored chirality models: 'auto' "
             "(use predicted chirality), 'positive', or 'negative'. Default: 'auto'.",
+        ),
+        click.option(
+            "--chirality_sign_enforce",
+            "--chirality-sign-enforce",
+            "chirality_sign_enforce",
+            type=click.Choice(["none", "positive", "negative"], case_sensitive=False),
+            default=None,
+            help="Optional post-hoc 2D handedness sign guard on bilateral "
+            "keypoints: 'none' (default), 'positive' (bottom/ventral camera), "
+            "or 'negative' (top/dorsal camera). Swaps L/R channels only when "
+            "an instance's observed 2D cross-product sign contradicts the target.",
         ),
         click.option(
             "--pose_nms_oks_threshold",

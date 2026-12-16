@@ -573,6 +573,7 @@ def _build_predictor(
     probpose_save_metadata=None,
     chirality_prior=None,
     chirality_view=None,
+    chirality_sign_enforce=None,
     pose_nms_oks_threshold=None,
     pose_nms_box_iou=None,
     return_features=False,
@@ -706,6 +707,8 @@ def _build_predictor(
             build_kwargs["chirality_prior"] = chirality_prior
         if chirality_view is not None:
             build_kwargs["chirality_view"] = chirality_view
+        if chirality_sign_enforce is not None:
+            build_kwargs["chirality_sign_enforce"] = chirality_sign_enforce
         if pose_nms_oks_threshold is not None:
             build_kwargs["pose_nms_oks_threshold"] = pose_nms_oks_threshold
         if pose_nms_box_iou is not None:
@@ -807,6 +810,8 @@ def _build_predictor(
             build_kwargs["chirality_prior"] = chirality_prior
         if chirality_view is not None:
             build_kwargs["chirality_view"] = chirality_view
+        if chirality_sign_enforce is not None:
+            build_kwargs["chirality_sign_enforce"] = chirality_sign_enforce
         if pose_nms_oks_threshold is not None:
             build_kwargs["pose_nms_oks_threshold"] = pose_nms_oks_threshold
         if pose_nms_box_iou is not None:
@@ -890,6 +895,7 @@ def predict(
     probpose_save_metadata: Optional[Union[bool, str]] = None,
     chirality_prior: Optional[str] = None,
     chirality_view: Optional[str] = None,
+    chirality_sign_enforce: Optional[str] = None,
     pose_nms_oks_threshold: Optional[float] = None,
     pose_nms_box_iou: Optional[float] = None,
     trim_instances: bool = True,
@@ -1063,6 +1069,8 @@ def predict(
         chirality_prior: Handedness prior (``"auto"``, ``"positive"``, or
             ``"negative"``) for view-factored chirality pose models.
         chirality_view: CLI alias for ``chirality_prior``.
+        chirality_sign_enforce: Optional post-hoc 2D handedness sign guard
+            (``"none"``, ``"positive"``, or ``"negative"``).
         pose_nms_oks_threshold: Optional Stage-2 Pose-OKS duplicate NMS threshold
             for top-down pipelines.
         pose_nms_box_iou: Box-IoU threshold for unconditional duplicate
@@ -1367,6 +1375,7 @@ def predict(
         probpose_save_metadata=probpose_save_metadata,
         chirality_prior=chirality_prior,
         chirality_view=chirality_view,
+        chirality_sign_enforce=chirality_sign_enforce,
         pose_nms_oks_threshold=pose_nms_oks_threshold,
         pose_nms_box_iou=pose_nms_box_iou,
         trim_instances=trim_instances,
@@ -1504,6 +1513,7 @@ def open_stream(
     probpose_save_metadata: Optional[Union[bool, str]] = None,
     chirality_prior: Optional[str] = None,
     chirality_view: Optional[str] = None,
+    chirality_sign_enforce: Optional[str] = None,
     pose_nms_oks_threshold: Optional[float] = None,
     pose_nms_box_iou: Optional[float] = None,
     return_features: bool = False,
@@ -1561,6 +1571,7 @@ def open_stream(
         probpose_save_metadata: As for :func:`predict`.
         chirality_prior: As for :func:`predict`.
         chirality_view: As for :func:`predict`.
+        chirality_sign_enforce: As for :func:`predict`.
         pose_nms_oks_threshold: As for :func:`predict`.
         pose_nms_box_iou: As for :func:`predict`.
         return_features: As for :func:`predict`.
@@ -1650,6 +1661,7 @@ def open_stream(
         probpose_save_metadata=probpose_save_metadata,
         chirality_prior=chirality_prior,
         chirality_view=chirality_view,
+        chirality_sign_enforce=chirality_sign_enforce,
         pose_nms_oks_threshold=pose_nms_oks_threshold,
         pose_nms_box_iou=pose_nms_box_iou,
         return_features=return_features,

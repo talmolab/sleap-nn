@@ -26,6 +26,7 @@ from typing import Optional
 
 import attrs
 import torch
+from loguru import logger
 
 from sleap_nn.architectures.model import chirality_prior_context
 from sleap_nn.inference.layers.backends.base import ModelBackend
@@ -80,6 +81,9 @@ class CenteredInstanceLayer(InferenceLayer):
         flip_test: bool = False,
         flip_idx: Optional[torch.Tensor] = None,
         prompt_flip_idx: Optional[torch.Tensor] = None,
+        chirality_anterior_idx: Optional[int] = None,
+        chirality_posterior_idx: Optional[int] = None,
+        chirality_bilateral_pairs: Optional[list] = None,
     ) -> None:
         """Compose the layer with default empty configs when omitted."""
         super().__init__(
@@ -93,6 +97,59 @@ class CenteredInstanceLayer(InferenceLayer):
         self.flip_test = flip_test
         self.flip_idx = flip_idx
         self.prompt_flip_idx = prompt_flip_idx
+        self.chirality_anterior_idx = chirality_anterior_idx
+        self.chirality_posterior_idx = chirality_posterior_idx
+        self.chirality_bilateral_pairs = chirality_bilateral_pairs
+
+    def _apply_chirality_sign_enforce(
+        self,
+        peaks_BIN2: torch.Tensor,
+        vals_BIN: torch.Tensor,
+        pred_probpose: Optional[torch.Tensor],
+        pred_point_visible: Optional[torch.Tensor] = None,
+    ):
+        """Apply optional post-hoc 2D chirality sign enforcement."""
+        sign_mode = getattr(self.postprocess_config, "chirality_sign_enforce", "none")
+        if sign_mode not in ("positive", "negative"):
+            return peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible
+        missing = [
+            name
+            for name, value in (
+                ("flip_idx (skeleton symmetries)", self.flip_idx),
+                ("anterior node", self.chirality_anterior_idx),
+                ("posterior node", self.chirality_posterior_idx),
+                ("bilateral pairs", self.chirality_bilateral_pairs or None),
+            )
+            if value is None
+        ]
+        if missing:
+            if not getattr(self, "_warned_chirality_sign_geometry", False):
+                self._warned_chirality_sign_geometry = True
+                logger.warning(
+                    f"chirality_sign_enforce={sign_mode!r} requested but the "
+                    f"chirality geometry could not be resolved (missing: "
+                    f"{', '.join(missing)}); sign enforcement is disabled. Set "
+                    "chirality_anterior_node / chirality_posterior_node / "
+                    "chirality_bilateral_pairs in the confmap head config, or "
+                    "name nodes 'nose' / 'tail_base' with left/right symmetries."
+                )
+            return peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible
+        from sleap_nn.architectures.probpose import enforce_chirality_sign_torch
+
+        peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible = (
+            enforce_chirality_sign_torch(
+                peaks_BIN2,
+                anterior_idx=int(self.chirality_anterior_idx),
+                posterior_idx=int(self.chirality_posterior_idx),
+                bilateral_pairs=self.chirality_bilateral_pairs,
+                flip_idx=self.flip_idx,
+                target_sign=sign_mode,
+                vals=vals_BIN,
+                probpose=pred_probpose,
+                point_visible=pred_point_visible,
+            )
+        )
+        return peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible
 
     def _apply_probpose(
         self,
@@ -495,6 +552,14 @@ class CenteredInstanceLayer(InferenceLayer):
                 pred_point_visible,
                 probpose_metadata_mode,
             ) = self._apply_probpose(peaks_BIN2, vals_BIN, pred_probpose)
+            (
+                peaks_BIN2,
+                vals_BIN,
+                pred_probpose,
+                pred_point_visible,
+            ) = self._apply_chirality_sign_enforce(
+                peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible
+            )
 
             pred_probpose_eoks = None
             if "probpose_eoks" in raw_out:
@@ -593,6 +658,14 @@ class CenteredInstanceLayer(InferenceLayer):
             pred_point_visible,
             probpose_metadata_mode,
         ) = self._apply_probpose(peaks_BIN2, vals_BIN, pred_probpose)
+        (
+            peaks_BIN2,
+            vals_BIN,
+            pred_probpose,
+            pred_point_visible,
+        ) = self._apply_chirality_sign_enforce(
+            peaks_BIN2, vals_BIN, pred_probpose, pred_point_visible
+        )
 
         pred_probpose_eoks = None
         if isinstance(raw_out, dict) and "ProbPoseEOKS" in raw_out:
