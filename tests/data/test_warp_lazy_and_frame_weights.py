@@ -318,3 +318,27 @@ def test_load_lazy_closes_reader_when_shape_probe_fails(monkeypatch):
     assert lbl.videos == [fake]
     assert fake.opened and fake.closed
     assert fake.open_backend
+
+
+def test_warp_dataset_pickles_with_reader_opened_outside_read(
+    small_robot_minimal_video, centered_instance_video
+):
+    """A reader opened outside ``_read()`` (not in the LRU) is closed on pickling."""
+    lbl_a = _mp4_labels(small_robot_minimal_video, n_frames=1)
+    lbl_b = _mp4_labels(centered_instance_video, n_frames=1)
+    ds = _warp_dataset([lbl_a, lbl_b])
+    vid_a, vid_b = lbl_a.videos[0], lbl_b.videos[0]
+    i_a = int(np.flatnonzero(ds.labels_idx == 0)[0])
+    i_b = int(np.flatnonzero(ds.labels_idx == 1)[0])
+    _ = ds[i_a]
+    # E.g. the trainer peeking at a frame of another file to check its channels.
+    _ = lbl_b[0].image
+    assert vid_b.backend is not None
+    assert list(ds._open_video_lru.values()) == [vid_a]
+
+    ds2 = pickle.loads(pickle.dumps(ds))
+
+    assert vid_a.backend is None and vid_b.backend is None
+    assert vid_a.open_backend and vid_b.open_backend
+    _ = ds2[i_b]
+    ds2.close_open_videos()

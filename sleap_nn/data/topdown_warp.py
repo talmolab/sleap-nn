@@ -1886,6 +1886,17 @@ class WarpCenteredInstanceDataset(Dataset):
         generators are rebuilt in each worker by :meth:`_rng_for_process`.
         """
         self.close_open_videos()
+        # Readers opened outside `_read()` (e.g. a frame's `.image` accessed by
+        # the caller) are not in the LRU; close those too.
+        for lbl in self.labels_list or ():
+            for vid in getattr(lbl, "videos", ()):
+                if getattr(vid, "backend", None) is None:
+                    continue
+                try:
+                    vid.close()
+                except Exception:
+                    pass
+                vid.open_backend = True
         state = self.__dict__.copy()
         state["_open_video_lru"] = OrderedDict()
         state["_lru_pid"] = None
