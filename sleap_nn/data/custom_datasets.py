@@ -8738,6 +8738,13 @@ def _get_warp_centered_instance_datasets(
         probpose_vis_ignore=val_vis_ignore,
         **common,
     )
+    key = OmegaConf.select(
+        config, "trainer_config.balanced_sampler.frame_weight_key", default=None
+    )
+    if key is not None:
+        train_dataset.frame_weights = train_dataset.frame_metadata_weights(
+            train_labels, str(key)
+        )
     return train_dataset, val_dataset
 
 
@@ -10697,7 +10704,8 @@ def _get_balanced_dataloaders(
             )
             if frame_weight_key is not None and frame_weights is None:
                 raise ValueError(
-                    "balanced_sampler.frame_weight_key is for the bbox_* models."
+                    "balanced_sampler.frame_weight_key is for bbox_* models "
+                    "and crop_pipeline='warp' models."
                 )
             if frame_weights is not None:
                 # `balanced_sampler.frame_weight_key` (experimental).

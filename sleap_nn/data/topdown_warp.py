@@ -38,8 +38,9 @@ from __future__ import annotations
 
 import math
 import os
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import sleap_io as sio
@@ -1771,6 +1772,9 @@ class WarpCenteredInstanceDataset(Dataset):
         self.labels_list = labels if (self.table.path_id < 0).any() else None
         self._rng = self._teacher_rng = None
         self._pid = None
+        self._lru_pid = None
+        self._open_video_lru: "OrderedDict[int, Any]" = OrderedDict()
+        self._max_open_videos: int = 64
         f = self.table.filtered
         logger.info(
             f"Warp dataset: {len(self.table)} instances from {len(labels)} file(s) "
@@ -1804,6 +1808,44 @@ class WarpCenteredInstanceDataset(Dataset):
         """``labels_idx`` of every sample (for :class:`BalancedBatchSampler`)."""
         return self.table.labels_idx
 
+    def frame_metadata_weights(self, labels: List[sio.Labels], key: str) -> np.ndarray:
+        """Per sample, the number its labelled frame's metadata holds under ``key``.
+
+        Used by ``trainer_config.balanced_sampler.frame_weight_key``. A frame
+        without the key weighs ``1``.
+
+        Args:
+            labels: The labels the dataset was built from (same order).
+            key: The ``LabeledFrame.metadata`` key.
+
+        Returns:
+            ``(n_samples,)`` float64 weights, each >= 0.
+
+        Raises:
+            ValueError: If a value is not a finite number >= 0.
+        """
+        t = self.table
+        out = np.ones(len(t), np.float64)
+        for i in range(len(out)):
+            li = int(t.labels_idx[i])
+            lfi = int(t.lf_idx[i])
+            lf = labels[li][lfi]
+            value = (getattr(lf, "metadata", None) or {}).get(key)
+            if value is None:
+                continue
+            try:
+                weight = float(value)
+            except (TypeError, ValueError):
+                weight = float("nan")
+            if not np.isfinite(weight) or weight < 0:
+                raise ValueError(
+                    f"balanced_sampler.frame_weight_key: frame {lf.frame_idx} of "
+                    f"training file {li} has {key}={value!r}; "
+                    "expected a number >= 0."
+                )
+            out[i] = weight
+        return out
+
     def _rng_for_process(self) -> np.random.Generator:
         # One generator per worker process, seeded from the worker's torch seed so
         # workers draw different augmentations.
@@ -1815,6 +1857,53 @@ class WarpCenteredInstanceDataset(Dataset):
             self._teacher_rng = np.random.default_rng(seed + (1,))
             self._pid = os.getpid()
         return self._rng
+
+    def close_open_videos(self) -> None:
+        """Close the video readers this dataset opened and forget them.
+
+        The videos keep ``open_backend=True``, so the next frame read reopens
+        them. Called before pickling (spawned DataLoader workers) and when a
+        forked worker finds readers inherited from its parent.
+        """
+        lru = getattr(self, "_open_video_lru", None) or {}
+        for vid in lru.values():
+            try:
+                vid.close()
+            except Exception:
+                pass
+            try:
+                vid.open_backend = True
+            except Exception:
+                pass
+        self._open_video_lru = OrderedDict()
+        self._lru_pid = None
+
+    def __getstate__(self) -> Dict[str, Any]:
+        """Picklable state: no open video readers and no per-process RNGs.
+
+        Open readers (e.g. ``cv2.VideoCapture`` for MP4s) cannot be pickled, so
+        they are closed first (they reopen on the next read). The per-process
+        generators are rebuilt in each worker by :meth:`_rng_for_process`.
+        """
+        self.close_open_videos()
+        # Readers opened outside `_read()` (e.g. a frame's `.image` accessed by
+        # the caller) are not in the LRU; close those too.
+        for lbl in self.labels_list or ():
+            for vid in getattr(lbl, "videos", ()):
+                if getattr(vid, "backend", None) is None:
+                    continue
+                try:
+                    vid.close()
+                except Exception:
+                    pass
+                vid.open_backend = True
+        state = self.__dict__.copy()
+        state["_open_video_lru"] = OrderedDict()
+        state["_lru_pid"] = None
+        state["_rng"] = None
+        state["_teacher_rng"] = None
+        state["_pid"] = None
+        return state
 
     def _read(self, i: int) -> np.ndarray:
         t = self.table
@@ -1835,7 +1924,26 @@ class WarpCenteredInstanceDataset(Dataset):
                 img = img[:, :, :3]  # drop alpha
             return img  # BGR or gray
         lf = self.labels_list[t.labels_idx[i]][int(t.lf_idx[i])]
+        vid = lf.video
+        if self._max_open_videos > 0 and self._lru_pid != os.getpid():
+            # Readers inherited from the parent process (fork): close this
+            # process's copies (before reading through them) rather than leaking
+            # their file handles.
+            self.close_open_videos()
+            self._lru_pid = os.getpid()
+        vid.open_backend = True
         img = lf.image
+        if self._max_open_videos > 0:
+            vid_key = id(vid)
+            self._open_video_lru[vid_key] = vid
+            self._open_video_lru.move_to_end(vid_key)
+            while len(self._open_video_lru) > self._max_open_videos:
+                _, old_v = self._open_video_lru.popitem(last=False)
+                try:
+                    old_v.close()
+                except Exception:
+                    pass
+                old_v.open_backend = True
         if img.ndim == 2:
             img = img[:, :, None]
         if img.shape[-1] == 3:

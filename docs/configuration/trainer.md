@@ -764,7 +764,7 @@ trainer_config:
 | `dynamic_importance_gamma` | float | `0.0` | **Experimental**, `per_sample` with one validation file per training file: after each validation, multiply each file's weight by `clip((L_file / median(L)) ** gamma, min_mult, max_mult)` of an EMA of its validation loss. Off at `0`. See [Dynamic importance sampling](../guides/topdown-pose-options.md#dynamic-importance-sampling) |
 | `dynamic_importance_min_mult` / `dynamic_importance_max_mult` | float | `0.5` / `3.0` | Bounds of that multiplier |
 | `dynamic_importance_ema` | float | `0.7` | Weight of the newest validation loss in the moving average |
-| `frame_weight_key` | str | `null` | **Experimental**, `bbox_*` with `per_sample`: each training frame's relative sampling weight within its file, read from `LabeledFrame.metadata[frame_weight_key]` (a number >= 0; frames without the key weigh 1). File shares are unchanged; multiplies with `overlap_weight` |
+| `frame_weight_key` | str | `null` | **Experimental**, `bbox_*` and `crop_pipeline='warp'` models with `per_sample`: each training frame's relative sampling weight within its file, read from `LabeledFrame.metadata[frame_weight_key]` (a number >= 0; frames without the key weigh 1). File shares are unchanged; multiplies with `overlap_weight` |
 
 ### OptimizerConfig
 
