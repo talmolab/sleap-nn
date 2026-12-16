@@ -1346,11 +1346,32 @@ def _resolve_chirality_prior(
     return resolved
 
 
+def _normalize_probpose_save_metadata(
+    value: Optional[Union[bool, str]],
+) -> Optional[str]:
+    """Normalize ``probpose_save_metadata`` (bool or 'none'/'eoks'/'all')."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "all" if value else "none"
+    val = str(value).lower()
+    if val not in ("none", "eoks", "all"):
+        raise ValueError(
+            "probpose_save_metadata must be 'none', 'eoks', 'all', or bool; "
+            f"got {value!r}."
+        )
+    return val
+
+
 def _apply_postprocess_knobs(
     layer: Any,
     *,
     bbox_vis_beta: Optional[float] = None,
     probpose_threshold: Optional[float] = None,
+    probpose_vis_threshold: Optional[float] = None,
+    probpose_drop_occluded: Optional[bool] = None,
+    probpose_score_mode: Optional[str] = None,
+    probpose_save_metadata: Optional[Union[bool, str]] = None,
     chirality_prior: Optional[str] = None,
     pose_nms_oks_threshold: Optional[float] = None,
     pose_nms_box_iou: Optional[float] = None,
@@ -1377,6 +1398,15 @@ def _apply_postprocess_knobs(
     pose_overrides: dict = {}
     if probpose_threshold is not None:
         pose_overrides["probpose_threshold"] = float(probpose_threshold)
+    if probpose_vis_threshold is not None:
+        pose_overrides["probpose_vis_threshold"] = float(probpose_vis_threshold)
+    if probpose_drop_occluded is not None:
+        pose_overrides["probpose_drop_occluded"] = bool(probpose_drop_occluded)
+    if probpose_score_mode is not None:
+        pose_overrides["probpose_score_mode"] = str(probpose_score_mode).lower()
+    norm_meta = _normalize_probpose_save_metadata(probpose_save_metadata)
+    if norm_meta is not None:
+        pose_overrides["probpose_save_metadata"] = norm_meta
     if chirality_prior is not None:
         pose_overrides["chirality_prior"] = chirality_prior
     if pose_nms_oks_threshold is not None:
@@ -1428,6 +1458,10 @@ def _select_export_layer(
     device: str = "auto",
     bbox_vis_beta: Optional[float] = None,
     probpose_threshold: Optional[float] = None,
+    probpose_vis_threshold: Optional[float] = None,
+    probpose_drop_occluded: Optional[bool] = None,
+    probpose_score_mode: Optional[str] = None,
+    probpose_save_metadata: Optional[Union[bool, str]] = None,
     chirality_prior: Optional[str] = None,
     pose_nms_oks_threshold: Optional[float] = None,
     pose_nms_box_iou: Optional[float] = None,
@@ -1480,6 +1514,21 @@ def _select_export_layer(
                     ),
                     probpose_threshold=(
                         0.0 if probpose_threshold is None else float(probpose_threshold)
+                    ),
+                    probpose_vis_threshold=(
+                        None
+                        if probpose_vis_threshold is None
+                        else float(probpose_vis_threshold)
+                    ),
+                    probpose_drop_occluded=bool(probpose_drop_occluded),
+                    probpose_score_mode=(
+                        "peak"
+                        if probpose_score_mode is None
+                        else str(probpose_score_mode).lower()
+                    ),
+                    probpose_save_metadata=(
+                        _normalize_probpose_save_metadata(probpose_save_metadata)
+                        or "none"
                     ),
                     chirality_prior=chirality_prior or "auto",
                     pose_nms_oks_threshold=pose_nms_oks_threshold,
@@ -2063,6 +2112,10 @@ class Predictor:
         bbox_nms_iou: Optional[float] = None,
         bbox_vis_beta: Optional[float] = None,
         probpose_threshold: Optional[float] = None,
+        probpose_vis_threshold: Optional[float] = None,
+        probpose_drop_occluded: Optional[bool] = None,
+        probpose_score_mode: Optional[str] = None,
+        probpose_save_metadata: Optional[Union[bool, str]] = None,
         chirality_prior: Optional[str] = None,
         chirality_view: Optional[str] = None,
         pose_nms_oks_threshold: Optional[float] = None,
@@ -2172,6 +2225,15 @@ class Predictor:
                 disables rescoring.
             probpose_threshold: Minimum ProbPose in-crop probability required to
                 keep predicted keypoints; ``None`` / ``0.0`` disables filtering.
+            probpose_vis_threshold: Optional ProbPose visibility threshold in
+                ``[0, 1]`` used to populate ``PredictedInstance.points["visible"]``.
+            probpose_drop_occluded: If ``True``, drop predicted occluded keypoints
+                (``p_visible < probpose_vis_threshold``, default ``0.5``) to ``NaN``.
+            probpose_score_mode: Point score source when ProbPose is present
+                (``"peak"``, ``"in_crop"``, ``"visible"``, or ``"peak_x_in_crop"``).
+            probpose_save_metadata: Persist ProbPose outputs in
+                ``PredictedInstance.metadata`` (``"none"``, ``"eoks"``, ``"all"``,
+                or ``bool``).
             chirality_prior: Handedness prior (``"auto"``, ``"positive"``, or
                 ``"negative"``) for view-factored chirality pose models.
             chirality_view: CLI alias for ``chirality_prior``.
@@ -2339,6 +2401,10 @@ class Predictor:
             layer,
             bbox_vis_beta=bbox_vis_beta,
             probpose_threshold=probpose_threshold,
+            probpose_vis_threshold=probpose_vis_threshold,
+            probpose_drop_occluded=probpose_drop_occluded,
+            probpose_score_mode=probpose_score_mode,
+            probpose_save_metadata=probpose_save_metadata,
             chirality_prior=resolved_chirality,
             pose_nms_oks_threshold=pose_nms_oks_threshold,
             pose_nms_box_iou=pose_nms_box_iou,
@@ -2447,6 +2513,10 @@ class Predictor:
         bbox_nms_iou: Optional[float] = None,
         bbox_vis_beta: Optional[float] = None,
         probpose_threshold: Optional[float] = None,
+        probpose_vis_threshold: Optional[float] = None,
+        probpose_drop_occluded: Optional[bool] = None,
+        probpose_score_mode: Optional[str] = None,
+        probpose_save_metadata: Optional[Union[bool, str]] = None,
         chirality_prior: Optional[str] = None,
         chirality_view: Optional[str] = None,
         pose_nms_oks_threshold: Optional[float] = None,
@@ -2489,6 +2559,15 @@ class Predictor:
             bbox_nms_iou: Box detector exports: class-wise IoU-NMS threshold.
             bbox_vis_beta: Visibility rescoring exponent for keypoint DETR detectors.
             probpose_threshold: Minimum ProbPose in-crop probability to keep keypoints.
+            probpose_vis_threshold: Optional ProbPose visibility threshold in
+                ``[0, 1]`` used to populate ``PredictedInstance.points["visible"]``.
+            probpose_drop_occluded: If ``True``, drop predicted occluded keypoints
+                to ``NaN``.
+            probpose_score_mode: Point score source when ProbPose is present
+                (``"peak"``, ``"in_crop"``, ``"visible"``, or ``"peak_x_in_crop"``).
+            probpose_save_metadata: Persist ProbPose outputs in
+                ``PredictedInstance.metadata`` (``"none"``, ``"eoks"``, ``"all"``,
+                or ``bool``).
             chirality_prior: Handedness prior (``"auto"``, ``"positive"``, ``"negative"``)
                 for view-factored chirality models.
             chirality_view: CLI alias for ``chirality_prior``.
@@ -2595,6 +2674,10 @@ class Predictor:
                             runtime=p_rt,
                             device=device,
                             probpose_threshold=probpose_threshold,
+                            probpose_vis_threshold=probpose_vis_threshold,
+                            probpose_drop_occluded=probpose_drop_occluded,
+                            probpose_score_mode=probpose_score_mode,
+                            probpose_save_metadata=probpose_save_metadata,
                             chirality_prior=resolved_chirality,
                             pose_nms_oks_threshold=pose_nms_oks_threshold,
                             pose_nms_box_iou=pose_nms_box_iou,
@@ -2689,6 +2772,10 @@ class Predictor:
                         bbox_nms_iou=bbox_nms_iou,
                         bbox_vis_beta=bbox_vis_beta,
                         probpose_threshold=probpose_threshold,
+                        probpose_vis_threshold=probpose_vis_threshold,
+                        probpose_drop_occluded=probpose_drop_occluded,
+                        probpose_score_mode=probpose_score_mode,
+                        probpose_save_metadata=probpose_save_metadata,
                         chirality_prior=resolved_chirality,
                         pose_nms_oks_threshold=pose_nms_oks_threshold,
                         pose_nms_box_iou=pose_nms_box_iou,
@@ -2743,6 +2830,10 @@ class Predictor:
             device=device,
             bbox_vis_beta=bbox_vis_beta,
             probpose_threshold=probpose_threshold,
+            probpose_vis_threshold=probpose_vis_threshold,
+            probpose_drop_occluded=probpose_drop_occluded,
+            probpose_score_mode=probpose_score_mode,
+            probpose_save_metadata=probpose_save_metadata,
             chirality_prior=resolved_chirality,
             pose_nms_oks_threshold=pose_nms_oks_threshold,
             pose_nms_box_iou=pose_nms_box_iou,
@@ -3314,6 +3405,10 @@ class Predictor:
         integral_patch_size: Optional[int] = None,
         bbox_vis_beta: Optional[float] = None,
         probpose_threshold: Optional[float] = None,
+        probpose_vis_threshold: Optional[float] = None,
+        probpose_drop_occluded: Optional[bool] = None,
+        probpose_score_mode: Optional[str] = None,
+        probpose_save_metadata: Optional[Union[bool, str]] = None,
         chirality_prior: Optional[str] = None,
         chirality_view: Optional[str] = None,
         pose_nms_oks_threshold: Optional[float] = None,
@@ -3368,6 +3463,13 @@ class Predictor:
             integral_patch_size: Override integral refinement patch size.
             bbox_vis_beta: Override keypoint DETR visibility rescoring exponent.
             probpose_threshold: Override ProbPose in-crop keypoint threshold.
+            probpose_vis_threshold: Override ProbPose visibility threshold for
+                ``PredictedInstance.points["visible"]``.
+            probpose_drop_occluded: Override whether occluded keypoints are dropped to ``NaN``.
+            probpose_score_mode: Override point score mode (``"peak"``, ``"in_crop"``,
+                ``"visible"``, or ``"peak_x_in_crop"``).
+            probpose_save_metadata: Override ``PredictedInstance.metadata`` persistence
+                (``"none"``, ``"eoks"``, ``"all"``, or ``bool``).
             chirality_prior: Override view-factored chirality handedness prior
                 (``"auto"``, ``"positive"``, or ``"negative"``).
             chirality_view: CLI alias for ``chirality_prior``.
@@ -3447,6 +3549,10 @@ class Predictor:
             integral_patch_size=integral_patch_size,
             bbox_vis_beta=bbox_vis_beta,
             probpose_threshold=probpose_threshold,
+            probpose_vis_threshold=probpose_vis_threshold,
+            probpose_drop_occluded=probpose_drop_occluded,
+            probpose_score_mode=probpose_score_mode,
+            probpose_save_metadata=probpose_save_metadata,
             chirality_prior=chirality_prior,
             chirality_view=chirality_view,
             pose_nms_oks_threshold=pose_nms_oks_threshold,
@@ -3602,6 +3708,10 @@ class Predictor:
         integral_patch_size: Optional[int] = None,
         bbox_vis_beta: Optional[float] = None,
         probpose_threshold: Optional[float] = None,
+        probpose_vis_threshold: Optional[float] = None,
+        probpose_drop_occluded: Optional[bool] = None,
+        probpose_score_mode: Optional[str] = None,
+        probpose_save_metadata: Optional[Union[bool, str]] = None,
         chirality_prior: Optional[str] = None,
         chirality_view: Optional[str] = None,
         pose_nms_oks_threshold: Optional[float] = None,
@@ -3633,6 +3743,13 @@ class Predictor:
             integral_patch_size: Override integral refinement patch size.
             bbox_vis_beta: Override keypoint DETR visibility rescoring exponent.
             probpose_threshold: Override ProbPose in-crop keypoint threshold.
+            probpose_vis_threshold: Override ProbPose visibility threshold for
+                ``PredictedInstance.points["visible"]``.
+            probpose_drop_occluded: Override whether occluded keypoints are dropped to ``NaN``.
+            probpose_score_mode: Override point score mode (``"peak"``, ``"in_crop"``,
+                ``"visible"``, or ``"peak_x_in_crop"``).
+            probpose_save_metadata: Override ``PredictedInstance.metadata`` persistence
+                (``"none"``, ``"eoks"``, ``"all"``, or ``bool``).
             chirality_prior: Override view-factored chirality handedness prior
                 (``"auto"``, ``"positive"``, or ``"negative"``).
             chirality_view: CLI alias for ``chirality_prior``.
@@ -3668,6 +3785,10 @@ class Predictor:
             integral_patch_size=integral_patch_size,
             bbox_vis_beta=bbox_vis_beta,
             probpose_threshold=probpose_threshold,
+            probpose_vis_threshold=probpose_vis_threshold,
+            probpose_drop_occluded=probpose_drop_occluded,
+            probpose_score_mode=probpose_score_mode,
+            probpose_save_metadata=probpose_save_metadata,
             chirality_prior=chirality_prior,
             chirality_view=chirality_view,
             pose_nms_oks_threshold=pose_nms_oks_threshold,
@@ -4592,6 +4713,10 @@ class Predictor:
         integral_patch_size: Optional[int] = None,
         bbox_vis_beta: Optional[float] = None,
         probpose_threshold: Optional[float] = None,
+        probpose_vis_threshold: Optional[float] = None,
+        probpose_drop_occluded: Optional[bool] = None,
+        probpose_score_mode: Optional[str] = None,
+        probpose_save_metadata: Optional[Union[bool, str]] = None,
         chirality_prior: Optional[str] = None,
         chirality_view: Optional[str] = None,
         pose_nms_oks_threshold: Optional[float] = None,
@@ -4631,6 +4756,12 @@ class Predictor:
         resolved_chirality = _resolve_chirality_prior(
             chirality_prior, chirality_view, default=None
         )
+        norm_meta = _normalize_probpose_save_metadata(probpose_save_metadata)
+        norm_score_mode = (
+            str(probpose_score_mode).lower()
+            if probpose_score_mode is not None
+            else None
+        )
         has_any = any(
             v is not None
             for v in (
@@ -4642,6 +4773,10 @@ class Predictor:
                 integral_patch_size,
                 bbox_vis_beta,
                 probpose_threshold,
+                probpose_vis_threshold,
+                probpose_drop_occluded,
+                norm_score_mode,
+                norm_meta,
                 resolved_chirality,
                 pose_nms_oks_threshold,
                 pose_nms_box_iou,
@@ -4710,6 +4845,10 @@ class Predictor:
             for _name, _val in (
                 ("bbox_vis_beta", bbox_vis_beta),
                 ("probpose_threshold", probpose_threshold),
+                ("probpose_vis_threshold", probpose_vis_threshold),
+                ("probpose_drop_occluded", probpose_drop_occluded),
+                ("probpose_score_mode", norm_score_mode),
+                ("probpose_save_metadata", norm_meta),
                 ("chirality_prior", resolved_chirality),
                 ("pose_nms_oks_threshold", pose_nms_oks_threshold),
                 ("pose_nms_box_iou", pose_nms_box_iou),

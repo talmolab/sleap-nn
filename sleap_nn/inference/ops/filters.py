@@ -635,6 +635,7 @@ _INSTANCE_FLOAT_FIELDS = (
     "pred_embeddings",
 )
 _INSTANCE_INT_FIELDS = ("pred_bbox_classes", "pred_class_inds")
+_INSTANCE_BOOL_FIELDS = ("pred_point_visible",)
 
 
 def _derive_instance_boxes_xyxy(
@@ -824,6 +825,10 @@ def apply_pose_oks_nms_to_outputs(
         val = getattr(outputs, fname, None)
         if isinstance(val, torch.Tensor):
             updates[fname] = _mask_tensor(val, -1)
+    for fname in _INSTANCE_BOOL_FIELDS:
+        val = getattr(outputs, fname, None)
+        if isinstance(val, torch.Tensor):
+            updates[fname] = _mask_tensor(val, False)
     if isinstance(outputs.instance_valid, torch.Tensor):
         updates["instance_valid"] = _mask_tensor(outputs.instance_valid, False)
     if isinstance(outputs.crops, torch.Tensor):

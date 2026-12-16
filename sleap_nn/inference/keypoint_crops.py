@@ -370,6 +370,52 @@ def _merged_skeleton(
     return sk, part_names
 
 
+# Instance metadata holding one JSON-encoded value per node (see
+# ``Outputs._instances_from_numpy``); merged instances extend them to the part nodes.
+_PER_NODE_METADATA_KEYS = ("probpose_in_crop", "probpose_visible", "probpose_oob")
+
+
+def _merged_part_metadata(
+    inst: sio.PredictedInstance,
+    pinst: Optional[sio.PredictedInstance],
+    n_body: int,
+    n_part: int,
+) -> Dict[str, Any]:
+    """The body instance's metadata, per-node arrays extended to the part nodes.
+
+    Per-node arrays take the part instance's values when it has a same-length
+    array under the same key, else ``null`` for every part node. A body array whose
+    length is not the body node count cannot be aligned and is dropped.
+    """
+    import json
+
+    meta = dict(getattr(inst, "metadata", None) or {})
+    part_meta = (
+        dict(getattr(pinst, "metadata", None) or {}) if pinst is not None else {}
+    )
+    for key in _PER_NODE_METADATA_KEYS:
+        if key not in meta:
+            continue
+        try:
+            body_vals = json.loads(meta[key])
+        except (TypeError, ValueError):
+            body_vals = None
+        if not isinstance(body_vals, list) or len(body_vals) != n_body:
+            logger.debug(f"Dropping metadata {key!r}: not one value per body node.")
+            del meta[key]
+            continue
+        part_vals: Any = None
+        if key in part_meta:
+            try:
+                part_vals = json.loads(part_meta[key])
+            except (TypeError, ValueError):
+                part_vals = None
+        if not isinstance(part_vals, list) or len(part_vals) != n_part:
+            part_vals = [None] * n_part
+        meta[key] = json.dumps(body_vals + part_vals, separators=(",", ":"))
+    return meta
+
+
 def merge_part_predictions(
     base: sio.Labels,
     part: sio.Labels,
@@ -428,10 +474,11 @@ def merge_part_predictions(
             if key not in skeletons:
                 skeletons[key] = _merged_skeleton(inst.skeleton, part_sk, part_prefix)
             sk, _ = skeletons[key]
-            xys = inst.numpy(scores=True)
+            # Occluded points (visible=False) keep their coordinates.
+            xys = inst.numpy(scores=True, invisible_as_nan=False)
             pinst = by_inst.get(id(inst))
             if pinst is not None:
-                pxys = pinst.numpy(scores=True)
+                pxys = pinst.numpy(scores=True, invisible_as_nan=False)
                 n_merged += 1
             else:
                 pxys = np.full((len(part_sk.node_names), 3), np.nan)
@@ -444,6 +491,20 @@ def merge_part_predictions(
                 track=inst.track,
                 tracking_score=getattr(inst, "tracking_score", None),
             )
+            # Keep the body's per-point visibility (e.g. ProbPose occlusion flags);
+            # part points are visible where the part instance says so and located.
+            bvis = np.asarray(inst.points["visible"], dtype=bool) & np.isfinite(
+                xys[:, :2]
+            ).all(axis=-1)
+            pvis = (
+                np.asarray(pinst.points["visible"], dtype=bool)
+                if pinst is not None
+                else np.zeros(len(pxys), dtype=bool)
+            ) & np.isfinite(pxys[:, :2]).all(axis=-1)
+            new.points["visible"] = np.concatenate([bvis, pvis])
+            meta = _merged_part_metadata(inst, pinst, len(xys), len(pxys))
+            if meta and hasattr(new, "metadata"):
+                new.metadata = meta
             relink[id(inst)] = new
             new_insts.append(new)
             n_inst += 1
@@ -943,6 +1004,8 @@ class StreamingPartStage:
         device = outputs.pred_keypoints.device
         pk = part.pred_keypoints
         pv = part.pred_peak_values
+        part_vis = getattr(part, "pred_point_visible", None)
+        part_pp = getattr(part, "pred_probpose", None)
         n_part = self.n_part_nodes if self.n_part_nodes is not None else pk.shape[-2]
         if pk.shape[-2] != n_part:
             if pk.shape[1] and not torch.isnan(pk).all():
@@ -954,6 +1017,7 @@ class StreamingPartStage:
             # node count (1 for an exported network); every part point is NaN.
             pk = torch.full((B, 0, n_part, 2), float("nan"))
             pv = torch.full((B, 0, n_part), float("nan"))
+            part_vis = part_pp = None
         # Part slot k comes from box k = pose slot k; pad or cut to the pose slots.
         full_k = torch.full((B, n_inst, n_part, 2), float("nan"), device=device)
         full_v = torch.full((B, n_inst, n_part), float("nan"), device=device)
@@ -965,11 +1029,35 @@ class StreamingPartStage:
             vals = torch.full(
                 outputs.pred_keypoints.shape[:3], float("nan"), device=device
             )
+        extra: Dict[str, Any] = {}
+        # Per-node ProbPose fields must span the merged N_body + N_part nodes too.
+        if outputs.pred_point_visible is not None:
+            if part_vis is not None and tuple(part_vis.shape[2:]) == (n_part,):
+                full_vis = torch.zeros(
+                    (B, n_inst, n_part), dtype=torch.bool, device=device
+                )
+                full_vis[:, :m] = part_vis[:, :m].to(device=device, dtype=torch.bool)
+                full_vis &= torch.isfinite(full_k).all(dim=-1)
+            else:
+                full_vis = torch.isfinite(full_k).all(dim=-1)
+            extra["pred_point_visible"] = torch.cat(
+                [outputs.pred_point_visible.to(device), full_vis], dim=2
+            )
+        if outputs.pred_probpose is not None:
+            n_ch = outputs.pred_probpose.shape[-1]
+            full_pp = torch.full((B, n_inst, n_part, n_ch), float("nan"), device=device)
+            if part_pp is not None and tuple(part_pp.shape[2:]) == (n_part, n_ch):
+                full_pp[:, :m] = part_pp[:, :m].to(device=device, dtype=full_pp.dtype)
+            extra["pred_probpose"] = torch.cat(
+                [outputs.pred_probpose.to(device=device, dtype=full_pp.dtype), full_pp],
+                dim=2,
+            )
         return attrs.evolve(
             outputs,
             pred_keypoints=torch.cat([outputs.pred_keypoints, full_k], dim=2),
             pred_peak_values=torch.cat([vals.to(device), full_v], dim=2),
             pred_crop_keypoints=None,
+            **extra,
         )
 
 

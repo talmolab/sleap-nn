@@ -82,8 +82,12 @@ class Outputs:
     pred_peak_values: Optional[torch.Tensor] = None  # (B, I, N)
     # Experimental ProbPose probabilities (B, I, N, 3): [in_crop, visible, oob].
     pred_probpose: Optional[torch.Tensor] = None
+    # Per-point predicted visibility flags (B, I, N) bool (True=visible, False=occluded).
+    pred_point_visible: Optional[torch.Tensor] = None
     # Experimental ProbPose expected-OKS quality score (B, I, 1) in [0, 1].
     pred_probpose_eoks: Optional[torch.Tensor] = None
+    # Opt-in PredictedInstance.metadata serialization mode ("eoks" | "all" | None).
+    probpose_metadata_mode: Optional[str] = None
     # Experimental 2D handedness (chirality) probability (B, I, 1) in [0, 1].
     pred_chirality: Optional[torch.Tensor] = None
     pred_confmaps: Optional[torch.Tensor] = None  # (B, N, H, W) — heavy
@@ -338,8 +342,14 @@ class Outputs:
         skeleton: "sio.Skeleton",
         tracks: Optional[list["sio.Track"]] = None,
         identities: Optional[list["sio.Identity"]] = None,
+        point_visible: Optional[np.ndarray] = None,
+        probpose: Optional[np.ndarray] = None,
+        probpose_eoks: Optional[np.ndarray] = None,
+        probpose_metadata_mode: Optional[str] = None,
     ) -> Tuple[List["sio.PredictedInstance"], List[int]]:
         """Build ``PredictedInstance`` objects + active slot indices from CPU numpy."""
+        import json
+
         import sleap_io as sio
 
         if vals is None:
@@ -376,15 +386,43 @@ class Outputs:
                 kwargs["identity"] = identity
                 if identity_score is not None:
                     kwargs["identity_score"] = identity_score
-            instances.append(
-                sio.PredictedInstance.from_numpy(
-                    points_data=kpts[i],
-                    point_scores=vals[i],
-                    score=inst_score,
-                    skeleton=skeleton,
-                    **kwargs,
-                )
+            inst = sio.PredictedInstance.from_numpy(
+                points_data=kpts[i],
+                point_scores=vals[i],
+                score=inst_score,
+                skeleton=skeleton,
+                **kwargs,
             )
+            if point_visible is not None:
+                vis_i = np.asarray(point_visible[i], dtype=bool)
+                # Skip a mask whose node count disagrees with the keypoints
+                # rather than failing the whole frame on a broadcast error.
+                if vis_i.shape == kpts[i].shape[:1]:
+                    inst.points["visible"] = vis_i & np.isfinite(kpts[i]).all(axis=-1)
+            if probpose_metadata_mode in ("eoks", "all"):
+                meta: Dict[str, Any] = {}
+                if probpose_eoks is not None:
+                    eoks_flat = np.asarray(probpose_eoks[i]).reshape(-1)
+                    if eoks_flat.size > 0 and np.isfinite(eoks_flat[0]):
+                        meta["probpose_eoks"] = round(float(eoks_flat[0]), 5)
+                if probpose_metadata_mode == "all" and probpose is not None:
+                    pp_i = np.asarray(probpose[i], dtype=np.float64)
+                    if pp_i.ndim == 2 and pp_i.shape[0] == kpts.shape[1]:
+                        for ch_idx, ch_name in (
+                            (0, "probpose_in_crop"),
+                            (1, "probpose_visible"),
+                            (2, "probpose_oob"),
+                        ):
+                            if ch_idx >= pp_i.shape[1]:
+                                continue
+                            col = [
+                                round(float(v), 4) if np.isfinite(v) else None
+                                for v in pp_i[:, ch_idx]
+                            ]
+                            meta[ch_name] = json.dumps(col, separators=(",", ":"))
+                if meta and hasattr(inst, "metadata"):
+                    inst.metadata = meta
+            instances.append(inst)
         return instances, slots
 
     def to_instances(
@@ -491,6 +529,24 @@ class Outputs:
             if self.pred_class_inds is not None
             else None
         )
+        point_vis = (
+            self.pred_point_visible[batch_index].detach().cpu().numpy()
+            if self.pred_point_visible is not None
+            else None
+        )
+        pp_b = (
+            self.pred_probpose[batch_index].detach().cpu().numpy()
+            if (self.pred_probpose is not None and self.probpose_metadata_mode == "all")
+            else None
+        )
+        eoks_b = (
+            self.pred_probpose_eoks[batch_index].detach().cpu().numpy()
+            if (
+                self.pred_probpose_eoks is not None
+                and self.probpose_metadata_mode in ("eoks", "all")
+            )
+            else None
+        )
         instances, _ = self._instances_from_numpy(
             kpts,
             vals,
@@ -500,6 +556,10 @@ class Outputs:
             skeleton=skeleton,
             tracks=tracks,
             identities=identities,
+            point_visible=point_vis,
+            probpose=pp_b,
+            probpose_eoks=eoks_b,
+            probpose_metadata_mode=self.probpose_metadata_mode,
         )
         return instances
 
@@ -918,6 +978,29 @@ class Outputs:
             if (want_instances and all_kpts is not None)
             else None
         )
+        all_point_vis = (
+            _to_np(self.pred_point_visible)
+            if (want_instances and all_kpts is not None)
+            else None
+        )
+        all_probpose = (
+            _to_np(self.pred_probpose)
+            if (
+                want_instances
+                and all_kpts is not None
+                and self.probpose_metadata_mode == "all"
+            )
+            else None
+        )
+        all_probpose_eoks = (
+            _to_np(self.pred_probpose_eoks)
+            if (
+                want_instances
+                and all_kpts is not None
+                and self.probpose_metadata_mode in ("eoks", "all")
+            )
+            else None
+        )
         all_centroids = (
             _to_np(self.pred_centroids)
             if want_centroids or (want_instances and all_kpts is None)
@@ -955,6 +1038,18 @@ class Outputs:
                         skeleton=skeleton,
                         tracks=tracks,
                         identities=identities,
+                        point_visible=(
+                            all_point_vis[b] if all_point_vis is not None else None
+                        ),
+                        probpose=(
+                            all_probpose[b] if all_probpose is not None else None
+                        ),
+                        probpose_eoks=(
+                            all_probpose_eoks[b]
+                            if all_probpose_eoks is not None
+                            else None
+                        ),
+                        probpose_metadata_mode=self.probpose_metadata_mode,
                     )
                 elif all_centroids is not None:
                     instances = self.to_instances(

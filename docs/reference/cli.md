@@ -243,6 +243,10 @@ Unset values come from the model's training config.
 | `--bbox_nms_iou` | Box detectors | Class-wise IoU-NMS threshold; `1.0` disables. See [Bounding boxes](../guides/bbox-detection.md) | `FLOAT` | `0.45` (SSD), off (CenterNet) |
 | `--bbox_vis_beta` | Box detectors | Visibility rescoring exponent for keypoint DETR detectors: rescales detection scores by `mean(kpt_vis) ** beta` before thresholding and NMS (alias `--bbox-vis-beta`) | `FLOAT` | `0.0` (off) |
 | `--probpose_threshold` | Top-down | Minimum ProbPose in-crop probability to retain predicted keypoints for `centered_instance` models with a ProbPose head (alias `--probpose-threshold`) | `FLOAT` | `0.0` (off) |
+| `--probpose_vis_threshold` | Top-down | ProbPose visibility probability threshold (`p_visible >= threshold`) used to populate per-keypoint `Point.visible` flags for `centered_instance` models whose ProbPose head has a visibility channel (alias `--probpose-vis-threshold`) | `FLOAT` | off (`0.5` when `--probpose_drop_occluded` is set) |
+| `--probpose_drop_occluded` | Top-down | Drop keypoints predicted as self-occluded (`p_visible < --probpose_vis_threshold`) to `NaN` instead of keeping imputed coordinates with `visible=False` (alias `--probpose-drop-occluded`) | Flag | `false` |
+| `--probpose_score_mode` | Top-down | Source for saved per-keypoint `PredictedPoint.score` values on ProbPose models: `peak` (raw heatmap peak, legacy default), `in_crop` (`p_in_crop`), `visible` (`p_visible`), or `peak_x_in_crop` (`peak * p_in_crop`) (alias `--probpose-score-mode`) | `peak`, `in_crop`, `visible`, `peak_x_in_crop` | `peak` |
+| `--probpose_save_metadata` | Top-down | Save ProbPose predictions into `PredictedInstance.metadata`: `none` (disabled), `eoks` (scalar `probpose_eoks` when available), or `all` (`probpose_eoks` plus JSON-encoded per-node `probpose_in_crop`, `probpose_visible`, and `probpose_oob` arrays, for the channels the head provides) (alias `--probpose-save-metadata`) | `none`, `eoks`, `all` | `none` |
 | `--chirality_view` | Top-down | Handedness prior for view-factored chirality models: `auto` uses the predicted chirality; `positive` or `negative` forces that view prior (alias `--chirality-view`) | `auto`, `positive`, `negative` | `auto` |
 | `--pose_nms_oks_threshold` | Top-down | Stage-2 Pose-OKS duplicate NMS threshold in `[0, 1]` for top-down inference (alias `--pose-nms-oks-threshold`) | `FLOAT` | None (off) |
 | `--pose_nms_box_iou` | Top-down | Box-IoU threshold in `[0, 1]` for unconditional duplicate suppression when `--pose_nms_oks_threshold` is enabled (alias `--pose-nms-box-iou`) | `FLOAT` | `0.60` |
@@ -403,8 +407,9 @@ segmentation options and `--bbox_nms_iou` were baked in at export time or do not
 exist there: they are ignored without a warning. Refined-peaks
 `centered_instance` exports (`--peak-refinement window_soft_argmax`, alone or
 paired with an exported detector/centroid directory) run natively and honor
-`--peak_threshold`, `--probpose_threshold`, `--chirality_view`,
-`--pose_nms_oks_threshold`, and `--pose_nms_box_iou` post-graph; exported
+`--peak_threshold`, `--probpose_threshold`, `--probpose_vis_threshold`,
+`--probpose_drop_occluded`, `--probpose_score_mode`, `--probpose_save_metadata`,
+`--chirality_view`, `--pose_nms_oks_threshold`, and `--pose_nms_box_iou` post-graph; exported
 keypoint `bbox_detr` detectors also honor `--bbox_vis_beta`, `--peak_threshold`,
 and `--bbox_nms_iou`. `--nodes` / `--node_prefix` keep the selected nodes of the
 full graph's outputs (`single_instance`, `centered_instance` and combined top-down

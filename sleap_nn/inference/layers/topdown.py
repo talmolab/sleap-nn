@@ -596,10 +596,20 @@ class TopDownLayer:
         if stage2_out.pred_probpose is not None:
             # Experimental ProbPose probabilities, per instance slot.
             full_probpose = torch.full(
-                (B, max_inst, n_nodes, 3), float("nan"), device=device
+                (B, max_inst, n_nodes, stage2_out.pred_probpose.shape[-1]),
+                float("nan"),
+                device=device,
             )
             full_probpose[valid_idx[:, 0], valid_idx[:, 1]] = (
                 stage2_out.pred_probpose.squeeze(1).to(device)
+            )
+        full_point_visible = None
+        if stage2_out.pred_point_visible is not None:
+            full_point_visible = torch.zeros(
+                (B, max_inst, n_nodes), dtype=torch.bool, device=device
+            )
+            full_point_visible[valid_idx[:, 0], valid_idx[:, 1]] = (
+                stage2_out.pred_point_visible.squeeze(1).to(device)
             )
         full_probpose_eoks = None
         if stage2_out.pred_probpose_eoks is not None:
@@ -712,7 +722,9 @@ class TopDownLayer:
             pred_crop_keypoints=full_crop_kpts,
             pred_peak_values=full_vals,
             pred_probpose=full_probpose,
+            pred_point_visible=full_point_visible,
             pred_probpose_eoks=full_probpose_eoks,
+            probpose_metadata_mode=stage2_out.probpose_metadata_mode,
             pred_chirality=full_chirality,
             pred_centroids=centroids_in_image_space,
             pred_centroid_values=centroid_vals,
