@@ -2829,9 +2829,14 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             train_batch["probpose_mask"]
         ):
             ppm = train_batch["probpose_mask"].to(device=device)
-            train_batch["probpose_mask"] = torch.where(
-                pos_mask.view(-1, 1), ppm[:, f_idx], ppm
-            )
+            if ppm.ndim == 3:
+                train_batch["probpose_mask"] = torch.where(
+                    pos_mask.view(-1, 1, 1), ppm[:, :, f_idx], ppm
+                )
+            else:
+                train_batch["probpose_mask"] = torch.where(
+                    pos_mask.view(-1, 1), ppm[:, f_idx], ppm
+                )
         return y_out, train_batch
 
     def on_before_optimizer_step(self, optimizer) -> None:
@@ -3183,7 +3188,9 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 )
                 self._log_epoch(f"{stage}/probpose_loss", pp_loss)
                 self._log_epoch(f"{stage}/probpose_in_crop_acc", metrics["in_crop_acc"])
+                self._log_epoch(f"{stage}/probpose_vis_acc", metrics["vis_acc"])
                 if stage == "val":
+                    self._log_epoch("val/probpose_vis_bce", metrics["vis_bce"])
                     self._log_epoch("val/probpose_oob_bce", metrics["oob_bce"])
                 total = total + self._probpose_loss_weight * pp_loss
             else:
@@ -3371,6 +3378,8 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
         mask = batch.get("probpose_mask", None)
         if grouping is None or mask is None:
             return None
+        if mask.ndim == 3 and mask.shape[1] == 3:
+            mask = (mask > 0).any(dim=1)
         mask = mask.reshape(mask.shape[0], -1).to(device=device, dtype=torch.float32)
         if mask.shape[1] != grouping.n_nodes:
             return None
@@ -3549,9 +3558,14 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 train_batch["probpose_mask"]
             ):
                 ppm = train_batch["probpose_mask"].to(device=X.device)
-                train_batch["probpose_mask"] = torch.where(
-                    pos_mask.view(-1, 1), ppm[:, f_idx], ppm
-                )
+                if ppm.ndim == 3:
+                    train_batch["probpose_mask"] = torch.where(
+                        pos_mask.view(-1, 1, 1), ppm[:, :, f_idx], ppm
+                    )
+                else:
+                    train_batch["probpose_mask"] = torch.where(
+                        pos_mask.view(-1, 1), ppm[:, f_idx], ppm
+                    )
 
         outputs, backbone_outputs = self._forward_train(X, prompt=prompt)
         nw = self._get_node_weights(train_batch, n_nodes, X.device)
@@ -3628,6 +3642,7 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
                 )
                 self._log_epoch("train/probpose_loss", pp_loss.detach())
                 self._log_epoch("train/probpose_in_crop_acc", pp_metrics["in_crop_acc"])
+                self._log_epoch("train/probpose_vis_acc", pp_metrics["vis_acc"])
                 if self._probpose_loss_weight > 0.0:
                     total = total + self._probpose_loss_weight * pp_loss
                 else:
@@ -3737,6 +3752,8 @@ class TopDownCenteredInstanceLightningModule(LightningModel):
             )
             self._log_epoch("val/probpose_loss", pp_loss.detach())
             self._log_epoch("val/probpose_in_crop_acc", pp_metrics["in_crop_acc"])
+            self._log_epoch("val/probpose_vis_acc", pp_metrics["vis_acc"])
+            self._log_epoch("val/probpose_vis_bce", pp_metrics["vis_bce"])
             self._log_epoch("val/probpose_oob_bce", pp_metrics["oob_bce"])
 
         if "ProbPoseEOKS" in val_outputs and "instance" in batch:

@@ -134,8 +134,14 @@ class InstanceTable:
     paths: np.ndarray  # (n_images,) bytes
     box: np.ndarray  # (n, 4) float32 x1, y1, x2, y2 in frame px
     kpts: np.ndarray  # (n, K, 2) float32, NaN = no location
-    weight: np.ndarray  # (n, K) float32: 0 = node not labeled by this file
+    weight: np.ndarray  # (n, K) float32: 0 = node not localized for this instance
     num_instances: np.ndarray  # (n,) int16 user instances in the frame
+    # Per-point visibility (v=2) and ProbPose schema mask (includes v=1 occluded
+    # points even when localization skips them via supervise_occluded_exclude_nodes).
+    kpts_vis: Optional[np.ndarray] = None  # (n, K) bool: True iff finite & visible
+    probpose_mask: Optional[np.ndarray] = (
+        None  # (n, K) bool: schema & (labeled|visible)
+    )
     filtered: Dict[str, int] = field(default_factory=dict)
     # Crop box origin counts: "gt" and, with detector boxes, "detector".
     box_sources: Dict[str, int] = field(default_factory=dict)
@@ -210,6 +216,8 @@ def build_instance_table(
     instance_filter: Optional[InstanceFilter] = None,
     user_instances_only: bool = True,
     supervise_occluded: bool = True,
+    supervise_occluded_exclude_nodes: Optional[Sequence[str]] = None,
+    emit_probpose: bool = False,
     crop_bbox_source: str = "gt",
     crop_bbox_detector: Optional[str] = None,
     crop_bbox_min_score: float = 0.0,
@@ -261,6 +269,18 @@ def build_instance_table(
     use_orient = oriented_nodes is not None
     n_prompt = len(prompt_nodes) if use_prompt else 0
     K = len(node_names)
+    occ_exclude_k = np.zeros(K, dtype=bool)
+    if supervise_occluded and supervise_occluded_exclude_nodes:
+        import fnmatch
+
+        pats = [str(p) for p in supervise_occluded_exclude_nodes if p]
+        for ki, nm in enumerate(node_names):
+            if any(
+                fnmatch.fnmatchcase(nm, pat)
+                or fnmatch.fnmatchcase(nm.lower(), pat.lower())
+                for pat in pats
+            ):
+                occ_exclude_k[ki] = True
     count_idx = None
     if instance_filter is not None and instance_filter.count_nodes:
         count_idx = np.array(
@@ -291,6 +311,8 @@ def build_instance_table(
     frame_prompt_kpts_all: List[np.ndarray] = []
     frame_prompt_range_col: List[Tuple[int, int, int]] = []
     oriented_kpts_col: List[np.ndarray] = []
+    kpts_vis_col: List[np.ndarray] = []
+    probpose_mask_col: List[np.ndarray] = []
     n_small = n_few = n_empty = n_no_det = 0
     box_sources = {"gt": 0, "detector": 0} if use_det else {"gt": 0}
     # Per-file node masks (skeleton order), computed once; a mask that leaves no
@@ -377,15 +399,47 @@ def build_instance_table(
                 if pid == len(paths):
                     paths.append(path)
             for inst_pos, inst in enumerate(insts):
-                w_inst, pts = instance_node_weights(
-                    inst, w_sk, inst.numpy(), supervise_occluded=supervise_occluded
+                w_all, pts_all = instance_node_weights(
+                    inst, w_sk, inst.numpy(), supervise_occluded=True
                 )
+                w_inst, pts = (
+                    (w_all, pts_all)
+                    if supervise_occluded
+                    else instance_node_weights(
+                        inst, w_sk, inst.numpy(), supervise_occluded=False
+                    )
+                )
+                pts_arr = inst.points
+                p_names = getattr(getattr(pts_arr, "dtype", None), "names", None) or ()
+                if "visible" in p_names:
+                    vis_sk = np.asarray(pts_arr["visible"], dtype=bool) & np.isfinite(
+                        pts_all
+                    ).all(axis=-1)
+                else:
+                    vis_sk = np.isfinite(inst.numpy(invisible_as_nan=True)).all(axis=-1)
+
                 k = np.full((K, 2), np.nan, np.float32)
-                k[has] = pts[src[has]]
+                w_pp = np.zeros(K, dtype=bool)
+                k_vis = np.zeros(K, dtype=bool)
                 w_file = np.zeros(K, np.float32)
-                w_file[has] = w_inst[src[has]]
-                k[w_file == 0] = np.nan
-                vis = np.isfinite(k).all(-1)
+                if has.any():
+                    src_h = src[has]
+                    w_pp[has] = w_all[src_h] > 0
+                    k_vis[has] = vis_sk[src_h] & w_pp[has]
+                    w_file[has] = w_inst[src_h]
+                    # Keep finite coords for both v=2 and v=1 where w_pp is active so
+                    # ProbPose in_crop/oob see true warped bounds even when localization
+                    # skips occluded nodes; __getitem__ masks k[w_file == 0] = NaN after
+                    # building ProbPose targets.
+                    k[has] = pts_all[src_h]
+                    if occ_exclude_k.any():
+                        occ_k = np.isfinite(k).all(axis=-1) & ~k_vis & w_pp
+                        w_file[occ_k & occ_exclude_k] = 0.0
+                if not emit_probpose:
+                    k[w_file == 0] = np.nan
+                else:
+                    k[~w_pp] = np.nan
+                vis = np.isfinite(k).all(-1) & (w_file > 0)
                 if not vis.any():
                     n_empty += 1
                     continue
@@ -422,6 +476,9 @@ def build_instance_table(
                 cols["kpts"].append(k)
                 cols["weight"].append(w_file)
                 cols["num_instances"].append(len(insts))
+                if emit_probpose:
+                    kpts_vis_col.append(k_vis)
+                    probpose_mask_col.append(w_pp)
                 if use_prompt and frame_pk_list is not None:
                     prompt_kpts_col.append(frame_pk_list[inst_pos])
                     frame_prompt_range_col.append(
@@ -447,6 +504,8 @@ def build_instance_table(
         kpts=np.stack(cols["kpts"]),
         weight=np.stack(cols["weight"]),
         num_instances=np.asarray(cols["num_instances"], np.int16),
+        kpts_vis=np.stack(kpts_vis_col) if emit_probpose else None,
+        probpose_mask=np.stack(probpose_mask_col) if emit_probpose else None,
         filtered={
             "no_visible_node": n_empty,
             "few_labeled_nodes": n_few,
@@ -1503,6 +1562,7 @@ class WarpCenteredInstanceDataset(Dataset):
         unlabeled_points: str = "absent",
         node_loss_mask: bool = True,
         supervise_occluded: bool = True,
+        supervise_occluded_exclude_nodes: Optional[Sequence[str]] = None,
         crop_bbox_source: str = "gt",
         crop_bbox_detector: Optional[str] = None,
         crop_bbox_min_score: float = 0.0,
@@ -1516,6 +1576,7 @@ class WarpCenteredInstanceDataset(Dataset):
         prompt_aug: Optional[PromptAugConfig] = None,
         oriented_crop: Optional[OrientedCropSpec] = None,
         emit_probpose: bool = False,
+        probpose_vis_ignore: Optional[Sequence[bool]] = None,
         crop_truncate_p: float = 0.0,
         crop_truncate_scale_min: float = 0.55,
         crop_truncate_scale_max: float = 0.85,
@@ -1624,6 +1685,16 @@ class WarpCenteredInstanceDataset(Dataset):
         )
         # Experimental: ProbPose targets per sample, and border-truncating crops.
         self.emit_probpose = bool(emit_probpose)
+        if probpose_vis_ignore is not None and len(probpose_vis_ignore) != len(labels):
+            raise ValueError(
+                f"probpose_vis_ignore has {len(probpose_vis_ignore)} entries for "
+                f"{len(labels)} labels files."
+            )
+        self.probpose_vis_ignore = (
+            None
+            if probpose_vis_ignore is None
+            else np.asarray([bool(x) for x in probpose_vis_ignore], dtype=bool)
+        )
         self.crop_truncate_p = float(crop_truncate_p) if apply_aug else 0.0
         self.crop_truncate_scale_min = float(crop_truncate_scale_min)
         self.crop_truncate_scale_max = float(crop_truncate_scale_max)
@@ -1637,6 +1708,8 @@ class WarpCenteredInstanceDataset(Dataset):
             instance_filter=instance_filter,
             user_instances_only=user_instances_only,
             supervise_occluded=supervise_occluded,
+            supervise_occluded_exclude_nodes=supervise_occluded_exclude_nodes,
+            emit_probpose=self.emit_probpose,
             crop_bbox_source=crop_bbox_source,
             crop_bbox_detector=crop_bbox_detector,
             crop_bbox_min_score=crop_bbox_min_score,
@@ -2137,19 +2210,37 @@ class WarpCenteredInstanceDataset(Dataset):
             )
         w = t.weight[i]
         in_frame = np.isfinite(t.kpts[i]).all(axis=-1)
+        is_vis = t.kpts_vis[i] if t.kpts_vis is not None else in_frame
+        w_pp = (
+            t.probpose_mask[i].astype(np.float32)
+            if t.probpose_mask is not None
+            else np.asarray(w, dtype=np.float32)
+        )
         if flipped:
             k, w = k[self.flip_idx], w[self.flip_idx]
             in_frame = in_frame[self.flip_idx]
+            is_vis = is_vis[self.flip_idx]
+            w_pp = w_pp[self.flip_idx]
         # Points pushed out of the crop get an empty map (like `filter_oob_points`).
         oob = (k[:, 0] < 0) | (k[:, 1] < 0) | (k[:, 0] > W - 1) | (k[:, 1] > H - 1)
         probpose = None
         if self.emit_probpose:
-            # [in crop, labelled with a location, outside the crop], per node.
+            # [in crop (v=1 or v=2), visible inside crop (v=2 & ~oob), outside crop (v=1 or v=2)].
+            # For nan_l1 (human-occluded with NaN coords, in_frame=False), we know visible=0
+            # (supervise ch 1), NOT whether true 3D coords are inside vs outside the crop, so
+            # mask ch 0 & ch 2 by in_frame.
             probpose = np.stack(
-                [in_frame & ~oob, in_frame, in_frame & oob], axis=0
+                [in_frame & ~oob, is_vis & ~oob, in_frame & oob], axis=0
             ).astype(np.float32)
-            probpose_mask = np.asarray(w, dtype=np.float32)
-        k[oob] = np.nan
+            loc_m = np.asarray(w_pp, dtype=np.float32) * in_frame.astype(np.float32)
+            if self.probpose_vis_ignore is not None and bool(
+                self.probpose_vis_ignore[t.labels_idx[i]]
+            ):
+                vis_m = np.zeros_like(loc_m)
+            else:
+                vis_m = np.asarray(w_pp, dtype=np.float32)
+            probpose_mask = np.stack([loc_m, vis_m, loc_m], axis=0).astype(np.float32)
+        k[oob | (w == 0)] = np.nan
         if self.unlabeled_points == "ignore":
             # ViTPose/mmpose `target_weight`: points that are not labeled visible
             # (NaN, e.g. COCO v=0) or that left the crop get no loss, instead of

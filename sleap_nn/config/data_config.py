@@ -509,6 +509,12 @@ class PreprocessingConfig:
             instance.validate_chirality_no_swap_files()
         ),
     )
+    probpose_vis_ignore_files: Optional[List[str]] = field(
+        default=None,
+        validator=lambda instance, attr, value: (
+            instance.validate_probpose_vis_ignore_files()
+        ),
+    )
 
     def validate_chirality_no_swap_files(self):
         """`chirality_no_swap_files`: a list of non-empty file names."""
@@ -524,6 +530,23 @@ class PreprocessingConfig:
             if not isinstance(name, str) or not name:
                 raise ValueError(
                     "chirality_no_swap_files entries must be non-empty file names, "
+                    f"got {name!r}."
+                )
+
+    def validate_probpose_vis_ignore_files(self):
+        """`probpose_vis_ignore_files`: a list of non-empty file names."""
+        names = self.probpose_vis_ignore_files
+        if names is None:
+            return
+        if isinstance(names, str):
+            raise ValueError(
+                "probpose_vis_ignore_files must be a list of file names, got the "
+                f"string {names!r}."
+            )
+        for name in names:
+            if not isinstance(name, str) or not name:
+                raise ValueError(
+                    "probpose_vis_ignore_files entries must be non-empty file names, "
                     f"got {name!r}."
                 )
 
@@ -1344,6 +1367,7 @@ class DataConfig:
         default="absent", validator=validators.in_(("absent", "ignore"))
     )
     supervise_occluded: bool = True
+    supervise_occluded_exclude_nodes: Optional[List[str]] = None
     node_group_weights: Optional[NodeGroupWeightsConfig] = None
     skeletons: Optional[list] = None
     identity: Optional[IdentityConfig] = None
