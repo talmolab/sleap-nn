@@ -324,12 +324,28 @@ class ModelTrainer:
             self._set_seed()
 
         if train_labels is None and val_labels is None:
-            # read labels from paths provided in the config
+            # Read labels lazily (open_videos=False, open_backend=True) so large
+            # multi-dataset pools with hundreds of MP4s don't eagerly spawn tens
+            # of thousands of FFmpeg decoder threads and exhaust vm.max_map_count.
+            def _load_lazy(path: str) -> sio.Labels:
+                lb = sio.load_slp(path, open_videos=False)
+                for v in lb.videos:
+                    v.open_backend = True
+                    if getattr(v, "shape", None) is None:
+                        try:
+                            v.open()
+                            _ = v.shape
+                            v.close()
+                        except Exception:
+                            pass
+                        v.open_backend = True
+                return lb
+
             train_labels = [
-                sio.load_slp(path) for path in self.config.data_config.train_labels_path
+                _load_lazy(path) for path in self.config.data_config.train_labels_path
             ]
             val_labels = (
-                [sio.load_slp(path) for path in self.config.data_config.val_labels_path]
+                [_load_lazy(path) for path in self.config.data_config.val_labels_path]
                 if self.config.data_config.val_labels_path is not None
                 else None
             )

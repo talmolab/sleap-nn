@@ -38,8 +38,9 @@ from __future__ import annotations
 
 import math
 import os
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import sleap_io as sio
@@ -1771,6 +1772,9 @@ class WarpCenteredInstanceDataset(Dataset):
         self.labels_list = labels if (self.table.path_id < 0).any() else None
         self._rng = self._teacher_rng = None
         self._pid = None
+        self._lru_pid = None
+        self._open_video_lru: "OrderedDict[int, Any]" = OrderedDict()
+        self._max_open_videos: int = 64
         f = self.table.filtered
         logger.info(
             f"Warp dataset: {len(self.table)} instances from {len(labels)} file(s) "
@@ -1804,6 +1808,44 @@ class WarpCenteredInstanceDataset(Dataset):
         """``labels_idx`` of every sample (for :class:`BalancedBatchSampler`)."""
         return self.table.labels_idx
 
+    def frame_metadata_weights(self, labels: List[sio.Labels], key: str) -> np.ndarray:
+        """Per sample, the number its labelled frame's metadata holds under ``key``.
+
+        Used by ``trainer_config.balanced_sampler.frame_weight_key``. A frame
+        without the key weighs ``1``.
+
+        Args:
+            labels: The labels the dataset was built from (same order).
+            key: The ``LabeledFrame.metadata`` key.
+
+        Returns:
+            ``(n_samples,)`` float64 weights, each >= 0.
+
+        Raises:
+            ValueError: If a value is not a finite number >= 0.
+        """
+        t = self.table
+        out = np.ones(len(t), np.float64)
+        for i in range(len(out)):
+            li = int(t.labels_idx[i])
+            lfi = int(t.lf_idx[i])
+            lf = labels[li][lfi]
+            value = (getattr(lf, "metadata", None) or {}).get(key)
+            if value is None:
+                continue
+            try:
+                weight = float(value)
+            except (TypeError, ValueError):
+                weight = float("nan")
+            if not np.isfinite(weight) or weight < 0:
+                raise ValueError(
+                    f"balanced_sampler.frame_weight_key: frame {lf.frame_idx} of "
+                    f"training file {li} has {key}={value!r}; "
+                    "expected a number >= 0."
+                )
+            out[i] = weight
+        return out
+
     def _rng_for_process(self) -> np.random.Generator:
         # One generator per worker process, seeded from the worker's torch seed so
         # workers draw different augmentations.
@@ -1814,6 +1856,7 @@ class WarpCenteredInstanceDataset(Dataset):
             # crops) are the same with and without a teacher crop.
             self._teacher_rng = np.random.default_rng(seed + (1,))
             self._pid = os.getpid()
+            self._open_video_lru = OrderedDict()
         return self._rng
 
     def _read(self, i: int) -> np.ndarray:
@@ -1835,7 +1878,23 @@ class WarpCenteredInstanceDataset(Dataset):
                 img = img[:, :, :3]  # drop alpha
             return img  # BGR or gray
         lf = self.labels_list[t.labels_idx[i]][int(t.lf_idx[i])]
+        vid = lf.video
+        vid.open_backend = True
         img = lf.image
+        if self._max_open_videos > 0:
+            if self._lru_pid != os.getpid():
+                self._open_video_lru = OrderedDict()
+                self._lru_pid = os.getpid()
+            vid_key = id(vid)
+            self._open_video_lru[vid_key] = vid
+            self._open_video_lru.move_to_end(vid_key)
+            while len(self._open_video_lru) > self._max_open_videos:
+                _, old_v = self._open_video_lru.popitem(last=False)
+                try:
+                    old_v.close()
+                except Exception:
+                    pass
+                old_v.open_backend = True
         if img.ndim == 2:
             img = img[:, :, None]
         if img.shape[-1] == 3:
