@@ -133,6 +133,7 @@ class PostprocessConfig:
     )
     probpose_save_metadata: Literal["none", "eoks", "all"] = "none"
     chirality_prior: Literal["auto", "positive", "negative"] = "auto"
+    chirality_sign_enforce: Literal["none", "positive", "negative"] = "none"
 
     pose_nms_oks_threshold: Optional[float] = None
     pose_nms_box_iou: float = 0.60
@@ -176,6 +177,11 @@ class PostprocessConfig:
             raise ValueError(
                 "probpose_save_metadata must be 'none', 'eoks', or 'all'; "
                 f"got {self.probpose_save_metadata!r}."
+            )
+        if self.chirality_sign_enforce not in ("none", "positive", "negative"):
+            raise ValueError(
+                "chirality_sign_enforce must be 'none', 'positive', or 'negative'; "
+                f"got {self.chirality_sign_enforce!r}."
             )
         if self.pose_nms_oks_threshold is not None and not (
             0.0 <= float(self.pose_nms_oks_threshold) <= 1.0

@@ -25,15 +25,18 @@ from contextvars import ContextVar
 import copy
 import json
 from pathlib import Path
+import re
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Dict,
     Iterator,
     List,
     NamedTuple,
     Optional,
     Sequence,
+    Tuple,
     Union,
 )
 
@@ -877,8 +880,280 @@ def _build_centroid_layer(
     )
 
 
+_LEFT_TOKENS = frozenset({"left", "l"})
+_RIGHT_TOKENS = frozenset({"right", "r"})
+
+
+def _bilateral_side(name: str) -> Optional[str]:
+    """``"left"`` / ``"right"`` if a node's leaf name marks a side, else ``None``.
+
+    The leaf (the part after the last ``/``) is split into tokens on ``_``, ``-``,
+    ``.``, whitespace and camelCase boundaries, and a side is a whole token:
+    ``left``/``l`` or ``right``/``r`` (case-insensitive). So ``left_ear``,
+    ``L_ear``, ``l-wing``, ``earL``, ``LeftEar`` and ``forepaw_r`` mark a side,
+    while words that merely contain or end in those letters (``tail``,
+    ``ear``, ``shoulder``, ``brightness``) do not.
+    """
+    leaf = str(name).rsplit("/", 1)[-1]
+    tokens = []
+    for part in re.split(r"[\s_\-.]+", leaf):
+        if part:
+            tokens.extend(re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+", part))
+    tokens = {t.lower() for t in tokens}
+    is_left = bool(tokens & _LEFT_TOKENS)
+    is_right = bool(tokens & _RIGHT_TOKENS)
+    if is_left == is_right:
+        return None
+    return "left" if is_left else "right"
+
+
+def _resolve_chirality_geometry_from_skeleton(
+    skeleton: Any,
+    part_names: Optional[List[Any]],
+    cm_cfg: Any = None,
+):
+    """Resolve ``(flip_idx, ant_idx, post_idx, bilateral_pairs)`` for sign enforcement.
+
+    ``part_names`` are the model's output channels, in order. The body axis and
+    bilateral pairs come from the confmap head config ``cm_cfg`` when it sets
+    ``chirality_anterior_node`` / ``chirality_posterior_node`` /
+    ``chirality_bilateral_pairs`` (node names, unambiguous ``<prefix>/<leaf>``
+    leaves, or indices into ``part_names``). Otherwise the axis falls back to a
+    node named ``nose`` / ``tail_base`` (or an unambiguous ``*/nose`` /
+    ``*/tail_base``), and the pairs to the skeleton symmetries whose two nodes
+    carry left/right side tokens (:func:`_bilateral_side`), preferring pairs in
+    the anterior node's ``<prefix>/`` namespace.
+    """
+    if not part_names:
+        return None, None, None, None
+    from sleap_nn.inference.ops.peaks import flip_idx_from_symmetries
+
+    names = [n.name if hasattr(n, "name") else str(n) for n in part_names]
+    n2i = {n: i for i, n in enumerate(names)}
+    flip_idx = None
+    if skeleton is not None:
+        sym_pairs = []
+        for symmetry in getattr(skeleton, "symmetries", None) or []:
+            try:
+                node_a, node_b = (
+                    (node.name if hasattr(node, "name") else str(node))
+                    for node in symmetry
+                )
+            except Exception:
+                continue
+            if node_a in n2i and node_b in n2i:
+                sym_pairs.append((n2i[node_a], n2i[node_b]))
+        if sym_pairs:
+            flip_idx = flip_idx_from_symmetries(len(names), sym_pairs)
+
+    def _cfg(key: str) -> Any:
+        if cm_cfg is None:
+            return None
+        if hasattr(cm_cfg, "get"):
+            try:
+                return cm_cfg.get(key, None)
+            except Exception:
+                pass
+        return getattr(cm_cfg, key, None)
+
+    # Leaf name -> indices (the part after the first ``<prefix>/``), so a
+    # configured or fallback leaf resolves when it is unambiguous.
+    leaf_hits: Dict[str, List[int]] = {}
+    for i, n in enumerate(names):
+        if "/" in n:
+            leaf_hits.setdefault(n.split("/", 1)[1], []).append(i)
+
+    def _lookup_name(key: str) -> Optional[int]:
+        if key in n2i:
+            return n2i[key]
+        hits = leaf_hits.get(key)
+        if hits and len(hits) == 1:
+            return hits[0]
+        if "/" in key and key.split("/", 1)[1] in n2i:
+            return n2i[key.split("/", 1)[1]]
+        return None
+
+    def _lookup_ref(ref: Any, what: str) -> Optional[int]:
+        """Resolve a configured node reference (name or index) or ``None``."""
+        if isinstance(ref, bool):
+            logger.warning(f"Ignoring {what}={ref!r}: expected a node name or index.")
+            return None
+        if isinstance(ref, int):
+            if 0 <= ref < len(names):
+                return int(ref)
+            logger.warning(
+                f"Ignoring {what}={ref}: out of range for {len(names)} nodes."
+            )
+            return None
+        idx = _lookup_name(str(ref))
+        if idx is None:
+            logger.warning(f"Ignoring {what}={ref!r}: no such node.")
+        return idx
+
+    def _resolve_axis_node(key: str, fallback_leaf: str) -> Optional[int]:
+        configured = _cfg(key)
+        if configured is not None:
+            idx = _lookup_ref(configured, key)
+            if idx is not None:
+                return idx
+        return _lookup_name(fallback_leaf)
+
+    ant_idx = _resolve_axis_node("chirality_anterior_node", "nose")
+    post_idx = _resolve_axis_node("chirality_posterior_node", "tail_base")
+
+    pairs = None
+    raw_pairs = _cfg("chirality_bilateral_pairs")
+    if raw_pairs:
+        resolved = []
+        for p in raw_pairs:
+            if p is None or len(p) != 2:
+                continue
+            a = _lookup_ref(p[0], "chirality_bilateral_pairs entry")
+            b = _lookup_ref(p[1], "chirality_bilateral_pairs entry")
+            if a is not None and b is not None and a != b:
+                resolved.append((a, b))
+        if resolved:
+            pairs = resolved
+    elif flip_idx is not None:
+        fi = flip_idx.tolist()
+        all_pairs = []
+        for i, j in enumerate(fi):
+            if j <= i:
+                continue
+            si, sj = _bilateral_side(names[i]), _bilateral_side(names[j])
+            if si == "left" and sj == "right":
+                all_pairs.append((i, j))
+            elif si == "right" and sj == "left":
+                all_pairs.append((j, i))
+        # In a merged (``<prefix>/<node>``) skeleton prefer the pairs in the
+        # anterior node's namespace, so the axis and the pairs describe one body.
+        ns_pairs = []
+        if ant_idx is not None and "/" in names[ant_idx]:
+            prefix = names[ant_idx].split("/", 1)[0] + "/"
+            ns_pairs = [
+                (a, b)
+                for a, b in all_pairs
+                if names[a].startswith(prefix) and names[b].startswith(prefix)
+            ]
+        pairs = ns_pairs or all_pairs or None
+    return flip_idx, ant_idx, post_idx, pairs
+
+
+def _resolve_chirality_geometry(assets: Any, part_names: Optional[List[Any]]):
+    """Resolve ``(flip_idx, ant_idx, post_idx, bilateral_pairs)`` from loaded assets."""
+    if assets is None or not part_names:
+        return None, None, None, None
+    skel = assets.skeletons[0] if getattr(assets, "skeletons", None) else None
+    cfg = getattr(assets, "confmap_config", None)
+    cm_cfg = None
+    if cfg is not None:
+        try:
+            cm_cfg = cfg.model_config.head_configs.centered_instance.confmaps
+        except Exception:
+            cm_cfg = None
+    return _resolve_chirality_geometry_from_skeleton(skel, part_names, cm_cfg=cm_cfg)
+
+
+def _attach_chirality_geometry_from_skeleton(
+    layer: Any,
+    skeleton: Any,
+    cm_cfg: Any = None,
+    channel_names: Optional[List[str]] = None,
+) -> None:
+    """Recompute chirality sign-enforcement geometry on a CenteredInstanceLayer.
+
+    ``channel_names`` are the layer's output channels in order (the confmap
+    ``part_names``, which integer ``cm_cfg`` references index); when omitted,
+    the skeleton's node order is used.
+    """
+    target = getattr(layer, "centered_instance_layer", None) or layer
+    if not isinstance(target, CenteredInstanceLayer) or skeleton is None:
+        return
+    names = list(channel_names or getattr(skeleton, "node_names", None) or [])
+    if not names:
+        return
+    flip_idx, ant_idx, post_idx, pairs = _resolve_chirality_geometry_from_skeleton(
+        skeleton, names, cm_cfg=cm_cfg
+    )
+    if flip_idx is not None:
+        target.flip_idx = flip_idx
+    target.chirality_anterior_idx = ant_idx
+    target.chirality_posterior_idx = post_idx
+    target.chirality_bilateral_pairs = pairs
+
+
+def _load_export_chirality_cfg(
+    export_dir: Path,
+    model_type: Optional[str],
+    node_filter: Any = None,
+    strip_prefix: Any = None,
+) -> Tuple[Any, Optional[List[str]]]:
+    """The confmap head config and output channel names of a pose export.
+
+    Reads ``model_config.head_configs.centered_instance.confmaps`` from the
+    ``training_config`` written next to the graph, so a model's configured
+    ``chirality_anterior_node`` / ``chirality_posterior_node`` /
+    ``chirality_bilateral_pairs`` drive sign enforcement for exports as they do
+    for checkpoints. With a node filter, the chirality references are rewritten
+    for the kept (and renamed) channels.
+
+    Returns:
+        ``(cm_cfg, channel_names)``, or ``(None, None)`` when unavailable.
+    """
+    if model_type not in ("centered_instance", "topdown"):
+        return None, None
+    export_dir = Path(export_dir)
+    candidates = (
+        ["training_config_centered_instance.yaml", "training_config.yaml"]
+        if model_type == "topdown"
+        else ["training_config.yaml"]
+    )
+    cfg_path = next(
+        (export_dir / c for c in candidates if (export_dir / c).exists()), None
+    )
+    if cfg_path is None:
+        return None, None
+    try:
+        from omegaconf import OmegaConf
+
+        from sleap_nn.config.utils import load_saved_config
+
+        cfg = load_saved_config(cfg_path)
+        cm_cfg = OmegaConf.select(
+            cfg, "model_config.head_configs.centered_instance.confmaps", default=None
+        )
+    except (KeyError, AttributeError, TypeError, ValueError, OSError) as e:
+        logger.warning(f"Could not read chirality config from {cfg_path}: {e}")
+        return None, None
+    if cm_cfg is None:
+        return None, None
+    part_names = cm_cfg.get("part_names", None)
+    channel_names = [str(n) for n in part_names] if part_names else None
+    if node_filter is not None:
+        from sleap_nn.inference.node_filter import (
+            exported_channel_skeleton,
+            output_names,
+            remap_chirality_head_config,
+            resolve_node_filter,
+        )
+
+        try:
+            _, channels = exported_channel_skeleton(export_dir, model_type)
+            idx = resolve_node_filter(channels, node_filter)
+            keep = [channels[i] for i in idx]
+            out_names = list(output_names(keep, node_filter, strip_prefix))
+            remap_chirality_head_config(
+                cm_cfg, channels, dict(zip(keep, out_names)), strict_view_factored=False
+            )
+        except ValueError as e:
+            logger.warning(f"Could not remap chirality config for the node filter: {e}")
+            return None, None
+        channel_names = out_names
+    return cm_cfg, channel_names
+
+
 def _build_centered_instance_layer(
-    instance_model: Any, device: str
+    instance_model: Any, device: str, assets: Any = None
 ) -> CenteredInstanceLayer:
     """Wrap a ``FindInstancePeaks`` model in a ``CenteredInstanceLayer``."""
     is_refined_peaks = bool(
@@ -890,6 +1165,22 @@ def _build_centered_instance_layer(
             "(--peak-refinement window_soft_argmax), which refine peaks in-graph. "
             "Use a checkpoint or --network-only export for flip_test."
         )
+    part_names = None
+    if assets is not None and getattr(assets, "confmap_config", None) is not None:
+        try:
+            part_names = list(
+                assets.confmap_config.model_config.head_configs.centered_instance.confmaps.part_names
+            )
+        except Exception:
+            part_names = None
+    if part_names is None and assets is not None and getattr(assets, "skeletons", None):
+        part_names = list(assets.skeletons[0].node_names)
+    res_flip, ant_idx, post_idx, bi_pairs = _resolve_chirality_geometry(
+        assets, part_names
+    )
+    flip_idx = getattr(instance_model, "flip_idx", None)
+    if flip_idx is None:
+        flip_idx = res_flip
     return CenteredInstanceLayer(
         backend=TorchBackend(model=instance_model.torch_model, device=device),
         output_stride=instance_model.output_stride,
@@ -897,7 +1188,10 @@ def _build_centered_instance_layer(
         # the graph, so the host layer passes raw crops straight through.
         max_stride=1 if is_refined_peaks else instance_model.max_stride,
         flip_test=getattr(instance_model, "flip_test", False),
-        flip_idx=getattr(instance_model, "flip_idx", None),
+        flip_idx=flip_idx,
+        chirality_anterior_idx=ant_idx,
+        chirality_posterior_idx=post_idx,
+        chirality_bilateral_pairs=bi_pairs,
         preprocess_config=PreprocessConfig(
             scale=1.0 if is_refined_peaks else instance_model.input_scale
         ),
@@ -974,7 +1268,9 @@ def _build_topdown_layer(predictor: Any, device: str) -> TopDownLayer:
     """Compose ``CentroidLayer`` + ``CenteredInstanceLayer`` into a ``TopDownLayer``."""
     inf = predictor.inference_model
     centroid_layer = _build_centroid_layer(inf.centroid_crop, device, assets=predictor)
-    inst_layer = _build_centered_instance_layer(inf.instance_peaks, device)
+    inst_layer = _build_centered_instance_layer(
+        inf.instance_peaks, device, assets=predictor
+    )
     crop_h, crop_w = inf.centroid_crop.crop_hw
     return TopDownLayer(
         centroid_layer=centroid_layer,
@@ -1179,7 +1475,7 @@ def _select_layer(assets: Any, model_types: List[str], device: str):
         )
     if has_centered:
         inst_layer = _build_centered_instance_layer(
-            assets.inference_model.instance_peaks, device
+            assets.inference_model.instance_peaks, device, assets=assets
         )
         centroid_layer = _build_centroid_layer_gt_only(assets, inst_layer.backend)
         crop_h, crop_w = assets.inference_model.centroid_crop.crop_hw
@@ -1373,6 +1669,7 @@ def _apply_postprocess_knobs(
     probpose_score_mode: Optional[str] = None,
     probpose_save_metadata: Optional[Union[bool, str]] = None,
     chirality_prior: Optional[str] = None,
+    chirality_sign_enforce: Optional[str] = None,
     pose_nms_oks_threshold: Optional[float] = None,
     pose_nms_box_iou: Optional[float] = None,
     return_features: Optional[bool] = None,
@@ -1409,6 +1706,8 @@ def _apply_postprocess_knobs(
         pose_overrides["probpose_save_metadata"] = norm_meta
     if chirality_prior is not None:
         pose_overrides["chirality_prior"] = chirality_prior
+    if chirality_sign_enforce is not None:
+        pose_overrides["chirality_sign_enforce"] = str(chirality_sign_enforce).lower()
     if pose_nms_oks_threshold is not None:
         pose_overrides["pose_nms_oks_threshold"] = float(pose_nms_oks_threshold)
     if pose_nms_box_iou is not None:
@@ -1463,6 +1762,7 @@ def _select_export_layer(
     probpose_score_mode: Optional[str] = None,
     probpose_save_metadata: Optional[Union[bool, str]] = None,
     chirality_prior: Optional[str] = None,
+    chirality_sign_enforce: Optional[str] = None,
     pose_nms_oks_threshold: Optional[float] = None,
     pose_nms_box_iou: Optional[float] = None,
     return_features: bool = False,
@@ -1531,6 +1831,11 @@ def _select_export_layer(
                         or "none"
                     ),
                     chirality_prior=chirality_prior or "auto",
+                    chirality_sign_enforce=(
+                        "none"
+                        if chirality_sign_enforce is None
+                        else str(chirality_sign_enforce).lower()
+                    ),
                     pose_nms_oks_threshold=pose_nms_oks_threshold,
                     pose_nms_box_iou=(
                         0.60 if pose_nms_box_iou is None else float(pose_nms_box_iou)
@@ -2118,6 +2423,7 @@ class Predictor:
         probpose_save_metadata: Optional[Union[bool, str]] = None,
         chirality_prior: Optional[str] = None,
         chirality_view: Optional[str] = None,
+        chirality_sign_enforce: Optional[str] = None,
         pose_nms_oks_threshold: Optional[float] = None,
         pose_nms_box_iou: Optional[float] = None,
         trim_instances: bool = True,
@@ -2237,6 +2543,8 @@ class Predictor:
             chirality_prior: Handedness prior (``"auto"``, ``"positive"``, or
                 ``"negative"``) for view-factored chirality pose models.
             chirality_view: CLI alias for ``chirality_prior``.
+            chirality_sign_enforce: Optional post-hoc 2D handedness sign guard
+                (``"none"``, ``"positive"``, or ``"negative"``).
             pose_nms_oks_threshold: Optional Stage-2 Pose-OKS duplicate NMS
                 threshold in ``[0, 1]`` for top-down pipelines.
             pose_nms_box_iou: Box-IoU threshold in ``[0, 1]`` for unconditional
@@ -2406,6 +2714,7 @@ class Predictor:
             probpose_score_mode=probpose_score_mode,
             probpose_save_metadata=probpose_save_metadata,
             chirality_prior=resolved_chirality,
+            chirality_sign_enforce=chirality_sign_enforce,
             pose_nms_oks_threshold=pose_nms_oks_threshold,
             pose_nms_box_iou=pose_nms_box_iou,
             return_features=return_features,
@@ -2519,6 +2828,7 @@ class Predictor:
         probpose_save_metadata: Optional[Union[bool, str]] = None,
         chirality_prior: Optional[str] = None,
         chirality_view: Optional[str] = None,
+        chirality_sign_enforce: Optional[str] = None,
         pose_nms_oks_threshold: Optional[float] = None,
         pose_nms_box_iou: Optional[float] = None,
         trim_instances: bool = True,
@@ -2571,6 +2881,8 @@ class Predictor:
             chirality_prior: Handedness prior (``"auto"``, ``"positive"``, ``"negative"``)
                 for view-factored chirality models.
             chirality_view: CLI alias for ``chirality_prior``.
+            chirality_sign_enforce: Optional post-hoc 2D handedness sign guard
+                (``"none"``, ``"positive"``, or ``"negative"``).
             pose_nms_oks_threshold: Optional Stage-2 Pose-OKS duplicate NMS threshold.
             pose_nms_box_iou: Box-IoU threshold for Pose-OKS duplicate NMS.
             trim_instances: As for :meth:`from_model_paths` (an exported detector
@@ -2679,6 +2991,7 @@ class Predictor:
                             probpose_score_mode=probpose_score_mode,
                             probpose_save_metadata=probpose_save_metadata,
                             chirality_prior=resolved_chirality,
+                            chirality_sign_enforce=chirality_sign_enforce,
                             pose_nms_oks_threshold=pose_nms_oks_threshold,
                             pose_nms_box_iou=pose_nms_box_iou,
                         )
@@ -2733,6 +3046,15 @@ class Predictor:
                             )
                         else:
                             skeleton = _skeleton_from_export(p_dir, p_meta)
+                        _cm_cfg, _ch_names = _load_export_chirality_cfg(
+                            p_dir,
+                            p_meta.model_type,
+                            node_filter=node_filter,
+                            strip_prefix=strip_prefix,
+                        )
+                        _attach_chirality_geometry_from_skeleton(
+                            layer, skeleton, cm_cfg=_cm_cfg, channel_names=_ch_names
+                        )
                         pair_kwargs: dict = {
                             "layer": layer,
                             "skeleton": skeleton,
@@ -2777,6 +3099,7 @@ class Predictor:
                         probpose_score_mode=probpose_score_mode,
                         probpose_save_metadata=probpose_save_metadata,
                         chirality_prior=resolved_chirality,
+                        chirality_sign_enforce=chirality_sign_enforce,
                         pose_nms_oks_threshold=pose_nms_oks_threshold,
                         pose_nms_box_iou=pose_nms_box_iou,
                         trim_instances=trim_instances,
@@ -2835,6 +3158,7 @@ class Predictor:
             probpose_score_mode=probpose_score_mode,
             probpose_save_metadata=probpose_save_metadata,
             chirality_prior=resolved_chirality,
+            chirality_sign_enforce=chirality_sign_enforce,
             pose_nms_oks_threshold=pose_nms_oks_threshold,
             pose_nms_box_iou=pose_nms_box_iou,
             return_features=return_features,
@@ -2848,6 +3172,15 @@ class Predictor:
             )
         else:
             skeleton = _skeleton_from_export(export_dir, metadata)
+        cm_cfg, ch_names = _load_export_chirality_cfg(
+            export_dir,
+            metadata.model_type,
+            node_filter=node_filter,
+            strip_prefix=strip_prefix,
+        )
+        _attach_chirality_geometry_from_skeleton(
+            layer, skeleton, cm_cfg=cm_cfg, channel_names=ch_names
+        )
         kwargs: dict = {
             "layer": layer,
             "skeleton": skeleton,
@@ -3411,6 +3744,7 @@ class Predictor:
         probpose_save_metadata: Optional[Union[bool, str]] = None,
         chirality_prior: Optional[str] = None,
         chirality_view: Optional[str] = None,
+        chirality_sign_enforce: Optional[str] = None,
         pose_nms_oks_threshold: Optional[float] = None,
         pose_nms_box_iou: Optional[float] = None,
         return_confmaps: Optional[bool] = None,
@@ -3473,6 +3807,8 @@ class Predictor:
             chirality_prior: Override view-factored chirality handedness prior
                 (``"auto"``, ``"positive"``, or ``"negative"``).
             chirality_view: CLI alias for ``chirality_prior``.
+            chirality_sign_enforce: Override post-hoc 2D handedness sign guard
+                (``"none"``, ``"positive"``, or ``"negative"``).
             pose_nms_oks_threshold: Override Stage-2 Pose-OKS duplicate NMS threshold.
             pose_nms_box_iou: Override Stage-2 Pose-OKS box-IoU threshold.
             return_confmaps: Override whether to return confidence maps.
@@ -3555,6 +3891,7 @@ class Predictor:
             probpose_save_metadata=probpose_save_metadata,
             chirality_prior=chirality_prior,
             chirality_view=chirality_view,
+            chirality_sign_enforce=chirality_sign_enforce,
             pose_nms_oks_threshold=pose_nms_oks_threshold,
             pose_nms_box_iou=pose_nms_box_iou,
             return_confmaps=return_confmaps,
@@ -3714,6 +4051,7 @@ class Predictor:
         probpose_save_metadata: Optional[Union[bool, str]] = None,
         chirality_prior: Optional[str] = None,
         chirality_view: Optional[str] = None,
+        chirality_sign_enforce: Optional[str] = None,
         pose_nms_oks_threshold: Optional[float] = None,
         pose_nms_box_iou: Optional[float] = None,
         return_confmaps: Optional[bool] = None,
@@ -3753,6 +4091,8 @@ class Predictor:
             chirality_prior: Override view-factored chirality handedness prior
                 (``"auto"``, ``"positive"``, or ``"negative"``).
             chirality_view: CLI alias for ``chirality_prior``.
+            chirality_sign_enforce: Override post-hoc 2D handedness sign guard
+                (``"none"``, ``"positive"``, or ``"negative"``).
             pose_nms_oks_threshold: Override Stage-2 Pose-OKS duplicate NMS threshold.
             pose_nms_box_iou: Override Stage-2 Pose-OKS box-IoU threshold.
             return_confmaps: Override whether to return confidence maps.
@@ -3791,6 +4131,7 @@ class Predictor:
             probpose_save_metadata=probpose_save_metadata,
             chirality_prior=chirality_prior,
             chirality_view=chirality_view,
+            chirality_sign_enforce=chirality_sign_enforce,
             pose_nms_oks_threshold=pose_nms_oks_threshold,
             pose_nms_box_iou=pose_nms_box_iou,
             return_confmaps=return_confmaps,
@@ -4719,6 +5060,7 @@ class Predictor:
         probpose_save_metadata: Optional[Union[bool, str]] = None,
         chirality_prior: Optional[str] = None,
         chirality_view: Optional[str] = None,
+        chirality_sign_enforce: Optional[str] = None,
         pose_nms_oks_threshold: Optional[float] = None,
         pose_nms_box_iou: Optional[float] = None,
         return_confmaps: Optional[bool] = None,
@@ -4762,6 +5104,11 @@ class Predictor:
             if probpose_score_mode is not None
             else None
         )
+        norm_sign = (
+            str(chirality_sign_enforce).lower()
+            if chirality_sign_enforce is not None
+            else None
+        )
         has_any = any(
             v is not None
             for v in (
@@ -4778,6 +5125,7 @@ class Predictor:
                 norm_score_mode,
                 norm_meta,
                 resolved_chirality,
+                norm_sign,
                 pose_nms_oks_threshold,
                 pose_nms_box_iou,
                 return_confmaps,
@@ -4850,6 +5198,7 @@ class Predictor:
                 ("probpose_score_mode", norm_score_mode),
                 ("probpose_save_metadata", norm_meta),
                 ("chirality_prior", resolved_chirality),
+                ("chirality_sign_enforce", norm_sign),
                 ("pose_nms_oks_threshold", pose_nms_oks_threshold),
                 ("pose_nms_box_iou", pose_nms_box_iou),
                 ("return_pafs", return_pafs),

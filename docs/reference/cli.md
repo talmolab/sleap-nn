@@ -248,6 +248,7 @@ Unset values come from the model's training config.
 | `--probpose_score_mode` | Top-down | Source for saved per-keypoint `PredictedPoint.score` values on ProbPose models: `peak` (raw heatmap peak, legacy default), `in_crop` (`p_in_crop`), `visible` (`p_visible`), or `peak_x_in_crop` (`peak * p_in_crop`) (alias `--probpose-score-mode`) | `peak`, `in_crop`, `visible`, `peak_x_in_crop` | `peak` |
 | `--probpose_save_metadata` | Top-down | Save ProbPose predictions into `PredictedInstance.metadata`: `none` (disabled), `eoks` (scalar `probpose_eoks` when available), or `all` (`probpose_eoks` plus JSON-encoded per-node `probpose_in_crop`, `probpose_visible`, and `probpose_oob` arrays, for the channels the head provides) (alias `--probpose-save-metadata`) | `none`, `eoks`, `all` | `none` |
 | `--chirality_view` | Top-down | Handedness prior for view-factored chirality models: `auto` uses the predicted chirality; `positive` or `negative` forces that view prior (alias `--chirality-view`) | `auto`, `positive`, `negative` | `auto` |
+| `--chirality_sign_enforce` | Top-down | Optional post-hoc 2D anatomical chirality guard for non-factored pose models: `none` (default, off), `positive` (bottom-up camera), or `negative` (top-down camera); swaps configured L/R keypoint pairs when the 2D signed ear/body cross product disagrees with the declared view (alias `--chirality-sign-enforce`) | `none`, `positive`, `negative` | `none` |
 | `--pose_nms_oks_threshold` | Top-down | Stage-2 Pose-OKS duplicate NMS threshold in `[0, 1]` for top-down inference (alias `--pose-nms-oks-threshold`) | `FLOAT` | None (off) |
 | `--pose_nms_box_iou` | Top-down | Box-IoU threshold in `[0, 1]` for unconditional duplicate suppression when `--pose_nms_oks_threshold` is enabled (alias `--pose-nms-box-iou`) | `FLOAT` | `0.60` |
 | `--trim_instances` / `--no-trim_instances` | Top-down with a box detector | Carry only the instance slots each batch of frames uses, instead of padding every frame to the detector's default cap of 100; no effect with `--max_instances`. Same predictions either way, trimming is faster (alias `--trim-instances` / `--no-trim-instances`) | Flag | `true` |
@@ -409,7 +410,7 @@ exist there: they are ignored without a warning. Refined-peaks
 paired with an exported detector/centroid directory) run natively and honor
 `--peak_threshold`, `--probpose_threshold`, `--probpose_vis_threshold`,
 `--probpose_drop_occluded`, `--probpose_score_mode`, `--probpose_save_metadata`,
-`--chirality_view`, `--pose_nms_oks_threshold`, and `--pose_nms_box_iou` post-graph; exported
+`--chirality_view`, `--chirality_sign_enforce`, `--pose_nms_oks_threshold`, and `--pose_nms_box_iou` post-graph; exported
 keypoint `bbox_detr` detectors also honor `--bbox_vis_beta`, `--peak_threshold`,
 and `--bbox_nms_iou`. `--nodes` / `--node_prefix` keep the selected nodes of the
 full graph's outputs (`single_instance`, `centered_instance` and combined top-down

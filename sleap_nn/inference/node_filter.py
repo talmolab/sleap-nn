@@ -472,10 +472,13 @@ def apply_node_filter(
         for head in module.model.heads:
             if head.name == NODE_FILTER_HEADS[model_type]:
                 head.part_names = list(out_names)
+    rename = dict(zip(keep, out_names))
+    # Integer chirality references index the ORIGINAL channels: rewrite them as
+    # kept names before part_names changes (as filter_training_config does).
+    remap_chirality_head_config(head_cfg, channels, rename)
     head_cfg.part_names = list(out_names)
     if hasattr(module, "node_names"):
         module.node_names = list(out_names)
-    rename = dict(zip(keep, out_names))
     missing = [n for n in keep if n not in skeleton.node_names]
     if missing:
         raise ValueError(f"Confmap channels {missing} are not skeleton nodes.")
@@ -756,6 +759,40 @@ def filter_training_config(
     elif anchor is not None:
         head_cfg.anchor_part = rename[anchor]
 
+    remap_chirality_head_config(head_cfg, channels, rename)
+    return cfg, idx
+
+
+def remap_chirality_head_config(
+    head_cfg,
+    channels: Sequence[str],
+    rename: Dict[str, str],
+    strict_view_factored: bool = True,
+) -> None:
+    """Rewrite a confmap head config's chirality node references, in place.
+
+    ``chirality_anterior_node``, ``chirality_posterior_node`` and
+    ``chirality_bilateral_pairs`` may name nodes by name (full, or an unambiguous
+    ``<prefix>/<leaf>`` leaf) or by index into the ORIGINAL ``channels``. After a
+    node filter those indices would point at the wrong nodes, so every reference
+    is resolved against ``channels`` and rewritten as its kept output name
+    (``rename[channel]``); references to dropped nodes become ``None`` and pairs
+    with a dropped node are removed.
+
+    Args:
+        head_cfg: The confmap head config (``DictConfig`` or attribute object).
+        channels: The confmap channel names before filtering.
+        rename: Kept channel name -> output name (after ``strip_prefix``).
+        strict_view_factored: Raise if ``chirality_view_factored`` is set and a
+            bilateral pair loses exactly one node. ``False`` drops such pairs.
+
+    Raises:
+        ValueError: On a ``bool`` or out-of-range index reference, or (with
+            ``strict_view_factored``) a half-kept view-factored pair.
+    """
+    from omegaconf import OmegaConf
+
+    channels = list(channels)
     channel_set = set(channels)
     short: Dict[str, List[str]] = {}
     for ch_name in channels:
@@ -782,18 +819,23 @@ def filter_training_config(
                 resolved = hits[0] if hits and len(hits) == 1 else None
         return rename[resolved] if resolved is not None and resolved in rename else None
 
+    def _get(key):
+        if hasattr(head_cfg, "get"):
+            return head_cfg.get(key, None)
+        return getattr(head_cfg, key, None)
+
     for ch_key in ("chirality_anterior_node", "chirality_posterior_node"):
-        val = head_cfg.get(ch_key, None)
+        val = _get(ch_key)
         if val is not None:
-            head_cfg[ch_key] = _resolve_head_node(val)
-    ch_pairs = head_cfg.get("chirality_bilateral_pairs", None)
+            setattr(head_cfg, ch_key, _resolve_head_node(val))
+    ch_pairs = _get("chirality_bilateral_pairs")
     if ch_pairs is not None:
         plain_pairs = (
             OmegaConf.to_container(ch_pairs)
             if OmegaConf.is_config(ch_pairs)
             else ch_pairs
         )
-        view_factored = bool(head_cfg.get("chirality_view_factored", False))
+        view_factored = bool(_get("chirality_view_factored") or False)
         kept_pairs = []
         unpaired = []
         for pair in plain_pairs:
@@ -805,7 +847,7 @@ def filter_training_config(
                 unpaired.append(list(pair))
             elif a is not None and b is not None:
                 kept_pairs.append([a, b])
-        if view_factored and unpaired:
+        if strict_view_factored and view_factored and unpaired:
             raise ValueError(
                 "chirality_view_factored=True requires both nodes of every kept "
                 f"bilateral pair; unpaired pairs: {unpaired}."
@@ -816,4 +858,3 @@ def filter_training_config(
             head_cfg.chirality_bilateral_pairs = None
             if view_factored:
                 head_cfg.chirality_view_factored = False
-    return cfg, idx
