@@ -3613,7 +3613,10 @@ def _run_in_memory_new_flow(
         "bbox_vis_beta": kwargs.get("bbox_vis_beta"),
         "probpose_threshold": kwargs.get("probpose_threshold"),
         "probpose_vis_threshold": kwargs.get("probpose_vis_threshold"),
-        "probpose_drop_occluded": kwargs.get("probpose_drop_occluded"),
+        # Omitted flag stays None so it does not override the layer config.
+        "probpose_drop_occluded": (
+            True if kwargs.get("probpose_drop_occluded") else None
+        ),
         "probpose_score_mode": (
             kwargs["probpose_score_mode"].lower()
             if kwargs.get("probpose_score_mode") is not None
@@ -4189,7 +4192,10 @@ def _run_stream_to_file(
         "bbox_vis_beta": kwargs.get("bbox_vis_beta"),
         "probpose_threshold": kwargs.get("probpose_threshold"),
         "probpose_vis_threshold": kwargs.get("probpose_vis_threshold"),
-        "probpose_drop_occluded": kwargs.get("probpose_drop_occluded"),
+        # Omitted flag stays None so it does not override the layer config.
+        "probpose_drop_occluded": (
+            True if kwargs.get("probpose_drop_occluded") else None
+        ),
         "probpose_score_mode": (
             kwargs["probpose_score_mode"].lower()
             if kwargs.get("probpose_score_mode") is not None

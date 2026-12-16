@@ -314,7 +314,17 @@ class FilterPipeline:
         new_kpts[mask] = float("nan")
         new_vals = outputs.pred_peak_values.clone()
         new_vals[mask] = float("nan")
-        return attrs.evolve(outputs, pred_keypoints=new_kpts, pred_peak_values=new_vals)
+        extra: dict = {}
+        if (
+            outputs.pred_point_visible is not None
+            and outputs.pred_point_visible.shape == mask.shape
+        ):
+            vis = outputs.pred_point_visible.clone()
+            vis[mask] = False
+            extra["pred_point_visible"] = vis
+        return attrs.evolve(
+            outputs, pred_keypoints=new_kpts, pred_peak_values=new_vals, **extra
+        )
 
     @staticmethod
     def _filter_node_count(
@@ -494,6 +504,19 @@ class FilterPipeline:
             vals = outputs.pred_peak_values.clone()
             vals[drop_mask] = float("nan")
             kwargs["pred_peak_values"] = vals
+        # Per-instance ProbPose / chirality fields follow their instance slot
+        # (matches ``ops.filters.apply_pose_oks_nms_to_outputs``).
+        for fname, fill in (
+            ("pred_point_visible", False),
+            ("pred_probpose", float("nan")),
+            ("pred_probpose_eoks", float("nan")),
+            ("pred_chirality", float("nan")),
+        ):
+            val = getattr(outputs, fname, None)
+            if isinstance(val, torch.Tensor) and val.shape[:2] == drop_mask.shape:
+                val = val.clone()
+                val[drop_mask] = fill
+                kwargs[fname] = val
         if outputs.instance_scores is not None:
             scores = outputs.instance_scores.clone()
             scores[drop_mask] = float("nan")

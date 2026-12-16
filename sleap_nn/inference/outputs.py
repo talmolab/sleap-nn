@@ -394,10 +394,11 @@ class Outputs:
                 **kwargs,
             )
             if point_visible is not None:
-                vis_i = np.asarray(point_visible[i], dtype=bool) & np.isfinite(
-                    kpts[i, :, 0]
-                )
-                inst.points["visible"] = vis_i
+                vis_i = np.asarray(point_visible[i], dtype=bool)
+                # Skip a mask whose node count disagrees with the keypoints
+                # rather than failing the whole frame on a broadcast error.
+                if vis_i.shape == kpts[i].shape[:1]:
+                    inst.points["visible"] = vis_i & np.isfinite(kpts[i]).all(axis=-1)
             if probpose_metadata_mode in ("eoks", "all"):
                 meta: Dict[str, Any] = {}
                 if probpose_eoks is not None:
@@ -406,12 +407,14 @@ class Outputs:
                         meta["probpose_eoks"] = round(float(eoks_flat[0]), 5)
                 if probpose_metadata_mode == "all" and probpose is not None:
                     pp_i = np.asarray(probpose[i], dtype=np.float64)
-                    if pp_i.ndim == 2 and pp_i.shape[1] >= 3:
+                    if pp_i.ndim == 2 and pp_i.shape[0] == kpts.shape[1]:
                         for ch_idx, ch_name in (
                             (0, "probpose_in_crop"),
                             (1, "probpose_visible"),
                             (2, "probpose_oob"),
                         ):
+                            if ch_idx >= pp_i.shape[1]:
+                                continue
                             col = [
                                 round(float(v), 4) if np.isfinite(v) else None
                                 for v in pp_i[:, ch_idx]

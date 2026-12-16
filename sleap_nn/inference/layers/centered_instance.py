@@ -104,6 +104,9 @@ class CenteredInstanceLayer(InferenceLayer):
         pred_point_visible = None
         cfg = self.postprocess_config
         if pred_probpose is not None:
+            # Channel 1 (p_visible) is absent on single-channel heads; skip the
+            # visibility gating and the "visible" score mode there.
+            has_vis = pred_probpose.shape[-1] >= 2
             pp_thr = float(cfg.probpose_threshold or 0.0)
             if pp_thr > 0.0:
                 absent = pred_probpose[..., 0] < pp_thr
@@ -112,10 +115,10 @@ class CenteredInstanceLayer(InferenceLayer):
             vis_thr = cfg.probpose_vis_threshold
             if vis_thr is None and bool(cfg.probpose_drop_occluded):
                 vis_thr = 0.5
-            if vis_thr is not None:
+            if vis_thr is not None and has_vis:
                 pred_point_visible = (
                     pred_probpose[..., 1] >= float(vis_thr)
-                ) & torch.isfinite(peaks_BIN2[..., 0])
+                ) & torch.isfinite(peaks_BIN2).all(dim=-1)
                 if bool(cfg.probpose_drop_occluded):
                     occl = ~pred_point_visible
                     peaks_BIN2 = peaks_BIN2.masked_fill(
@@ -124,10 +127,10 @@ class CenteredInstanceLayer(InferenceLayer):
                     vals_BIN = vals_BIN.masked_fill(occl, float("nan"))
             score_mode = cfg.probpose_score_mode
             if score_mode != "peak":
-                finite_xy = torch.isfinite(peaks_BIN2[..., 0])
+                finite_xy = torch.isfinite(peaks_BIN2).all(dim=-1)
                 if score_mode == "in_crop":
                     scored = pred_probpose[..., 0]
-                elif score_mode == "visible":
+                elif score_mode == "visible" and has_vis:
                     scored = pred_probpose[..., 1]
                 elif score_mode == "peak_x_in_crop":
                     scored = vals_BIN * pred_probpose[..., 0]

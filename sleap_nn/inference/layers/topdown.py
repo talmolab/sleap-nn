@@ -596,7 +596,9 @@ class TopDownLayer:
         if stage2_out.pred_probpose is not None:
             # Experimental ProbPose probabilities, per instance slot.
             full_probpose = torch.full(
-                (B, max_inst, n_nodes, 3), float("nan"), device=device
+                (B, max_inst, n_nodes, stage2_out.pred_probpose.shape[-1]),
+                float("nan"),
+                device=device,
             )
             full_probpose[valid_idx[:, 0], valid_idx[:, 1]] = (
                 stage2_out.pred_probpose.squeeze(1).to(device)

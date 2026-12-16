@@ -943,6 +943,8 @@ class StreamingPartStage:
         device = outputs.pred_keypoints.device
         pk = part.pred_keypoints
         pv = part.pred_peak_values
+        part_vis = getattr(part, "pred_point_visible", None)
+        part_pp = getattr(part, "pred_probpose", None)
         n_part = self.n_part_nodes if self.n_part_nodes is not None else pk.shape[-2]
         if pk.shape[-2] != n_part:
             if pk.shape[1] and not torch.isnan(pk).all():
@@ -954,6 +956,7 @@ class StreamingPartStage:
             # node count (1 for an exported network); every part point is NaN.
             pk = torch.full((B, 0, n_part, 2), float("nan"))
             pv = torch.full((B, 0, n_part), float("nan"))
+            part_vis = part_pp = None
         # Part slot k comes from box k = pose slot k; pad or cut to the pose slots.
         full_k = torch.full((B, n_inst, n_part, 2), float("nan"), device=device)
         full_v = torch.full((B, n_inst, n_part), float("nan"), device=device)
@@ -965,11 +968,35 @@ class StreamingPartStage:
             vals = torch.full(
                 outputs.pred_keypoints.shape[:3], float("nan"), device=device
             )
+        extra: Dict[str, Any] = {}
+        # Per-node ProbPose fields must span the merged N_body + N_part nodes too.
+        if outputs.pred_point_visible is not None:
+            if part_vis is not None and tuple(part_vis.shape[2:]) == (n_part,):
+                full_vis = torch.zeros(
+                    (B, n_inst, n_part), dtype=torch.bool, device=device
+                )
+                full_vis[:, :m] = part_vis[:, :m].to(device=device, dtype=torch.bool)
+                full_vis &= torch.isfinite(full_k).all(dim=-1)
+            else:
+                full_vis = torch.isfinite(full_k).all(dim=-1)
+            extra["pred_point_visible"] = torch.cat(
+                [outputs.pred_point_visible.to(device), full_vis], dim=2
+            )
+        if outputs.pred_probpose is not None:
+            n_ch = outputs.pred_probpose.shape[-1]
+            full_pp = torch.full((B, n_inst, n_part, n_ch), float("nan"), device=device)
+            if part_pp is not None and tuple(part_pp.shape[2:]) == (n_part, n_ch):
+                full_pp[:, :m] = part_pp[:, :m].to(device=device, dtype=full_pp.dtype)
+            extra["pred_probpose"] = torch.cat(
+                [outputs.pred_probpose.to(device=device, dtype=full_pp.dtype), full_pp],
+                dim=2,
+            )
         return attrs.evolve(
             outputs,
             pred_keypoints=torch.cat([outputs.pred_keypoints, full_k], dim=2),
             pred_peak_values=torch.cat([vals.to(device), full_v], dim=2),
             pred_crop_keypoints=None,
+            **extra,
         )
 
 
