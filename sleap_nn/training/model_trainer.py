@@ -283,6 +283,47 @@ class ModelTrainer:
         )
         return model_trainer
 
+    @staticmethod
+    def _load_lazy(path: str) -> sio.Labels:
+        """Load a `.slp` without keeping its video readers open.
+
+        Loads with `open_videos=False` and sets `open_backend=True` on every video,
+        so readers open on first frame access instead of all at once (with many
+        video files, opening every reader up front can spawn a very large number of
+        decoder threads and memory maps). Videos whose shape is unknown are opened
+        once to read it and closed again.
+
+        Args:
+            path: Path to the `.slp` / `.pkg.slp` file.
+
+        Returns:
+            The loaded `sio.Labels`.
+        """
+        lb = sio.load_slp(path, open_videos=False)
+        for v in lb.videos:
+            # Embedded pkg.slp videos store backend_metadata["filename"] = "."
+            # when loaded with open_videos=False. Resolve "." to the source
+            # pkg.slp path so saving labels with restore_original_videos=False
+            # still points to the source file.
+            if (
+                isinstance(v.backend_metadata, dict)
+                and v.backend_metadata.get("filename") == "."
+                and v.filename
+            ):
+                v.backend_metadata["filename"] = v.filename
+            v.open_backend = True
+            if getattr(v, "shape", None) is None:
+                try:
+                    v.open()
+                    try:
+                        _ = v.shape
+                    finally:
+                        v.close()
+                except Exception:
+                    pass
+                v.open_backend = True
+        return lb
+
     def _initialize_from_config(
         self,
         train_labels: Optional[List[sio.Labels]] = None,
@@ -324,38 +365,16 @@ class ModelTrainer:
             self._set_seed()
 
         if train_labels is None and val_labels is None:
-            # Read labels lazily (open_videos=False, open_backend=True) so large
-            # multi-dataset pools with hundreds of MP4s don't eagerly spawn tens
-            # of thousands of FFmpeg decoder threads and exhaust vm.max_map_count.
-            def _load_lazy(path: str) -> sio.Labels:
-                lb = sio.load_slp(path, open_videos=False)
-                for v in lb.videos:
-                    # Embedded pkg.slp videos store backend_metadata["filename"] = "."
-                    # when loaded with open_videos=False. Resolve "." to the source
-                    # pkg.slp path so saving labels_gt.*.slp with
-                    # restore_original_videos=False still points to the source file.
-                    if (
-                        isinstance(v.backend_metadata, dict)
-                        and v.backend_metadata.get("filename") == "."
-                        and v.filename
-                    ):
-                        v.backend_metadata["filename"] = v.filename
-                    v.open_backend = True
-                    if getattr(v, "shape", None) is None:
-                        try:
-                            v.open()
-                            _ = v.shape
-                            v.close()
-                        except Exception:
-                            pass
-                        v.open_backend = True
-                return lb
-
+            # Read labels lazily (see `_load_lazy`).
             train_labels = [
-                _load_lazy(path) for path in self.config.data_config.train_labels_path
+                self._load_lazy(path)
+                for path in self.config.data_config.train_labels_path
             ]
             val_labels = (
-                [_load_lazy(path) for path in self.config.data_config.val_labels_path]
+                [
+                    self._load_lazy(path)
+                    for path in self.config.data_config.val_labels_path
+                ]
                 if self.config.data_config.val_labels_path is not None
                 else None
             )

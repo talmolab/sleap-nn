@@ -1856,8 +1856,43 @@ class WarpCenteredInstanceDataset(Dataset):
             # crops) are the same with and without a teacher crop.
             self._teacher_rng = np.random.default_rng(seed + (1,))
             self._pid = os.getpid()
-            self._open_video_lru = OrderedDict()
         return self._rng
+
+    def close_open_videos(self) -> None:
+        """Close the video readers this dataset opened and forget them.
+
+        The videos keep ``open_backend=True``, so the next frame read reopens
+        them. Called before pickling (spawned DataLoader workers) and when a
+        forked worker finds readers inherited from its parent.
+        """
+        lru = getattr(self, "_open_video_lru", None) or {}
+        for vid in lru.values():
+            try:
+                vid.close()
+            except Exception:
+                pass
+            try:
+                vid.open_backend = True
+            except Exception:
+                pass
+        self._open_video_lru = OrderedDict()
+        self._lru_pid = None
+
+    def __getstate__(self) -> Dict[str, Any]:
+        """Picklable state: no open video readers and no per-process RNGs.
+
+        Open readers (e.g. ``cv2.VideoCapture`` for MP4s) cannot be pickled, so
+        they are closed first (they reopen on the next read). The per-process
+        generators are rebuilt in each worker by :meth:`_rng_for_process`.
+        """
+        self.close_open_videos()
+        state = self.__dict__.copy()
+        state["_open_video_lru"] = OrderedDict()
+        state["_lru_pid"] = None
+        state["_rng"] = None
+        state["_teacher_rng"] = None
+        state["_pid"] = None
+        return state
 
     def _read(self, i: int) -> np.ndarray:
         t = self.table
@@ -1879,12 +1914,15 @@ class WarpCenteredInstanceDataset(Dataset):
             return img  # BGR or gray
         lf = self.labels_list[t.labels_idx[i]][int(t.lf_idx[i])]
         vid = lf.video
+        if self._max_open_videos > 0 and self._lru_pid != os.getpid():
+            # Readers inherited from the parent process (fork): close this
+            # process's copies (before reading through them) rather than leaking
+            # their file handles.
+            self.close_open_videos()
+            self._lru_pid = os.getpid()
         vid.open_backend = True
         img = lf.image
         if self._max_open_videos > 0:
-            if self._lru_pid != os.getpid():
-                self._open_video_lru = OrderedDict()
-                self._lru_pid = os.getpid()
             vid_key = id(vid)
             self._open_video_lru[vid_key] = vid
             self._open_video_lru.move_to_end(vid_key)
