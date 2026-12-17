@@ -1525,6 +1525,13 @@ class BaseDataset(Dataset):
         state.pop("_frame_lru_store", None)
         return state
 
+    def set_max_open_videos(self, max_open: int) -> None:
+        """Keep at most ``max_open`` videos open while streaming frames.
+
+        Set from ``data_config.max_open_videos`` by :func:`get_train_val_datasets`.
+        """
+        self.video_limit.max_open = int(max_open)
+
     def _read_video_frame(
         self, video: sio.Video, frame_idx: int, downscale: int = 1
     ) -> np.ndarray:
@@ -10344,6 +10351,14 @@ def get_train_val_datasets(
     for dataset in (train_dataset, val_dataset):
         if dataset is not None:
             dataset.supervise_occluded = node_weight_kwargs["supervise_occluded"]
+
+    max_open_videos = OmegaConf.select(
+        config, "data_config.max_open_videos", default=None
+    )
+    if max_open_videos is not None:
+        for dataset in (train_dataset, val_dataset):
+            if dataset is not None:
+                dataset.set_max_open_videos(max_open_videos)
 
     if cache_imgs == "disk" and use_existing_imgs:
         _validate_existing_disk_cache_complete(

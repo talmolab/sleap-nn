@@ -63,7 +63,7 @@ def close_video_reader(video: sio.Video) -> None:
 
 # Most videos a training dataset keeps open while it streams frames (no image
 # cache). Each open video file holds a decoder: tens of MB and a set of threads.
-# Change it on a dataset with `dataset.video_limit.max_open`.
+# `data_config.max_open_videos` changes it.
 MAX_OPEN_VIDEOS = 32
 
 
@@ -153,7 +153,8 @@ def read_video_frame(
             "dataset keeps open at once, so streaming frames will close and reopen "
             "videos, which is slow. Caching the images avoids it: set "
             "`data_config.data_pipeline_fw` to `torch_dataset_cache_img_memory` or "
-            "`torch_dataset_cache_img_disk`."
+            "`torch_dataset_cache_img_disk`. With memory to spare, you can raise "
+            "`data_config.max_open_videos` instead."
         )
     if downscale == 1:
         return video[frame_idx]

@@ -53,7 +53,7 @@ data_config:
 !!! tip "With caching, you can use `num_workers > 0`"
 
 !!! note "Projects with many videos"
-    While it streams frames, each data loader worker keeps at most 32 videos open per dataset (64 with `crop_pipeline: warp`); training and validation count separately. A project with more videos closes and reopens them as it reads, which is slow. The cache options read each video once, one at a time, and keep none open afterwards.
+    While it streams frames, each data loader worker keeps at most 32 videos open per dataset (64 with `crop_pipeline: warp`); training and validation count separately. A project with more videos closes and reopens them as it reads, which is slow. Set `max_open_videos` to change the limit; each open video can hold tens of MB, so raise it only with memory to spare. The cache options read each video once, one at a time, and keep none open afterwards.
 
 ---
 
@@ -266,6 +266,7 @@ data_config:
 | `delete_cache_imgs_after_training` | bool | `true` | Delete cached images after training completes |
 | `parallel_caching` | bool | `true` | Use parallel processing for caching (faster for large datasets) |
 | `cache_workers` | int | `0` | Number of workers for parallel caching (0 = auto: min(4, cpu_count)) |
+| `max_open_videos` | int | `null` | Most videos each data loader worker keeps open per dataset while it streams frames (`torch_dataset`). `null` = 32, or 64 with `crop_pipeline: warp`. Saved in `training_config.yaml` only when set. See [Data Pipeline](#data-pipeline) |
 | `use_augmentations_train` | bool | `true` | Apply augmentations during training |
 | `bbox_source` | str | `auto` | Ground-truth boxes for `bbox_*` models: `auto` (the file's user boxes if it has any, else the tight box of each user instance's visible points, else of each mask), `bboxes`, `instances` or `masks`. Ignored by other model types |
 | `bbox_padding` | float | `0.0` | Pixels added on every side of boxes derived from instances or masks (keypoints sit inside the outline; the config generator uses 5% of the median animal size for `bbox_detr`). Use the same value in a box-scaled centered-instance model |

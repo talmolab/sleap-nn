@@ -122,7 +122,7 @@ class TrainingJobConfig:
         return config_omegaconf
 
 
-#: Experimental keys left out of a saved config while they hold their default, as
+#: Newer keys left out of a saved config while they hold their default, as
 #: ``(parent path, key, default)``: a config that does not use them saves the same
 #: ``training_config.yaml`` / ``initial_config.yaml`` as before they existed, so
 #: releases without them can still read it.
@@ -132,6 +132,7 @@ UNSAVED_DEFAULT_KEYS = (
     ("data_config", "ignore_box_min_cover", 0.5),
     ("trainer_config.balanced_sampler", "frame_weight_key", None),
     ("data_config", "node_group_weights", None),
+    ("data_config", "max_open_videos", None),
     ("trainer_config.online_hard_keypoint_mining", "node_prefixes", None),
 )
 

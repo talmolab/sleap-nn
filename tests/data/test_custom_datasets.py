@@ -2169,6 +2169,76 @@ def test_streaming_keeps_few_videos_open(video_readers, many_videos_slp):
     assert video_readers.open == 0
 
 
+@pytest.mark.parametrize("max_open", [None, 3, 40])
+def test_max_open_videos_config(config, video_readers, many_videos_slp, max_open):
+    """`data_config.max_open_videos` sets how many videos each dataset keeps open."""
+    cfg = config.copy()
+    heads = cfg.model_config.head_configs
+    heads.single_instance = {
+        "confmaps": {"part_names": None, "sigma": 1.5, "output_stride": 2}
+    }
+    heads.centered_instance = None
+    if max_open is not None:  # Older configs do not have the key.
+        cfg.data_config.max_open_videos = max_open
+    train, val = custom_datasets.get_train_val_datasets(
+        [sio.load_slp(str(many_videos_slp))],
+        [sio.load_slp(str(many_videos_slp))],
+        cfg,
+    )
+    expected = custom_datasets.MAX_OPEN_VIDEOS if max_open is None else max_open
+    for dataset in (train, val):
+        assert dataset.video_limit.max_open == expected
+        n_videos = len(dataset.labels_list[0].videos)
+        before = video_readers.open
+        for i in range(len(dataset)):
+            dataset[i]
+        assert video_readers.open - before <= min(expected, n_videos)
+        assert (dataset.video_limit.n_closed > 0) == (expected < n_videos)
+        dataset.video_limit.close()
+
+
+def test_max_open_videos_config_warp(config, minimal_instance):
+    """The warp pipeline has its own default, and the same setting."""
+    cfg = config.copy()
+    cfg.data_config.preprocessing.crop_mode = "bbox"
+    cfg.data_config.preprocessing.crop_pipeline = "warp"
+    cfg.model_config.head_configs.centered_instance.confmaps.anchor_part = None
+    for max_open, expected in [(None, 64), (3, 3)]:
+        cfg.data_config.max_open_videos = max_open
+        datasets = custom_datasets.get_train_val_datasets(
+            [sio.load_slp(str(minimal_instance))],
+            [sio.load_slp(str(minimal_instance))],
+            cfg,
+        )
+        assert [d._max_open_videos for d in datasets] == [expected, expected]
+
+
+def test_max_open_videos_is_validated_and_saved_only_when_set(config):
+    """Below 1 is an error; releases without the key read a config not using it."""
+    from sleap_nn.config.data_config import DataConfig
+    from sleap_nn.config.training_job_config import (
+        config_without_unused_keys,
+        verify_training_cfg,
+    )
+
+    assert DataConfig().max_open_videos is None
+    cfg = verify_training_cfg(config)
+    assert cfg.data_config.max_open_videos is None
+    assert "max_open_videos" not in config_without_unused_keys(cfg).data_config
+
+    cfg = config.copy()
+    cfg.data_config.max_open_videos = 100
+    cfg = verify_training_cfg(cfg)
+    assert config_without_unused_keys(cfg).data_config.max_open_videos == 100
+
+    with pytest.raises(ValueError):
+        DataConfig(max_open_videos=0)
+    cfg = config.copy()
+    cfg.data_config.max_open_videos = 0
+    with pytest.raises(ValueError):
+        verify_training_cfg(cfg)
+
+
 def test_streaming_under_the_cap_closes_nothing(video_readers, many_videos_slp):
     """With no more videos than the cap, every video is opened once and kept open."""
     labels = sio.load_slp(str(many_videos_slp))

@@ -1897,6 +1897,14 @@ class WarpCenteredInstanceDataset(Dataset):
             self._pid = os.getpid()
         return self._rng
 
+    def set_max_open_videos(self, max_open: int) -> None:
+        """Keep at most ``max_open`` videos open in each process.
+
+        Set from ``data_config.max_open_videos`` by
+        :func:`~sleap_nn.data.custom_datasets.get_train_val_datasets`.
+        """
+        self._max_open_videos = int(max_open)
+
     def close_open_videos(self) -> None:
         """Close the video readers this dataset opened and forget them.
 
@@ -1994,7 +2002,9 @@ class WarpCenteredInstanceDataset(Dataset):
                         "process keeps open, so video readers are closed and "
                         "reopened as samples are read, which slows data loading. "
                         "Frames stored as image files are read directly with no "
-                        "open reader (e.g. export the labeled frames as images)."
+                        "open reader (e.g. export the labeled frames as images). "
+                        "With memory to spare, you can raise "
+                        "`data_config.max_open_videos` instead."
                     )
                 try:
                     old_v.close()
