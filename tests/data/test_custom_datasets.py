@@ -1708,6 +1708,113 @@ def test_infinite_dataloader_new_order_every_epoch(num_workers):
         assert order == list(reference), f"epoch {epoch}"
 
 
+class _EpochBatchSampler:
+    """Batch sampler with its own ``set_epoch``: batches of 4, permuted by epoch."""
+
+    def __init__(self):
+        self.epoch = 0
+        self.epochs_seen = []
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+        self.epochs_seen.append(epoch)
+
+    def __len__(self):
+        return 4
+
+    def __iter__(self):
+        order = torch.randperm(16, generator=torch.Generator().manual_seed(self.epoch))
+        return iter(order.view(4, 4).tolist())
+
+
+def test_infinite_dataloader_advances_epoch_each_pass():
+    """Pass k uses the starting epoch + k without set_epoch from outside."""
+    dataset = _IndexDataset()
+    sampler = torch.utils.data.DistributedSampler(dataset, num_replicas=1, rank=0)
+    sampler.set_epoch(3)
+    dl = InfiniteDataLoader(dataset=dataset, sampler=sampler, batch_size=4)
+    assert dl.iterator is None
+    assert isinstance(dl.batch_sampler.sampler, torch.utils.data.BatchSampler)
+    assert dl.batch_sampler.sampler.sampler is sampler
+    assert len(dl) == 4
+
+    it = iter(dl)
+    assert iter(dl) is it is dl.iterator
+    reference = torch.utils.data.DistributedSampler(dataset, num_replicas=1, rank=0)
+    for epoch in (3, 4, 5):
+        order = torch.cat([next(it) for _ in range(4)]).tolist()
+        reference.set_epoch(epoch)
+        assert order == list(reference), f"epoch {epoch}"
+
+
+def test_infinite_dataloader_with_batch_sampler_and_reset():
+    """A ``batch_sampler=`` caller is wrapped too; reset() starts over."""
+    batch_sampler = _EpochBatchSampler()
+    batch_sampler.set_epoch(7)
+    dl = InfiniteDataLoader(
+        dataset=_IndexDataset(), batch_sampler=batch_sampler, len_dataloader=2
+    )
+    assert dl.batch_sampler.sampler is batch_sampler
+    assert len(dl) == 2
+    it = iter(dl)
+    batches = [next(it).tolist() for _ in range(8)]
+    assert batch_sampler.epochs_seen == [7, 7, 8]
+    expected = [
+        torch.randperm(16, generator=torch.Generator().manual_seed(e)).view(4, 4)
+        for e in (7, 8)
+    ]
+    assert batches == torch.cat(expected).tolist()
+
+    dl.reset()
+    assert dl.iterator is None
+    fresh = iter(dl)
+    assert fresh is not it
+    # The new iterator starts from the sampler's current epoch (8).
+    assert next(fresh).tolist() == expected[1][0].tolist()
+
+
+def test_infinite_dataloader_cleanup():
+    """Deleting or resetting the loader shuts its iterator's workers down.
+
+    A stub stands in for the multi-worker iterator: real worker processes cost
+    seconds to spawn on Windows/macOS.
+    """
+    import gc
+
+    class _StubIterator:
+        def __init__(self):
+            self.shutdowns = 0
+
+        def _shutdown_workers(self):
+            self.shutdowns += 1
+
+    unraisable = []
+    old_hook = sys.unraisablehook
+    sys.unraisablehook = unraisable.append
+    try:
+        dl = InfiniteDataLoader(dataset=_IndexDataset(), batch_size=4)
+        stub = dl.iterator = _StubIterator()
+        dl.reset()
+        assert stub.shutdowns == 1 and dl.iterator is None
+
+        stub = dl.iterator = _StubIterator()
+        del dl
+        gc.collect()
+        assert stub.shutdowns == 1
+
+        # Never iterated, and construction failures.
+        dl = InfiniteDataLoader(dataset=_IndexDataset(), batch_size=4)
+        del dl
+        with pytest.raises(ValueError):
+            InfiniteDataLoader(dataset=_IndexDataset(), batch_size=None)
+        with pytest.raises(TypeError):
+            InfiniteDataLoader(dataset=_IndexDataset(), not_an_argument=1)
+        gc.collect()
+    finally:
+        sys.unraisablehook = old_hook
+    assert unraisable == []
+
+
 def test_uint8_pipeline_bottomup(minimal_instance):
     """Test that BottomUpDataset returns uint8 images for GPU normalization."""
     confmap_head = DictConfig({"sigma": 1.5, "output_stride": 2})
