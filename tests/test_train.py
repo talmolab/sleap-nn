@@ -606,7 +606,7 @@ def test_train_method(minimal_instance, tmp_path: str):
         assert (Path(tmp_path) / "test_swint").joinpath("labels_pr.val.0.slp").exists()
         assert (Path(tmp_path) / "test_swint").joinpath("labels_pr.test.0.slp").exists()
 
-    # test for multiple slp files (use unet on MPS for speed)
+    # test for multiple slp files
     train(
         train_labels_path=[minimal_instance, minimal_instance, minimal_instance],
         val_labels_path=[minimal_instance, minimal_instance, minimal_instance],
@@ -614,7 +614,7 @@ def test_train_method(minimal_instance, tmp_path: str):
         max_epochs=1,
         trainer_accelerator="cpu" if torch.mps.is_available() else "auto",
         trainer_num_devices=1,
-        backbone_config="unet" if torch.mps.is_available() else "swint",
+        backbone_config="unet",
         head_configs="centered_instance",
         save_ckpt=True,
         ckpt_dir=Path(tmp_path).as_posix(),
@@ -792,7 +792,6 @@ def test_train_method(minimal_instance, tmp_path: str):
         run_name="test_custom_backbone",
         min_train_steps_per_epoch=1,
         data_pipeline_fw="torch_dataset_cache_img_disk",
-        num_workers=2,
     )
     config = OmegaConf.load(f"{tmp_path}/test_custom_backbone/training_config.yaml")
     assert config.model_config.backbone_config.unet.max_stride == 8
@@ -870,7 +869,6 @@ def test_train_method(minimal_instance, tmp_path: str):
         lr_scheduler="reduce_lr_on_plateau",
         min_train_steps_per_epoch=1,
         data_pipeline_fw="torch_dataset_cache_img_disk",
-        num_workers=2,
     )
     config = OmegaConf.load(f"{tmp_path}/test_bottomup/training_config.yaml")
     assert config.model_config.head_configs.bottomup is not None
