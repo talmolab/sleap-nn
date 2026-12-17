@@ -438,6 +438,36 @@ otherwise.
   with "Unable to fit Labels metadata within HDF5's 64000-byte attribute limit". Such
   predictions are now saved in format 3.0, with a warning; `--slp_version v2` is
   refused for them with a message that says to save as format 3.0.
+- **ProbPose heads (experimental) are trained on different targets from 0.4.0a6.** The
+  second channel is now "visible and inside the crop"; it was "has a location, inside
+  or outside the crop". Points without coordinates train only that channel, where
+  0.4.0a5 trained all three of them to 0. In files older than SLP format 3.0, that is
+  every point without a location. Who: anyone who trains a model with `probpose_head:
+  true`, which does not reproduce 0.4.0a5. Two effects on prediction:
+  `--probpose_threshold` removes fewer absent points with a model trained by 0.4.0a6,
+  so use `--probpose_vis_threshold` or `--probpose_drop_occluded` for those; and those
+  two options do not measure visibility with a model trained by 0.4.0a5 or older.
+  Avoid distilling from a ProbPose teacher trained by an older version. No switch. See
+  [ProbPose head](topdown-pose-options.md#probpose-head).
+- **New ProbPose and left/right options at prediction in 0.4.0a6.** They are off by
+  default, and predictions without them do not change. Who: anyone who turns them on.
+  `--probpose_vis_threshold` and `--probpose_save_metadata` make a default save write
+  SLP format 3.0, which SLEAP 1.x and sleap-io older than 0.10 cannot open.
+  `--chirality_sign_enforce` needs the side the camera is on: `positive` for a camera
+  below the animal, `negative` for one above.
+- **Fewer videos are kept open from 0.4.0a6.** Predicting on a `.slp` reads one video
+  after the other with at most 8 open, where 0.4.0a5 kept every video open and could
+  run out of memory on projects with hundreds of videos. Training no longer opens
+  every video at the start, only when it first reads a frame from it. Predictions and
+  their order do not change. The video shape and frame rate saved with predictions are
+  now those recorded in the input `.slp`. Who: training with `crop_pipeline: warp` on
+  more than 64 videos, which closes and reopens videos as it reads and can be slower.
+- **`balanced_sampler.frame_weight_key` works with `crop_pipeline: warp` from
+  0.4.0a6**, and is no longer ignored when `data_config.split` is set. Who: configs
+  that set both, whose sampling changes.
+- **Configs that use two new options do not work in 0.4.0a5:**
+  `data_config.supervise_occluded_exclude_nodes` and
+  `data_config.preprocessing.probpose_vis_ignore_files`. They are saved only when set.
 
 ## Configs saved by other builds
 
