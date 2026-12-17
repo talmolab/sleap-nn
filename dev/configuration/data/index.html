@@ -10492,7 +10492,7 @@
 </tr>
 <tr>
 <td><code>supervise_occluded_exclude_nodes</code></td>
-<td><strong>Experimental.</strong> <code>centered_instance</code> with <code>preprocessing.crop_pipeline: warp</code> only: list of node name patterns (<code>fnmatch</code> wildcards, e.g. <code>["*paw*"]</code>) whose occluded points get zero localization loss even with <code>supervise_occluded: true</code>; a ProbPose head still trains on them. Saved only when set</td>
+<td><strong>Experimental.</strong> <code>centered_instance</code> with <code>preprocessing.crop_pipeline: warp</code> only: list of node name patterns (<code>fnmatch</code> wildcards, e.g. <code>["*paw*"]</code>) whose occluded points get zero localization loss even with <code>supervise_occluded: true</code>; a ProbPose head still trains on them, and they still count for the crop box and <code>instance_filter</code>. Needs <code>node_loss_mask: true</code>; a pattern that matches no node is warned about. Saved only when set</td>
 <td><code>null</code></td>
 </tr>
 <tr>
@@ -10946,6 +10946,10 @@ rotation, scale and translation together with one probability, use
 </tr>
 </tbody>
 </table>
+<p>The split frames keep their metadata (e.g. <code>balanced_sampler.frame_weight_key</code>
+weights), their boxes and centroids (those linked to an instance go with it), and
+their file's identity, so options that name files (<code>file_scales</code>,
+<code>chirality_no_swap_files</code>, <code>probpose_vis_ignore_files</code>) still match them.</p>
 <h3 id="preprocessingconfig">PreprocessingConfig<a class="headerlink" href="#preprocessingconfig" title="Permanent link">&para;</a></h3>
 <table>
 <thead>

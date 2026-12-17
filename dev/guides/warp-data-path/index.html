@@ -10708,7 +10708,10 @@ loader rate with <code>scripts/ddp_loader_throughput.py</code> (see <a href="../
 <li><code>crop_size</code> must be set or auto-sized, and divisible by the backbone's <code>max_stride</code>.</li>
 <li>Boxes come from linked user boxes or keypoints; <code>bbox_source: masks</code> raises.</li>
 <li><code>data_pipeline_fw</code> caching does not apply: the warp path reads image files itself
-  (frames of non-image videos, e.g. <code>.pkg.slp</code> or <code>.mp4</code>, are read through the labels).</li>
+  (frames of non-image videos, e.g. <code>.pkg.slp</code> or <code>.mp4</code>, are read through the labels).
+  Each data-loading process keeps up to 64 video readers open; with frames from more
+  videos, readers are closed and reopened as samples are read (warned once), which
+  slows loading. Frames stored as image files need no open reader.</li>
 </ul>
 
 

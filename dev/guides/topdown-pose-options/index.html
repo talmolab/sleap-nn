@@ -10537,6 +10537,19 @@ returns <code>NaN</code> for such points unless called with <code>invisible_as_n
 options on a model with no ProbPose output log a warning and do nothing.</p>
 <p><code>cosine_head: true</code> replaces the confidence-map head's output convolution with a
 cosine-similarity one (<code>cosine_scale</code>).</p>
+<p>Two training options adjust what the ProbPose head and the confidence maps
+learn from occluded points. <code>data_config.preprocessing.probpose_vis_ignore_files</code> lists
+training or validation files (matched as <code>file_scales</code> keys are) whose visibility
+flags are not meaningful, for example 3D reprojections: their <code>visible</code> target
+gets no loss, while in-crop and out-of-crop stay trained. Each entry must match
+exactly one file. <code>data_config.supervise_occluded_exclude_nodes</code> lists node name
+patterns (<code>fnmatch</code> wildcards such as <code>"*paw*"</code>, matched against the whole name)
+whose occluded points with estimated coordinates get no confidence-map loss, for
+nodes whose estimates are unreliable; the ProbPose head still trains on them, and
+they still count for the crop box and <code>instance_filter</code>. It needs
+<code>node_loss_mask: true</code>, and a pattern that matches no node is warned about. Both
+are experimental, need <code>crop_pipeline: warp</code>, and are saved to
+<code>training_config.yaml</code> only when set.</p>
 <h2 id="imcorr-sub-pixel-refinement-head">ImCorr sub-pixel refinement head<a class="headerlink" href="#imcorr-sub-pixel-refinement-head" title="Permanent link">&para;</a></h2>
 <p><code>head_configs.centered_instance.confmaps.imcorr_head: true</code> adds
 <code>ImCorrRefinementHead</code> (<code>model.imcorr_head</code>), a local sub-pixel coordinate
