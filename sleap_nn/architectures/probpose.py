@@ -814,12 +814,8 @@ def enforce_chirality_sign_torch(
     probpose: Optional[torch.Tensor] = None,
     point_visible: Optional[torch.Tensor] = None,
     sin_min: float = 0.05,
-) -> Tuple[
-    torch.Tensor,
-    Optional[torch.Tensor],
-    Optional[torch.Tensor],
-    Optional[torch.Tensor],
-]:
+    return_swapped: bool = False,
+) -> tuple:
     """Post-hoc 2D chirality sign enforcement on raw anatomical L/R predictions.
 
     Computes mean signed sine ``sin((p_ant - p_post) x (p_L - p_R))`` across
@@ -832,17 +828,49 @@ def enforce_chirality_sign_torch(
     index is out of range, ``flip_idx`` does not have one entry per node, or the
     batch is empty. Instances whose axis is non-finite or shorter than 1 px, or
     whose ``|mean sin|`` does not exceed ``sin_min``, are left unchanged.
+
+    Returns ``(peaks, vals, probpose, point_visible)``; with
+    ``return_swapped=True`` a fifth element, the ``(B, I)`` bool mask of
+    swapped instances (``None`` when nothing was swapped).
     """
+    out = _enforce_chirality_sign_torch(
+        peaks,
+        anterior_idx,
+        posterior_idx,
+        bilateral_pairs,
+        flip_idx,
+        target_sign,
+        vals,
+        probpose,
+        point_visible,
+        sin_min,
+    )
+    return out if return_swapped else out[:4]
+
+
+def _enforce_chirality_sign_torch(
+    peaks,
+    anterior_idx,
+    posterior_idx,
+    bilateral_pairs,
+    flip_idx,
+    target_sign,
+    vals,
+    probpose,
+    point_visible,
+    sin_min,
+):
+    """:func:`enforce_chirality_sign_torch`, also returning the swap mask."""
     if target_sign not in ("positive", "negative") or not bilateral_pairs:
-        return peaks, vals, probpose, point_visible
+        return peaks, vals, probpose, point_visible, None
     B, I, N, _ = peaks.shape
     if not (0 <= anterior_idx < N and 0 <= posterior_idx < N):
-        return peaks, vals, probpose, point_visible
+        return peaks, vals, probpose, point_visible, None
     if flip_idx is None or B * I == 0:
-        return peaks, vals, probpose, point_visible
+        return peaks, vals, probpose, point_visible, None
     flip_idx = torch.as_tensor(flip_idx)
     if flip_idx.numel() != N:
-        return peaks, vals, probpose, point_visible
+        return peaks, vals, probpose, point_visible, None
 
     pts = peaks.reshape(B * I, N, 2).float()
     fin = torch.isfinite(pts).all(dim=-1)
@@ -872,7 +900,7 @@ def enforce_chirality_sign_torch(
     else:
         need_swap = (sin_cnt > 0.5) & (mean_sin > float(sin_min))
     if not bool(need_swap.any()):
-        return peaks, vals, probpose, point_visible
+        return peaks, vals, probpose, point_visible, None
 
     f_idx = flip_idx.to(device=peaks.device, dtype=torch.long)
     sw = need_swap.view(B, I)
@@ -887,4 +915,4 @@ def enforce_chirality_sign_torch(
         point_visible = torch.where(
             sw[:, :, None], point_visible.index_select(2, f_idx), point_visible
         )
-    return peaks, vals, probpose, point_visible
+    return peaks, vals, probpose, point_visible, sw

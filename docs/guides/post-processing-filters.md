@@ -129,9 +129,23 @@ exceeds `--pose_nms_box_iou`, or if its box IoU is at least `pose_nms_min_box_io
 The finer knobs are configurable on `PostprocessConfig` in Python.
 
 For `centered_instance` models trained with a ProbPose head,
-`--probpose_threshold` / `--probpose-threshold` (default `0.0`, disabled)
-additionally drops keypoints whose predicted in-crop probability falls below the
-threshold (see [ProbPose head](topdown-pose-options.md#probpose-head)).
+`--probpose_threshold` / `--probpose-threshold` additionally drops keypoints
+whose predicted in-crop probability falls below the threshold (off by default;
+`0.5` when `--probpose_vis_threshold` or `--probpose_drop_occluded` is set; `0`
+turns it off). `--probpose_vis_threshold` marks points below a visibility
+probability as occluded (`visible=False`, coordinates kept),
+`--probpose_drop_occluded` drops them instead, `--probpose_score_mode` picks
+the point-score source (point scores only), and `--probpose_save_metadata`
+writes the probabilities to instance metadata (`all` is experimental). Occluded
+points with coordinates and saved metadata make a default save write SLP format
+3.0. These apply to the main model only, not to a `--part_model` stage (see
+[ProbPose head](topdown-pose-options.md#probpose-head)).
+
+`--chirality_sign_enforce {none,positive,negative}` swaps an instance's
+left/right keypoints when their 2D handedness contradicts the camera side
+(`positive` = camera below the animal, ventral view; `negative` = camera above,
+dorsal view); see [Post-hoc chirality sign
+enforcement](topdown-pose-options.md#post-hoc-chirality-sign-enforcement).
 
 ## Combining Filters
 

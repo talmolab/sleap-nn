@@ -363,6 +363,7 @@ def test_load_export_chirality_cfg_and_attach(tmp_path):
     _attach_chirality_geometry_from_skeleton(
         layer, skel, cm_cfg=cm_cfg, channel_names=ch_names
     )
+    layer.ensure_chirality_geometry()  # deferred until enforcement is on
     assert layer.chirality_anterior_idx == 3
     assert layer.chirality_posterior_idx == 0
     assert layer.chirality_bilateral_pairs == [(1, 2)]
@@ -388,6 +389,7 @@ def test_load_export_chirality_cfg_and_attach(tmp_path):
     _attach_chirality_geometry_from_skeleton(
         layer_f, skel_f, cm_cfg=cm_f, channel_names=names_f
     )
+    layer_f.ensure_chirality_geometry()
     assert layer_f.chirality_anterior_idx == 3
     assert layer_f.chirality_posterior_idx == 0
     assert layer_f.chirality_bilateral_pairs == [(1, 2)]
@@ -754,3 +756,104 @@ def test_chirality_sign_enforce_lockstep_with_drop_occluded():
         [0.98, 0.91, 0.92, 0.86, 0.15, 0.96],
         atol=1e-3,
     )
+
+
+def test_sign_enforce_off_never_resolves_geometry():
+    """Building a layer with "none" ignores an ambiguous skeleton; turning it on fails clearly."""
+    from sleap_nn.inference.predictor import (
+        _build_centered_instance_layer,
+        _check_pose_only_options,
+    )
+
+    # Node "a" has two symmetry partners: flip_idx_from_symmetries refuses it.
+    skel = sio.Skeleton(nodes=["a", "b", "c", "d"], symmetries=[("a", "b"), ("a", "c")])
+    assets = SimpleNamespace(skeletons=[skel], confmap_config=None)
+    instance_model = SimpleNamespace(
+        torch_model=torch.nn.Identity(),
+        output_stride=2,
+        max_stride=16,
+        input_scale=1.0,
+        flip_test=False,
+        flip_idx=None,
+        peak_threshold=0.2,
+        refinement="integral",
+        integral_patch_size=5,
+        return_confmaps=False,
+    )
+    layer = _build_centered_instance_layer(instance_model, "cpu", assets=assets)
+    assert layer.flip_idx is None and layer.chirality_flip_idx is None
+    _check_pose_only_options(layer)  # "none": nothing resolved, nothing raised
+
+    # A later override turning enforcement on resolves it and fails clearly.
+    with pytest.raises(ValueError, match="chirality_bilateral_pairs"):
+        _check_pose_only_options(layer, chirality_sign_enforce="negative")
+
+
+def test_sign_enforce_swaps_with_configured_pairs():
+    """Configured pairs, not the skeleton symmetries, define the swap."""
+    names = ["nose", "left_ear", "right_ear", "tail_base", "lp", "rp"]
+    # The symmetries cover another pair and give "lp" two partners.
+    skel = sio.Skeleton(nodes=names, symmetries=[("lp", "rp"), ("lp", "nose")])
+    cm_cfg = OmegaConf.create(
+        {"chirality_bilateral_pairs": [["left_ear", "right_ear"]]}
+    )
+    flip_idx, ant, post, pairs = _resolve_chirality_geometry_from_skeleton(
+        skel, names, cm_cfg=cm_cfg
+    )
+    assert flip_idx.tolist() == [0, 2, 1, 3, 4, 5]
+    assert (ant, post, pairs) == (0, 3, [(1, 2)])
+
+    peaks = torch.tensor(
+        [[[[32.0, 8.0], [44.0, 20.0], [20.0, 20.0], [32.0, 52.0], [40, 30], [24, 30]]]]
+    )
+    out, *_ = enforce_chirality_sign_torch(
+        peaks, ant, post, pairs, flip_idx, "negative"
+    )
+    assert out[0, 0, 1:3].tolist() == [[20.0, 20.0], [44.0, 20.0]]
+    assert torch.equal(out[0, 0, 4:6], peaks[0, 0, 4:6])
+
+
+def test_sign_enforce_swaps_returned_confmaps():
+    """Returned confmaps get the same rows swapped as the keypoints."""
+    pts = torch.tensor([[32.0, 8.0], [44.0, 20.0], [20.0, 20.0], [32.0, 52.0]])
+    skel = sio.Skeleton(
+        nodes=["nose", "left_ear", "right_ear", "tail_base"],
+        symmetries=[("left_ear", "right_ear")],
+    )
+    layer = CenteredInstanceLayer(
+        backend=_MockProbPoseBackend(
+            refined_peaks=False, probs=torch.full((4, 3), 0.9), pts=pts
+        ),
+        output_stride=4,
+        preprocess_config=PreprocessConfig(scale=1.0),
+        postprocess_config=PostprocessConfig(
+            peak_threshold=0.0,
+            refinement="none",
+            chirality_sign_enforce="negative",
+            return_confmaps=True,
+        ),
+    )
+    _attach_chirality_geometry_from_skeleton(layer, skel)
+    out = layer.predict(torch.zeros((1, 3, 64, 64), dtype=torch.uint8))
+    assert out.pred_keypoints[0, 0, 1].tolist() == [20.0, 20.0]  # swapped
+    cm = out.pred_confmaps[0]
+    for node in range(4):
+        i = int(cm[node].flatten().argmax())
+        xy = [(i % cm.shape[-1]) * 4.0, (i // cm.shape[-1]) * 4.0]
+        assert xy == out.pred_keypoints[0, 0, node].tolist()
+
+
+def test_sign_enforce_warns_without_supporting_layer():
+    """Sign enforcement on a model with no centered-instance layer warns."""
+    from sleap_nn.inference.layers.single_instance import SingleInstanceLayer
+    from sleap_nn.inference.predictor import _check_pose_only_options
+
+    layer = SingleInstanceLayer(backend=_MockBackend(), output_stride=1)
+    messages = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+    try:
+        _check_pose_only_options(layer, chirality_sign_enforce="positive")
+        _check_pose_only_options(layer, chirality_sign_enforce="none")
+    finally:
+        logger.remove(sink)
+    assert len([m for m in messages if "no layer of this model" in m]) == 1

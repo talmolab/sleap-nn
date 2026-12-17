@@ -4686,8 +4686,9 @@ def _common_inference_options(f):
             type=float,
             default=None,
             help="Minimum ProbPose in-crop probability to retain predicted "
-            "keypoints (centered_instance models with ProbPose head). Default: "
-            "0.0 (disabled).",
+            "keypoints (centered_instance models with ProbPose head); lower ones "
+            "become NaN. 0 turns it off. Default: off, or 0.5 when "
+            "--probpose_vis_threshold or --probpose_drop_occluded is set.",
         ),
         click.option(
             "--probpose_vis_threshold",
@@ -4697,7 +4698,10 @@ def _common_inference_options(f):
             default=None,
             help="ProbPose visibility threshold in [0, 1] used to populate "
             "per-point PredictedInstance.points['visible'] (True=visible, "
-            "False=occluded while retaining finite xy). Default: off (None).",
+            "False=occluded while retaining finite xy). Absent / out-of-crop "
+            "points (p_in_crop < 0.5 unless --probpose_threshold is given) "
+            "become NaN. Models trained with sleap-nn 0.4.0a5 or earlier "
+            "predict 'labelled', not 'visible', on this channel. Default: off.",
         ),
         click.option(
             "--probpose_drop_occluded",
@@ -4731,7 +4735,8 @@ def _common_inference_options(f):
             default=None,
             help="Persist ProbPose outputs in PredictedInstance.metadata: "
             "'none' (default), 'eoks' (instance E[OKS] scalar), or 'all' "
-            "(E[OKS] plus per-point in_crop/visible/oob probabilities).",
+            "(E[OKS] plus per-point in_crop/visible/oob probabilities; "
+            "experimental: its JSON layout will move to per-point columns).",
         ),
         click.option(
             "--chirality_view",
@@ -4749,9 +4754,12 @@ def _common_inference_options(f):
             type=click.Choice(["none", "positive", "negative"], case_sensitive=False),
             default=None,
             help="Optional post-hoc 2D handedness sign guard on bilateral "
-            "keypoints: 'none' (default), 'positive' (bottom/ventral camera), "
-            "or 'negative' (top/dorsal camera). Swaps L/R channels only when "
-            "an instance's observed 2D cross-product sign contradicts the target.",
+            "keypoints: 'none' (default), 'positive' (camera below the animal, "
+            "ventral view), or 'negative' (camera above, dorsal view). Swaps L/R "
+            "channels only when an instance's observed 2D cross-product sign "
+            "contradicts the target. Pairs: the head config's "
+            "chirality_bilateral_pairs ([left, right]) when set, else the "
+            "skeleton symmetries.",
         ),
         click.option(
             "--pose_nms_oks_threshold",
@@ -5193,7 +5201,9 @@ def _common_inference_options(f):
                 "A part model (centered-instance crop model) run after the pose "
                 "model on square crops built from each predicted instance's "
                 "keypoints by --part_crop_rule; its points are appended to that "
-                "instance. Default: no part stage. See the docs page 'Part stage'."
+                "instance. The --probpose_* and --chirality_sign_enforce options "
+                "apply to the main model only. Default: no part stage. See the "
+                "docs page 'Part stage'."
             ),
         ),
         click.option(
