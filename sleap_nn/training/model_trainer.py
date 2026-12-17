@@ -49,7 +49,7 @@ from sleap_nn.data.instance_centroids import (
     centroid_method_from_config,
     degrade_anchor_if_unresolved,
 )
-from sleap_nn.data.providers import get_max_height_width
+from sleap_nn.data.providers import get_max_height_width, video_shape
 from sleap_nn.data.node_weights import carry_labeled_nodes
 from sleap_nn.data.providers import clear_legacy_hidden_points
 from sleap_nn.data import skeleton_pool
@@ -1928,7 +1928,7 @@ class ModelTrainer:
             rep_w = self.config.data_config.preprocessing.max_width
             if rep_h is None or rep_w is None:
                 # Fall back to the first labeled frame's native size.
-                shape = getattr(self.train_labels[0].videos[0], "shape", None)
+                shape = video_shape(self.train_labels[0].videos[0])
                 if shape is not None and len(shape) >= 3:
                     rep_h, rep_w = int(shape[1]), int(shape[2])
                 else:

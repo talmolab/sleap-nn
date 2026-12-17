@@ -1227,6 +1227,7 @@ class DataConfig:
         delete_cache_imgs_after_training: (bool) If `False`, the images (torch_dataset_cache_img_disk) are retained after training. Else, the files are deleted. *Default*: `True`.
         parallel_caching: (bool) If `True`, use parallel processing to cache images (significantly faster for large datasets). *Default*: `True`.
         cache_workers: (int) Number of worker threads for parallel caching. If 0, uses min(4, cpu_count). *Default*: `0`.
+        max_open_videos: (int) Most videos each data loader worker keeps open per dataset (training and validation count separately) while it streams frames (`data_pipeline_fw: torch_dataset`). Beyond it, the least recently read video is closed and reopens when it is read again, which is slow. Raise it for projects with more videos when there is memory to spare: each open video can hold tens of MB. Must be >= 1. `None` uses 32, or 64 with `preprocessing.crop_pipeline: warp`. *Default*: `None`.
         preprocessing: Configuration options related to data preprocessing.
         use_augmentations_train: (bool) True if the data augmentation should be applied to the training data, else False. *Default*: `True`.
         augmentation_config: Configurations related to augmentation. (only if `use_augmentations_train` is `True`)
@@ -1366,6 +1367,9 @@ class DataConfig:
     delete_cache_imgs_after_training: bool = True
     parallel_caching: bool = True
     cache_workers: int = 0
+    max_open_videos: Optional[int] = field(
+        default=None, validator=validators.optional(validators.ge(1))
+    )
     preprocessing: PreprocessingConfig = field(factory=PreprocessingConfig)
     use_augmentations_train: bool = True
     augmentation_config: Optional[AugmentationConfig] = field(

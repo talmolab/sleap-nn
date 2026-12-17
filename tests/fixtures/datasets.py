@@ -221,3 +221,71 @@ def config(sleap_nn_data_dir):
         }
     )
     return init_config
+
+
+#: Videos in the `many_videos_slp` project.
+MANY_VIDEOS = 12
+
+
+@pytest.fixture
+def video_readers(monkeypatch):
+    """Count the video readers sleap-io opens, has open, and had open at most.
+
+    Uses the counter of `tests/inference/test_labels_provider_readers.py`, with the
+    OpenCV video plugin: a reader counts as open until it is closed.
+    """
+    from sleap_io.io import video_reading
+
+    from tests.inference.test_labels_provider_readers import _ReaderCount
+
+    monkeypatch.setattr(video_reading, "_default_video_plugin", "opencv")
+    count = _ReaderCount()
+    open_cv2 = video_reading.cv2.VideoCapture
+    open_imageio = video_reading.MediaVideo._imopen
+    monkeypatch.setattr(
+        video_reading.cv2, "VideoCapture", lambda *a: count.track(open_cv2(*a))
+    )
+    monkeypatch.setattr(
+        video_reading.MediaVideo,
+        "_imopen",
+        lambda self: count.track(open_imageio(self)),
+    )
+    return count
+
+
+@pytest.fixture
+def many_videos_slp(tmp_path, small_robot_minimal, small_robot_minimal_video) -> Path:
+    """A `.slp` of `MANY_VIDEOS` copies of `small_robot.mp4`.
+
+    Video ``i`` is labeled at frames ``i`` and ``i + 30``, and every fourth video has
+    a negative frame at ``i + 60``, so a frame read from the wrong video differs. The
+    labeled frames alternate between the videos.
+    """
+    base = sio.load_slp(str(small_robot_minimal))
+    skeleton = base.skeletons[0]
+    points = base[0].instances[0].numpy()
+    videos = []
+    for i in range(MANY_VIDEOS):
+        path = tmp_path / f"video_{i:02d}.mp4"
+        path.write_bytes(Path(small_robot_minimal_video).read_bytes())
+        videos.append(sio.Video.from_filename(str(path)))
+    frames = [
+        sio.LabeledFrame(
+            video=video,
+            frame_idx=i + 30 * k,
+            instances=[sio.Instance.from_numpy(points, skeleton=skeleton)],
+        )
+        for k in range(2)
+        for i, video in enumerate(videos)
+    ]
+    frames += [
+        sio.LabeledFrame(video=video, frame_idx=i + 60, is_negative=True)
+        for i, video in enumerate(videos)
+        if i % 4 == 0
+    ]
+    labels = sio.Labels(frames, videos=videos, skeletons=[skeleton])
+    path = tmp_path / "many_videos.slp"
+    labels.save(str(path))
+    for video in videos:
+        video.close()
+    return path

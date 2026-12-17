@@ -1,7 +1,9 @@
 """This module implements pipeline blocks for reading input data such as labels."""
 
 import importlib.util
-from typing import Any, Dict, List, Optional, Tuple, Union
+from collections import OrderedDict
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import copy
 
@@ -13,6 +15,150 @@ from threading import Thread
 import torch
 from copy import deepcopy
 from loguru import logger
+
+
+@contextmanager
+def _closing_new_reader(backend: Any) -> Iterator[None]:
+    """Close the reader the block opens on ``backend``, unless it had one before.
+
+    Asking a sleap-io backend for its ``shape`` or ``fps`` can open a reader, which
+    then stays open. The backend itself stays usable: it reopens on the next read.
+    """
+    inner = getattr(backend, "inner", backend)  # A crop reads through its `inner`.
+    had_reader = getattr(inner, "_open_reader", None) is not None
+    try:
+        yield
+    finally:
+        close = getattr(inner, "close", None)
+        if not had_reader and close is not None:
+            close()
+
+
+def video_shape(video: sio.Video) -> Optional[Tuple[int, int, int, int]]:
+    """``video.shape``, leaving no reader open that was not open before.
+
+    The backend keeps the shape it read, so asking again opens nothing.
+    """
+    with _closing_new_reader(getattr(video, "backend", None)):
+        return video.shape
+
+
+def close_video_reader(video: sio.Video) -> None:
+    """Close the reader of ``video``'s backend, keeping the backend.
+
+    The backend reopens its reader on the next read. Unlike ``Video.close``, this
+    keeps the backend (and what it has read, such as the shape) and decodes nothing.
+    A video without a backend is left alone.
+    """
+    backend = getattr(video, "backend", None)
+    if backend is None:
+        return
+    inner = getattr(backend, "inner", backend)  # A crop reads through its `inner`.
+    for b in (backend,) if inner is backend else (backend, inner):
+        try:
+            b.close()
+        except Exception:  # noqa: BLE001 - best-effort handle cleanup
+            pass
+
+
+# Most videos a training dataset keeps open while it streams frames (no image
+# cache). Each open video file holds a decoder: tens of MB and a set of threads.
+# `data_config.max_open_videos` changes it.
+MAX_OPEN_VIDEOS = 32
+
+
+def _has_open_reader(video: sio.Video) -> bool:
+    """Whether ``video``'s backend (for a crop, its ``inner``) has a reader open."""
+    backend = getattr(video, "backend", None)
+    inner = getattr(backend, "inner", backend)
+    return getattr(inner, "_open_reader", None) is not None
+
+
+class VideoReaderLimit:
+    """Keep the readers of at most ``max_open`` videos open, closing the oldest.
+
+    Told which video is about to be read (:meth:`use`), it remembers the most
+    recently used videos and closes the reader of the least recently used one beyond
+    ``max_open`` (see :func:`close_video_reader`); that video reopens on its next
+    read. A video without a backend yet (loaded with ``open_videos=False``) counts
+    too: the read that follows opens it. Only readers of videos it was told
+    about are closed, and only readers that were open are counted (an image list
+    holds none between reads).
+
+    Not thread-safe: use one limit per thread. Pickling it (a dataset sent to a
+    DataLoader worker) keeps ``max_open`` and ``n_closed`` but not the videos, which
+    the other process opens on its own.
+
+    Attributes:
+        max_open: The most videos kept open. Can be changed between reads.
+        n_closed: How many open readers it has closed so far.
+    """
+
+    def __init__(self, max_open: int):
+        """Keep at most ``max_open`` videos open."""
+        self.max_open = int(max_open)
+        self.n_closed = 0
+        self._videos: "OrderedDict[int, sio.Video]" = OrderedDict()
+
+    def use(self, video: sio.Video) -> int:
+        """Note that ``video`` is read next; returns how many open readers it closed."""
+        key = id(video)
+        if key in self._videos:
+            self._videos.move_to_end(key)
+        else:
+            self._videos[key] = video
+        closed = 0
+        while len(self._videos) > max(self.max_open, 1):
+            _, oldest = self._videos.popitem(last=False)
+            closed += _has_open_reader(oldest)
+            close_video_reader(oldest)
+        self.n_closed += closed
+        return closed
+
+    def close(self) -> None:
+        """Close the readers of every video it has open."""
+        while self._videos:
+            _, video = self._videos.popitem(last=False)
+            close_video_reader(video)
+
+    def __len__(self) -> int:
+        """How many videos it keeps open (or that may be open)."""
+        return len(self._videos)
+
+    def __getstate__(self) -> dict:
+        """Pickle without the videos (see the class docstring)."""
+        return {"max_open": self.max_open, "n_closed": self.n_closed}
+
+    def __setstate__(self, state: dict) -> None:
+        """Restore a pickled limit, with no videos open."""
+        self.max_open = state["max_open"]
+        self.n_closed = state["n_closed"]
+        self._videos = OrderedDict()
+
+
+def read_video_frame(
+    limit: VideoReaderLimit, video: sio.Video, frame_idx: int, downscale: int = 1
+) -> np.ndarray:
+    """Read a frame of ``video`` after telling ``limit``, as ``video[frame_idx]``.
+
+    With ``downscale`` > 1, reads ``video.get_frame(frame_idx, downscale)`` instead.
+    The first time ``limit`` closes an open reader, logs that streaming reopens
+    videos.
+    """
+    n_closed = limit.n_closed
+    limit.use(video)
+    if n_closed == 0 and limit.n_closed > 0:
+        logger.warning(
+            f"This project has more videos than the {limit.max_open} a training "
+            "dataset keeps open at once, so streaming frames will close and reopen "
+            "videos, which is slow. Caching the images avoids it: set "
+            "`data_config.data_pipeline_fw` to `torch_dataset_cache_img_memory` or "
+            "`torch_dataset_cache_img_disk`. With memory to spare, you can raise "
+            "`data_config.max_open_videos` instead."
+        )
+    if downscale == 1:
+        return video[frame_idx]
+    return video.get_frame(frame_idx, downscale=downscale)
 
 
 def get_max_instances(labels: sio.Labels):
@@ -144,9 +290,13 @@ def check_video_readable(video: sio.Video, frames: Optional[list] = None) -> Non
 
 
 def get_max_height_width(labels: sio.Labels) -> Tuple[int, int]:
-    """Return `(height, width)` that is the maximum of all videos."""
-    return int(max(video.shape[1] for video in labels.videos)), int(
-        max(video.shape[2] for video in labels.videos)
+    """Return `(height, width)` that is the maximum of all videos.
+
+    Leaves no video reader open that was not open before (see `video_shape`).
+    """
+    shapes = [video_shape(video) for video in labels.videos]
+    return int(max(shape[1] for shape in shapes)), int(
+        max(shape[2] for shape in shapes)
     )
 
 

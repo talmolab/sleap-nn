@@ -13,6 +13,7 @@ from sleap_nn.data.skia_augmentation import (
     crop_and_resize_skia_window,
     crop_window_bounds,
 )
+from sleap_nn.data.providers import video_shape
 from sleap_nn.data.utils import embedding_detections
 
 
@@ -80,7 +81,7 @@ def _frame_eff_scale(
     if max_hw is None:
         return 1.0
     try:
-        shape = lf.video.shape
+        shape = video_shape(lf.video)
     except Exception:
         # Reading `shape` opens the backend, which fails for a missing or
         # unreadable video file. Sizing should degrade, not crash.

@@ -2087,3 +2087,330 @@ def test_frame_weight_key_none_ignores_dataset_frame_weights():
     assert any(
         "Per-frame sampling weights from frame metadata 'w'" in m for m in logs_on
     ), logs_on
+
+
+# --- Open video readers while streaming and caching (many-video projects) ---------
+
+
+def _single_instance(labels, **kwargs) -> SingleInstanceDataset:
+    """A plain `SingleInstanceDataset` over ``labels`` (a list of `sio.Labels`)."""
+    return SingleInstanceDataset(
+        max_stride=8,
+        scale=1.0,
+        confmap_head_config=DictConfig({"sigma": 1.5, "output_stride": 2}),
+        labels=labels,
+        apply_aug=False,
+        **kwargs,
+    )
+
+
+def _expected_cache(samples, video_path) -> dict:
+    """``{(labels_idx, lf_idx): frame}`` the image cache holds, in sample order.
+
+    Every video of the project is a copy of ``video_path``, so a frame is read from
+    it directly.
+    """
+    import numpy as np
+
+    video = sio.load_video(str(video_path))
+    expected = {}
+    for sample in samples:
+        img = video[sample["frame_idx"]]
+        expected[(sample["labels_idx"], sample["lf_idx"])] = (
+            np.squeeze(img) if img.shape[-1] == 1 else img
+        )
+    video.close()
+    return expected
+
+
+def test_streaming_keeps_few_videos_open(video_readers, many_videos_slp):
+    """Streaming keeps at most `video_limit.max_open` videos open, same samples."""
+    import pickle
+    import random
+
+    from loguru import logger
+
+    ref = _single_instance(
+        [sio.load_slp(str(many_videos_slp))], use_negative_frames=True
+    )
+    expected = [ref[i]["image"] for i in range(len(ref))]
+    ref.video_limit.close()
+    assert video_readers.open == 0
+
+    dataset = _single_instance(
+        [sio.load_slp(str(many_videos_slp))], use_negative_frames=True
+    )
+    assert any(s["is_negative"] for s in dataset.lf_idx_list)
+    dataset.video_limit.max_open = 3
+    order = list(range(len(dataset)))
+    random.Random(0).shuffle(order)
+    video_readers.opened = video_readers.peak = 0
+    messages = []
+    sink_id = logger.add(
+        lambda m: messages.append(m.record["message"]), level="WARNING"
+    )
+    try:
+        for i in order + order:
+            assert torch.equal(dataset[i]["image"], expected[i])
+            assert video_readers.open <= 3
+    finally:
+        logger.remove(sink_id)
+    assert video_readers.peak <= 3
+    assert video_readers.opened > len(dataset.labels_list[0].videos)  # Reopened.
+    warnings = [m for m in messages if "keeps open at once" in m]
+    assert len(warnings) == 1 and "torch_dataset_cache_img_memory" in warnings[0]
+
+    # DataLoader workers on spawn platforms get a pickled dataset.
+    clone = pickle.loads(pickle.dumps(dataset))
+    assert (clone.video_limit.max_open, len(clone.video_limit)) == (3, 0)
+    assert torch.equal(clone[order[0]]["image"], expected[order[0]])
+    clone.video_limit.close()
+    dataset.video_limit.close()
+    assert video_readers.open == 0
+
+
+@pytest.mark.parametrize("max_open", [None, 3, 40])
+def test_max_open_videos_config(config, video_readers, many_videos_slp, max_open):
+    """`data_config.max_open_videos` sets how many videos each dataset keeps open."""
+    cfg = config.copy()
+    heads = cfg.model_config.head_configs
+    heads.single_instance = {
+        "confmaps": {"part_names": None, "sigma": 1.5, "output_stride": 2}
+    }
+    heads.centered_instance = None
+    if max_open is not None:  # Older configs do not have the key.
+        cfg.data_config.max_open_videos = max_open
+    train, val = custom_datasets.get_train_val_datasets(
+        [sio.load_slp(str(many_videos_slp))],
+        [sio.load_slp(str(many_videos_slp))],
+        cfg,
+    )
+    expected = custom_datasets.MAX_OPEN_VIDEOS if max_open is None else max_open
+    for dataset in (train, val):
+        assert dataset.video_limit.max_open == expected
+        n_videos = len(dataset.labels_list[0].videos)
+        before = video_readers.open
+        for i in range(len(dataset)):
+            dataset[i]
+        assert video_readers.open - before <= min(expected, n_videos)
+        assert (dataset.video_limit.n_closed > 0) == (expected < n_videos)
+        dataset.video_limit.close()
+
+
+def test_max_open_videos_config_warp(config, minimal_instance):
+    """The warp pipeline has its own default, and the same setting."""
+    cfg = config.copy()
+    cfg.data_config.preprocessing.crop_mode = "bbox"
+    cfg.data_config.preprocessing.crop_pipeline = "warp"
+    cfg.model_config.head_configs.centered_instance.confmaps.anchor_part = None
+    for max_open, expected in [(None, 64), (3, 3)]:
+        cfg.data_config.max_open_videos = max_open
+        datasets = custom_datasets.get_train_val_datasets(
+            [sio.load_slp(str(minimal_instance))],
+            [sio.load_slp(str(minimal_instance))],
+            cfg,
+        )
+        assert [d._max_open_videos for d in datasets] == [expected, expected]
+
+
+def test_max_open_videos_is_validated_and_saved_only_when_set(config):
+    """Below 1 is an error; releases without the key read a config not using it."""
+    from sleap_nn.config.data_config import DataConfig
+    from sleap_nn.config.training_job_config import (
+        config_without_unused_keys,
+        verify_training_cfg,
+    )
+
+    assert DataConfig().max_open_videos is None
+    cfg = verify_training_cfg(config)
+    assert cfg.data_config.max_open_videos is None
+    assert "max_open_videos" not in config_without_unused_keys(cfg).data_config
+
+    cfg = config.copy()
+    cfg.data_config.max_open_videos = 100
+    cfg = verify_training_cfg(cfg)
+    assert config_without_unused_keys(cfg).data_config.max_open_videos == 100
+
+    with pytest.raises(ValueError):
+        DataConfig(max_open_videos=0)
+    cfg = config.copy()
+    cfg.data_config.max_open_videos = 0
+    with pytest.raises(ValueError):
+        verify_training_cfg(cfg)
+
+
+def test_streaming_under_the_cap_closes_nothing(video_readers, many_videos_slp):
+    """With no more videos than the cap, every video is opened once and kept open."""
+    labels = sio.load_slp(str(many_videos_slp))
+    dataset = _single_instance([labels], use_negative_frames=True)
+    assert dataset.video_limit.max_open == custom_datasets.MAX_OPEN_VIDEOS
+    assert len(labels.videos) < custom_datasets.MAX_OPEN_VIDEOS
+    video_readers.opened = 0
+    for _ in range(2):
+        for i in range(len(dataset)):
+            dataset[i]
+    assert video_readers.opened == video_readers.open == len(labels.videos)
+    assert dataset.video_limit.n_closed == 0
+    dataset.video_limit.close()
+    assert video_readers.open == 0
+
+
+def test_streaming_lazily_loaded_videos_keeps_few_open(video_readers, many_videos_slp):
+    """Videos loaded as training loads them (no backend yet) count against the cap."""
+    import random
+
+    from sleap_nn.training.model_trainer import ModelTrainer
+
+    ref = _single_instance([sio.load_slp(str(many_videos_slp))])
+    expected = [ref[i]["image"] for i in range(len(ref))]
+    ref.video_limit.close()
+
+    labels = ModelTrainer._load_lazy(str(many_videos_slp))
+    assert all(video.backend is None for video in labels.videos)
+    dataset = _single_instance([labels])
+    dataset.video_limit.max_open = 3
+    order = list(range(len(dataset)))
+    random.Random(0).shuffle(order)
+    video_readers.peak = video_readers.open
+    for i in order:
+        assert torch.equal(dataset[i]["image"], expected[i])
+        assert video_readers.open <= 3
+    assert video_readers.peak <= 3
+    dataset.video_limit.close()
+    assert video_readers.open == 0
+
+
+def test_streaming_embedded_videos_through_the_limit(minimal_instance):
+    """Frames embedded in a `.pkg.slp` (HDF5) read the same when closed in between."""
+    dataset = _single_instance(
+        [sio.load_slp(str(minimal_instance)), sio.load_slp(str(minimal_instance))]
+    )
+    dataset.video_limit.max_open = 1
+    first, second = (labels.videos[0] for labels in dataset.labels_list)
+    expected = dataset[0]["image"]
+    for i in [1, 0, 1]:
+        assert torch.equal(dataset[i]["image"], expected)
+    assert first.backend._open_reader is None
+    assert second.backend._open_reader is not None
+    assert dataset.video_limit.n_closed == 3
+    dataset.video_limit.close()
+    assert second.backend._open_reader is None
+
+
+@pytest.mark.parametrize("cache_img", ["memory", "disk"])
+def test_sequential_cache_fill_reads_one_video_at_a_time(
+    video_readers, many_videos_slp, small_robot_minimal_video, tmp_path, cache_img
+):
+    """Each video is opened once and closed after its last sample; same cache."""
+    import io
+
+    from PIL import Image
+
+    labels = sio.load_slp(str(many_videos_slp))
+    video_readers.opened = video_readers.peak = 0
+    dataset = _single_instance(
+        [labels],
+        use_negative_frames=True,
+        cache_img=cache_img,
+        cache_img_path=str(tmp_path / "imgs"),
+        parallel_caching=False,
+    )
+    assert video_readers.opened == len(labels.videos)
+    assert (video_readers.peak, video_readers.open) == (1, 0)
+
+    expected = _expected_cache(dataset.lf_idx_list, small_robot_minimal_video)
+    if cache_img == "memory":
+        assert list(dataset.cache) == list(expected)  # In the order of the samples.
+        for key, img in expected.items():
+            assert (dataset.cache[key] == img).all()
+    else:
+        names = {f"sample_{li}_{lf}.jpg": (li, lf) for li, lf in expected}
+        assert sorted(p.name for p in (tmp_path / "imgs").iterdir()) == sorted(names)
+        for name, key in names.items():
+            jpeg = io.BytesIO()
+            Image.fromarray(expected[key]).save(jpeg, format="JPEG")
+            assert (tmp_path / "imgs" / name).read_bytes() == jpeg.getvalue()
+
+
+def test_parallel_cache_fill_keeps_few_copies_open(
+    video_readers, many_videos_slp, small_robot_minimal_video
+):
+    """Each thread keeps 2 copies open at most; each video is read by one thread."""
+    labels = sio.load_slp(str(many_videos_slp))
+    samples = _single_instance([labels], use_negative_frames=True).lf_idx_list
+    assert len(samples) >= custom_datasets.MIN_SAMPLES_FOR_PARALLEL_CACHING
+    filler = custom_datasets.ParallelCacheFiller(
+        labels=[labels], lf_idx_list=samples, cache_type="memory", num_workers=4
+    )
+    video_readers.opened = video_readers.peak = 0
+    progress = []
+    cache, errors = filler.fill_cache(progress.append)
+
+    assert errors == []
+    assert progress == list(range(1, len(samples) + 1))
+    # A video has fewer samples than a run, so one thread reads it, once.
+    assert video_readers.opened == len(labels.videos)
+    assert video_readers.peak <= 4 * custom_datasets._OPEN_COPIES_PER_CACHE_THREAD
+    assert video_readers.open == 0
+    expected = _expected_cache(samples, small_robot_minimal_video)
+    assert set(cache) == set(expected)
+    for key, img in expected.items():
+        assert (cache[key] == img).all()
+    assert all(video.backend is not None for video in labels.videos)  # Restored.
+
+
+def test_parallel_cache_fill_of_one_video_uses_several_threads(
+    video_readers, small_robot_minimal_video, tmp_path
+):
+    """The frames of a single video are still read by several threads."""
+    import threading
+
+    path = tmp_path / "one.mp4"
+    path.write_bytes(small_robot_minimal_video.read_bytes())
+    video = sio.Video.from_filename(str(path))
+    labels = sio.Labels(
+        [sio.LabeledFrame(video=video, frame_idx=i) for i in range(32)],
+        videos=[video],
+    )
+    samples = [{"labels_idx": 0, "lf_idx": i} for i in range(32)]
+    filler = custom_datasets.ParallelCacheFiller(
+        labels=[labels], lf_idx_list=samples, cache_type="memory", num_workers=4
+    )
+    threads = set()
+    process_run = filler._process_run
+
+    def spy(run):
+        threads.add(threading.get_ident())
+        return process_run(run)
+
+    filler._process_run = spy
+    video_readers.opened = video_readers.peak = 0
+    cache, errors = filler.fill_cache()
+
+    assert errors == [] and len(cache) == 32
+    assert len(threads) > 1
+    assert video_readers.opened == len(threads)  # One copy per thread.
+    assert video_readers.open == 0
+    expected = _expected_cache(
+        [{"labels_idx": 0, "lf_idx": i, "frame_idx": i} for i in range(32)],
+        small_robot_minimal_video,
+    )
+    for key, img in expected.items():
+        assert (cache[key] == img).all()
+
+
+@pytest.mark.parametrize("parallel", [False, True], ids=["sequential", "parallel"])
+def test_cache_fill_closes_readers_when_a_sample_fails(
+    video_readers, many_videos_slp, parallel
+):
+    """A sample that cannot be read fails the fill and leaves no reader open."""
+    dataset = _single_instance([sio.load_slp(str(many_videos_slp))])
+    dataset.cache_img = "memory"
+    bad = dict(dataset.lf_idx_list[5], is_negative=True, lf_idx="bad")
+    bad["frame_idx"] = 100_000
+    dataset.lf_idx_list.insert(6, bad)
+    assert len(dataset.lf_idx_list) >= custom_datasets.MIN_SAMPLES_FOR_PARALLEL_CACHING
+    with pytest.raises(RuntimeError, match="Failed to cache 1/"):
+        dataset._fill_cache(dataset.labels_list, parallel=parallel, num_workers=4)
+    assert video_readers.opened > 0
+    assert video_readers.open == 0
