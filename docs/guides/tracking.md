@@ -227,26 +227,39 @@ sleap-nn predict -i boxes.slp -t
 sleap-nn predict -i boxes.slp -t --tracker bytetrack
 ```
 
-The boxes are tracked when the file holds boxes and no predicted pose, or with
+The run tracks by boxes when the file holds boxes and no predicted pose, or with
 `--features bboxes` when it holds boxes. With `--tracker classic`, `--features`
 and `--scoring_method` left unset become `bboxes` and `iou`. The IoU is that of the
 boxes themselves (the axis-aligned extent of a rotated box), not of a box drawn
 around a pose. A frame with user-labeled boxes tracks those, and passes its
 predicted boxes through untracked, as for poses.
 
-**A box linked to a pose** (`bbox.instance`, as in the output of a top-down model
-with boxes, or a box drawn for an instance) is never tracked on its own. After
-tracking, it takes its pose's track and tracking score, and the run logs a warning
-saying how many boxes did. On a file with predicted poses, the poses are tracked
-and every linked box follows its pose.
+**Boxes and poses in one file.** Tracking by boxes tracks every animal once:
 
-On a file **without** boxes, `--features bboxes` keeps its older meaning with
-`--tracker classic`: the poses are tracked, scored by the box around their
-visible nodes. With a MOT tracker it is an error, since there are no boxes to
-track.
+| On a frame, the animal has | It is tracked by |
+|---|---|
+| a pose and a box linked to it (`bbox.instance`) | the box; the pose gets the same track |
+| a pose without a box | the box around the pose's visible nodes |
+| a box without a pose | the box |
 
-Box tracking refuses the options it cannot honor: `--use_flow` and
-`--use_kalman`, which shift keypoints (the MOT trackers have a Kalman motion
+The last case is common in the output of a top-down model with boxes, where a
+detection can give no pose. The animal then keeps its track through that frame. With
+`--tracker classic` and `--max_tracks`, a box without a pose can continue a track but
+not start one when the file has predicted poses, so a false detection cannot use up
+the limit; it stays in the file without a track.
+
+Without `--features bboxes`, a file with predicted poses is tracked by its poses.
+Each linked box takes its pose's track, and the other boxes stay untracked.
+
+On a file **without** boxes, `--features bboxes` tracks the poses by the box around
+their visible nodes with `--tracker classic`. With a MOT tracker it is an error; those
+compare poses by that box by default. On a file with predicted poses, the classic
+tracker also tracks the poses that way, and leaves the boxes unused, when an option
+needs the poses: `--use_flow`, `--use_kalman`, the cull/clean/connect options,
+`--appearance_weight` or `--link_tracklets`.
+
+On a file without predicted poses, box tracking refuses the options it cannot honor:
+`--use_flow` and `--use_kalman`, which shift keypoints (the MOT trackers have a Kalman motion
 model for boxes), and the pose cull/clean/connect options
 (`--tracking_pre_cull_to_target`, `--tracking_clean_instance_count`,
 `--post_connect_single_breaks`). The appearance trackers (`deepsort`,
@@ -354,7 +367,7 @@ Every MOT option defaults to *unset*, which means the tracker's
 | `--mot_param KEY=VALUE` | Override any [MOT parameter](#mot-parameter-overrides). Repeatable, and accepts `preset=paper`. With `--tracker classic`, only `time_base` and `body_size`, together with `--link_tracklets`: the classic tracker's identity linking reads them. | — |
 | `--scoring_method` | Geometric [similarity](#geometric-similarity): `iou`, `oks`, or `euclidean_dist` (centroid). | `auto` |
 | `--oks_stddev FLOAT` | Per-keypoint spread used by `--scoring_method oks`. Refused with any other similarity, which would ignore it. | `0.1` |
-| `--features` | Carrier to track: `keypoints` (pose instances), `masks` or `bboxes` (the boxes not linked to a pose). Left unset, the masks are tracked when the file has masks but no predicted poses, else the boxes when it has boxes but no predicted poses. Appearance trackers track whichever carrier holds more re-ID vectors. Naming a carrier the labels do not hold is an error. | auto |
+| `--features` | Carrier to track: `keypoints` (pose instances), `masks` or `bboxes` (every animal by its box, or by its pose when it has none; see [Bounding boxes](#bounding-boxes)). Left unset, the masks are tracked when the file has masks but no predicted poses, else the boxes when it has boxes but no predicted poses. Appearance trackers track whichever carrier holds more re-ID vectors. Naming a carrier the labels do not hold is an error. | auto |
 
 The following combinations are refused with an error rather than silently
 ignored. Checks that do not need the labels run before any inference:

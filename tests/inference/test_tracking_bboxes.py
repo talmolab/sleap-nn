@@ -355,21 +355,131 @@ def test_unlinked_boxes_next_to_poses_are_left_alone(skeleton, video):
     assert unlinked and all(b.track is None for b in unlinked)
 
 
-def test_explicit_bboxes_tracks_unlinked_boxes_next_to_poses(skeleton, video):
-    """`--features bboxes` tracks the unlinked boxes; linked ones still follow
-    their (untracked here) pose."""
-    labels = _make_linked_labels(skeleton, video, unlinked=True)
-    out = apply_tracking(labels, TrackerConfig(features="bboxes", scoring_method="iou"))
-    unlinked = [b for lf in out for b in lf.bboxes if b.instance is None]
-    assert unlinked and all(b.track is not None for b in unlinked)
-    assert len({b.track.name for b in unlinked}) == 1
-    linked = [b for lf in out for b in lf.bboxes if b.instance is not None]
-    assert all(b.track is b.instance.track for b in linked)
+def _make_mixed_labels(skeleton, video, frames=8, stray=None):
+    """Two drifting animals, 200 px apart. The left one is detected without a pose on
+    frame 3 (a box only), and has no box on frame 5 (a pose only). ``stray``: a frame
+    with a false detection far from both."""
+    lfs = []
+    for i in range(frames):
+        insts, boxes = [], []
+        for k, x in enumerate((0.0, 200.0)):
+            inst = sio.PredictedInstance.from_numpy(
+                np.array([[x + i, 10.0], [x + i + 30, 40.0]]),
+                skeleton=skeleton,
+                point_scores=np.ones(2),
+                score=1.0,
+            )
+            box = sio.PredictedBoundingBox.from_xyxy(
+                x + i - 4, 6.0, x + i + 34, 44.0, score=0.9
+            )
+            has_pose, has_box = not (k == 0 and i == 3), not (k == 0 and i == 5)
+            if has_pose:
+                insts.append(inst)
+            if has_box:
+                box.instance = inst if has_pose else None
+                boxes.append(box)
+        if i == stray:
+            boxes.append(
+                sio.PredictedBoundingBox.from_xyxy(600, 600, 630, 630, score=0.3)
+            )
+        lfs.append(
+            sio.LabeledFrame(video=video, frame_idx=i, instances=insts, bboxes=boxes)
+        )
+    return sio.Labels(videos=[video], skeletons=[skeleton], labeled_frames=lfs)
+
+
+def _tracks_by_side(labels) -> dict:
+    """``{side: {track names}}`` over poses and boxes; the far corner is "stray"."""
+    sides: dict = {}
+    for lf in labels.labeled_frames:
+        found = [(inst.numpy()[0, 0], inst) for inst in lf.instances]
+        found += [(b.x1, b) for b in lf.bboxes]
+        for x, obj in found:
+            side = "left" if x < 100 else "right" if x < 400 else "stray"
+            sides.setdefault(side, set()).add(obj.track.name if obj.track else None)
+    return sides
+
+
+@pytest.mark.parametrize("tracker", ["classic", "sort", "bytetrack", "ocsort"])
+def test_bboxes_tracks_each_animal_by_box_or_pose(skeleton, video, tracker):
+    """One track per animal through a frame with only its box and one with only its
+    pose. Poses and their linked boxes agree, and nothing is removed."""
+    out = apply_tracking(
+        _make_mixed_labels(skeleton, video),
+        (
+            TrackerConfig(tracker=tracker, features="bboxes", scoring_method="iou")
+            if tracker == "classic"
+            else TrackerConfig(tracker=tracker, features="bboxes")
+        ),
+    )
+    sides = _tracks_by_side(out)
+    assert set(sides) == {"left", "right"}
+    assert all(len(names) == 1 and None not in names for names in sides.values())
+    assert sides["left"] != sides["right"]
+    assert len(out.tracks) == 2
+    assert [len(lf.instances) for lf in out] == [2, 2, 2, 1, 2, 2, 2, 2]
+    assert [len(lf.bboxes) for lf in out] == [2, 2, 2, 2, 2, 1, 2, 2]
+
+
+def test_classic_bboxes_max_tracks_not_used_up_by_stray_box(skeleton, video):
+    """A false detection must not take a track slot and so delete an animal's poses."""
+    labels = _make_mixed_labels(skeleton, video, stray=0)
+    # The right animal only appears on frame 1, after the stray box.
+    first = labels.labeled_frames[0]
+    first.instances = first.instances[:1]
+    first.bboxes = [b for b in first.bboxes if not 100 < b.x1 < 400]
+    out = apply_tracking(
+        labels,
+        TrackerConfig(
+            features="bboxes",
+            scoring_method="iou",
+            candidates_method="local_queues",
+            max_tracks=2,
+        ),
+    )
+    sides = _tracks_by_side(out)
+    assert sides["stray"] == {None}
+    assert len(sides["left"]) == len(sides["right"]) == 1
+    assert [len(lf.instances) for lf in out] == [1, 2, 2, 1, 2, 2, 2, 2]
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"tracking_target_instance_count": 2, "tracking_clean_instance_count": 2},
+        {"tracking_target_instance_count": 2, "post_connect_single_breaks": True},
+        {"use_kalman": True, "tracking_target_instance_count": 2},
+        {"link_tracklets": True},
+    ],
+)
+def test_classic_bboxes_with_pose_options_tracks_poses(skeleton, video, caplog, kw):
+    """Options that only work on poses are not refused because the file has boxes."""
+    out = apply_tracking(
+        _make_linked_labels(skeleton, video, unlinked=True),
+        TrackerConfig(features="bboxes", scoring_method="iou", **kw),
+    )
+    assert all(inst.track is not None for lf in out for inst in lf.instances)
+    assert "the boxes in the labels are not used" in caplog.text
+
+
+def test_bboxes_min_new_track_points_counts_pose_nodes(skeleton, video):
+    """For a box that stands for a pose, the threshold still counts visible nodes."""
+    cfg = {"features": "bboxes", "scoring_method": "iou"}
+    kept = apply_tracking(
+        _make_linked_labels(skeleton, video),
+        TrackerConfig(min_new_track_points=1, **cfg),
+    )
+    assert len(kept.tracks) == 2
+    dropped = apply_tracking(
+        _make_linked_labels(skeleton, video),
+        TrackerConfig(min_new_track_points=2, **cfg),
+    )
+    assert not dropped.tracks
 
 
 def test_box_mode_linked_box_follows_user_instance(skeleton, video, caplog):
-    """In box mode (no predicted pose), a box linked to a user instance takes the
-    user's track; the unlinked boxes are tracked on their own."""
+    """In box mode (no predicted pose), a user instance is tracked by its linked box,
+    next to the unlinked boxes. Its previous track is replaced, as for any pose."""
     mouse = sio.Track("mouse")
     lfs = []
     for i in range(4):
@@ -390,11 +500,13 @@ def test_box_mode_linked_box_follows_user_instance(skeleton, video, caplog):
     )
     out = apply_tracking(labels, _box_cfg())
     linked = [b for lf in out for b in lf.bboxes if b.instance is not None]
-    assert all(b.track is mouse for b in linked)
+    assert all(b.track is b.instance.track for b in linked)
+    assert len({b.track.name for b in linked}) == 1
+    assert mouse not in out.tracks and len(out.tracks) == 3
     unlinked = [b for lf in out for b in lf.bboxes if b.instance is None]
     assert {_lane_of(b) for b in unlinked} == {"A", "B"}
-    assert all(b.track is not None and b.track is not mouse for b in unlinked)
-    assert "uses the same track as its pose" in caplog.text
+    assert all(b.track is not None for b in unlinked)
+    assert "4 pose(s) by their linked box" in caplog.text
 
 
 # ──────────────────────────────────────────────────────────────────────
