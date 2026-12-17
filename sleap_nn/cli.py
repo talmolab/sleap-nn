@@ -2199,7 +2199,11 @@ def _check_fused_tracking_early(
             tracker_config,
             has_masks=carrier == MASK_CARRIER,
             has_predicted_instances=carrier == POSE_CARRIER,
-            has_boxes=carrier == BBOX_CARRIER,
+            # Top-down with boxes: a MOT tracker's `--features bboxes` tracks each
+            # pose by its box. (The classic tracker can fall back to the poses, so
+            # nothing about the boxes is refused up front.)
+            has_boxes=carrier == BBOX_CARRIER
+            or (tracker_config.is_mot and any(t.startswith("bbox_") for t in types)),
             vector_carrier=vector_carrier,
             vectors_from="the only carrier the detection stack emits",
             vectors_kept=vectors_kept,

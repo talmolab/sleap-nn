@@ -240,6 +240,9 @@ def count_valid_points(obj) -> int:
     """
     if is_segmentation_mask(obj):
         return int(obj.area)
+    if is_bounding_box(obj) and getattr(obj, "instance", None) is not None:
+        # A box that stands for its pose: the thresholds are about the pose.
+        return count_valid_points(obj.instance)
     if is_bounding_box(obj):
         # A box has no keypoints either: its area is the support measure, as for a
         # mask. A valid box always counts at least 1 (a sub-pixel box is still a

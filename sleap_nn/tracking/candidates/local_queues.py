@@ -27,6 +27,8 @@ class LocalQueueCandidates:
         tracker_queue: Dictionary that stores the past frames of all the tracks identified
             so far as `deque`.
         current_tracks: List of track IDs that are being tracked.
+        starts_tracks: Optional ``detection -> bool``: whether an unmatched detection
+            may start a track. ``None`` (default): every one may.
     """
 
     def __init__(
@@ -41,6 +43,7 @@ class LocalQueueCandidates:
         self.min_new_track_points = min_new_track_points
         self.tracker_queue = defaultdict(Deque)
         self.current_tracks = []
+        self.starts_tracks = None
 
     def get_track_instances(
         self,
@@ -122,6 +125,10 @@ class LocalQueueCandidates:
             # Spawn a new track only if support exceeds the threshold (non-NaN
             # keypoints, or foreground area in px for segmentation masks).
             num_visible_keypoints = count_valid_points(t.src_instance)
+            if self.starts_tracks is not None and not self.starts_tracks(
+                t.src_instance
+            ):
+                continue
             if num_visible_keypoints > self.min_new_track_points:
                 new_track_id = self.get_new_track_id()
                 if new_track_id is not None:
