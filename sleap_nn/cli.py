@@ -1034,19 +1034,7 @@ def train(
         val_labels = None
 
         if options_used == 1:
-            # Load train labels
-            train_labels = [
-                sio.load_slp(path) for path in cfg.data_config.train_labels_path
-            ]
-
-            # Load val labels if they exist
-            if (
-                cfg.data_config.val_labels_path is not None
-                and len(cfg.data_config.val_labels_path) > 0
-            ):
-                val_labels = [
-                    sio.load_slp(path) for path in cfg.data_config.val_labels_path
-                ]
+            from sleap_nn.training.model_trainer import ModelTrainer
 
             # Build replacement arguments based on option used
             if has_video_paths:
@@ -1058,14 +1046,22 @@ def train(
             else:  # has_prefix_map
                 replace_kwargs = {"prefix_map": prefix_map}
 
-            # Apply replacement to train labels
-            for labels in train_labels:
-                labels.replace_filenames(**replace_kwargs)
+            # Loaded like `train_labels_path` is (`ModelTrainer._load_lazy`): no
+            # video reader stays open per video; readers open on first read.
+            train_labels = [
+                ModelTrainer._load_lazy(path, replace_kwargs)
+                for path in cfg.data_config.train_labels_path
+            ]
 
-            # Apply replacement to val labels if they exist
-            if val_labels:
-                for labels in val_labels:
-                    labels.replace_filenames(**replace_kwargs)
+            # Load val labels if they exist
+            if (
+                cfg.data_config.val_labels_path is not None
+                and len(cfg.data_config.val_labels_path) > 0
+            ):
+                val_labels = [
+                    ModelTrainer._load_lazy(path, replace_kwargs)
+                    for path in cfg.data_config.val_labels_path
+                ]
 
         run_training(
             config=cfg,

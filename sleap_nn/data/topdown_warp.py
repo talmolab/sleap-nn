@@ -208,6 +208,11 @@ def _linked_detector_boxes(
     return out
 
 
+#: ``supervise_occluded_exclude_nodes`` pattern sets already warned about as
+#: matching no node (the train and val tables are built from the same patterns).
+_WARNED_EXCLUDE_PATTERNS: set = set()
+
+
 def build_instance_table(
     labels_list: Sequence[sio.Labels],
     node_names: Sequence[str],
@@ -281,13 +286,28 @@ def build_instance_table(
         import fnmatch
 
         pats = [str(p) for p in supervise_occluded_exclude_nodes if p]
-        for ki, nm in enumerate(node_names):
-            if any(
-                fnmatch.fnmatchcase(nm, pat)
-                or fnmatch.fnmatchcase(nm.lower(), pat.lower())
-                for pat in pats
-            ):
-                occ_exclude_k[ki] = True
+        unmatched = []
+        for pat in pats:
+            hit = np.array(
+                [
+                    fnmatch.fnmatchcase(nm, pat)
+                    or fnmatch.fnmatchcase(nm.lower(), pat.lower())
+                    for nm in node_names
+                ],
+                dtype=bool,
+            )
+            occ_exclude_k |= hit
+            if not hit.any():
+                unmatched.append(pat)
+        if unmatched and tuple(unmatched) not in _WARNED_EXCLUDE_PATTERNS:
+            # Once per pattern set (the train and val tables match the same nodes).
+            _WARNED_EXCLUDE_PATTERNS.add(tuple(unmatched))
+            logger.warning(
+                f"data_config.supervise_occluded_exclude_nodes: {unmatched} match no "
+                f"node of the model ({list(node_names)}), so they exclude nothing. "
+                "Patterns are fnmatch wildcards matched against the whole node name "
+                "(e.g. '*paw*', not 'paw')."
+            )
     count_idx = None
     if instance_filter is not None and instance_filter.count_nodes:
         count_idx = np.array(
@@ -429,6 +449,10 @@ def build_instance_table(
                 w_pp = np.zeros(K, dtype=bool)
                 k_vis = np.zeros(K, dtype=bool)
                 w_file = np.zeros(K, np.float32)
+                # Occluded points `supervise_occluded_exclude_nodes` takes out of the
+                # localization loss: still located, so they keep their place in the
+                # crop box and the instance filter's counts.
+                excluded = np.zeros(K, dtype=bool)
                 if has.any():
                     src_h = src[has]
                     w_pp[has] = w_all[src_h] > 0
@@ -441,12 +465,14 @@ def build_instance_table(
                     k[has] = pts_all[src_h]
                     if occ_exclude_k.any():
                         occ_k = np.isfinite(k).all(axis=-1) & ~k_vis & w_pp
-                        w_file[occ_k & occ_exclude_k] = 0.0
+                        excluded = occ_k & occ_exclude_k
+                        w_file[excluded] = 0.0
+                vis = np.isfinite(k).all(-1) & ((w_file > 0) | excluded)
+                box_pts = k[vis]
                 if not emit_probpose:
                     k[w_file == 0] = np.nan
                 else:
                     k[~w_pp] = np.nan
-                vis = np.isfinite(k).all(-1) & (w_file > 0)
                 if not vis.any():
                     n_empty += 1
                     continue
@@ -460,7 +486,7 @@ def build_instance_table(
                 if b is not None and not b.is_empty:
                     box = np.asarray(b.bounds if b.is_rotated else b.xyxy, np.float32)
                 else:
-                    f = k[vis]
+                    f = box_pts
                     box = np.concatenate(
                         [f.min(0) - bbox_padding, f.max(0) + bbox_padding]
                     )
@@ -1694,6 +1720,12 @@ class WarpCenteredInstanceDataset(Dataset):
         )
         # Experimental: ProbPose targets per sample, and border-truncating crops.
         self.emit_probpose = bool(emit_probpose)
+        if supervise_occluded_exclude_nodes and not node_loss_mask:
+            raise ValueError(
+                "data_config.supervise_occluded_exclude_nodes needs "
+                "data_config.node_loss_mask: true (excluded points get zero loss "
+                "through the per-node loss mask)."
+            )
         if probpose_vis_ignore is not None and len(probpose_vis_ignore) != len(labels):
             raise ValueError(
                 f"probpose_vis_ignore has {len(probpose_vis_ignore)} entries for "
@@ -1749,6 +1781,12 @@ class WarpCenteredInstanceDataset(Dataset):
         self.emit_node_weights = node_loss_mask and (
             unlabeled_points == "ignore" or bool((self.table.weight != 1).any())
         )
+        # With ProbPose the table keeps the coordinates of points that are
+        # located but get no localization loss (`supervise_occluded: false`,
+        # `supervise_occluded_exclude_nodes`), for the in-crop / out-of-crop
+        # targets; remember which they are before `node_loss_mask: false` resets
+        # the weights, so they still give no Gaussian target.
+        self._loc_off = (self.table.weight == 0) if self.emit_probpose else None
         if not node_loss_mask:
             # Train every node, as absent where a file has no location for it.
             self.table.weight = np.ones_like(self.table.weight)
@@ -1775,6 +1813,7 @@ class WarpCenteredInstanceDataset(Dataset):
         self._lru_pid = None
         self._open_video_lru: "OrderedDict[int, Any]" = OrderedDict()
         self._max_open_videos: int = 64
+        self._lru_evict_warned = False
         f = self.table.filtered
         logger.info(
             f"Warp dataset: {len(self.table)} instances from {len(labels)} file(s) "
@@ -1905,6 +1944,14 @@ class WarpCenteredInstanceDataset(Dataset):
         state["_pid"] = None
         return state
 
+    def _localized(self, i: int) -> np.ndarray:
+        """``(K,)`` points of sample ``i`` with a localization target."""
+        t = self.table
+        out = np.isfinite(t.kpts[i]).all(-1) & (t.weight[i] > 0)
+        if self._loc_off is not None:
+            out &= ~self._loc_off[i]
+        return out
+
     def _read(self, i: int) -> np.ndarray:
         t = self.table
         pid = t.path_id[i]
@@ -1939,6 +1986,16 @@ class WarpCenteredInstanceDataset(Dataset):
             self._open_video_lru.move_to_end(vid_key)
             while len(self._open_video_lru) > self._max_open_videos:
                 _, old_v = self._open_video_lru.popitem(last=False)
+                if not self._lru_evict_warned:
+                    self._lru_evict_warned = True
+                    logger.warning(
+                        f"crop_pipeline='warp': the training frames come from more "
+                        f"than {self._max_open_videos} videos, more than this "
+                        "process keeps open, so video readers are closed and "
+                        "reopened as samples are read, which slows data loading. "
+                        "Frames stored as image files are read directly with no "
+                        "open reader (e.g. export the labeled frames as images)."
+                    )
                 try:
                     old_v.close()
                 except Exception:
@@ -2067,8 +2124,7 @@ class WarpCenteredInstanceDataset(Dataset):
         t = self.table
         k = t.kpts[i].astype(np.float64) @ cand[:2, :2].T + cand[:2, 2]
         inside = (
-            np.isfinite(k).all(axis=-1)
-            & (t.weight[i] > 0)
+            self._localized(i)
             & (k[:, 0] >= 0.0)
             & (k[:, 0] <= W - 1.0)
             & (k[:, 1] >= 0.0)
@@ -2268,7 +2324,7 @@ class WarpCenteredInstanceDataset(Dataset):
                 if self.crop_bbox_jitter > 0 or self.crop_bbox_jitter_tail_p > 0:
                     window, scale, box_wh = self._jittered_window(i, rng)
                 if aug.half_body_p > 0:
-                    vis = np.isfinite(t.kpts[i]).all(-1) & (t.weight[i] > 0)
+                    vis = self._localized(i)
                     hb = aug.half_body_window(
                         rng,
                         t.kpts[i],
@@ -2325,6 +2381,9 @@ class WarpCenteredInstanceDataset(Dataset):
                 crop, k, rng, aug.curled_chain_warp_amp, is_portrait=(H > W)
             )
         w = t.weight[i]
+        loc_off = (
+            self._loc_off[i] if self._loc_off is not None else np.zeros_like(w, bool)
+        )
         in_frame = np.isfinite(t.kpts[i]).all(axis=-1)
         is_vis = t.kpts_vis[i] if t.kpts_vis is not None else in_frame
         w_pp = (
@@ -2334,6 +2393,7 @@ class WarpCenteredInstanceDataset(Dataset):
         )
         if flipped:
             k, w = k[self.flip_idx], w[self.flip_idx]
+            loc_off = loc_off[self.flip_idx]
             in_frame = in_frame[self.flip_idx]
             is_vis = is_vis[self.flip_idx]
             w_pp = w_pp[self.flip_idx]
@@ -2356,7 +2416,7 @@ class WarpCenteredInstanceDataset(Dataset):
             else:
                 vis_m = np.asarray(w_pp, dtype=np.float32)
             probpose_mask = np.stack([loc_m, vis_m, loc_m], axis=0).astype(np.float32)
-        k[oob | (w == 0)] = np.nan
+        k[oob | (w == 0) | loc_off] = np.nan
         if self.unlabeled_points == "ignore":
             # ViTPose/mmpose `target_weight`: points that are not labeled visible
             # (NaN, e.g. COCO v=0) or that left the crop get no loss, instead of

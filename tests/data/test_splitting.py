@@ -154,3 +154,47 @@ def test_list_alignment_and_disjointness():
     assert len(train_list) == len(val_list) == 2
     for tr, vl in zip(train_list, val_list):
         assert _track_names(tr).isdisjoint(_track_names(vl))
+
+
+def test_split_keeps_frame_metadata_boxes_and_source_file():
+    """A rebuilt frame keeps what training reads: metadata, boxes, centroids.
+
+    ``balanced_sampler.frame_weight_key`` reads ``LabeledFrame.metadata``, warp
+    crops read linked user boxes, centroid models read user centroids, and
+    per-file options match files through the provenance.
+    """
+    labels = _make_labels(n_frames=4, n_tracks=2)
+    labels.provenance = {"filename": "/data/a.slp", "labeled_nodes": ["a"]}
+    for lf in labels:
+        lf.metadata["w"] = float(lf.frame_idx)
+        a, b = lf.instances
+        lf.bboxes = [
+            sio.UserBoundingBox.from_xyxy(0, 0, 4, 4, instance=a),
+            sio.UserBoundingBox.from_xyxy(1, 1, 5, 5, instance=b),
+            sio.UserBoundingBox.from_xyxy(2, 2, 6, 6),
+        ]
+        lf.centroids = [sio.UserCentroid(x=1.0, y=2.0, instance=a)]
+    for split_by in ("frame", "identity"):
+        train, val = split_labels_train_val(
+            labels, split_by=split_by, n_folds=2, fold=0, seed=0
+        )
+        for part in (train, val):
+            assert part.provenance == {
+                "labeled_nodes": ["a"],
+                "source_labels": "/data/a.slp",
+            }
+            for lf in part:
+                assert lf.metadata == {"w": float(lf.frame_idx)}
+                kept = {id(i) for i in lf.instances}
+                # Linked annotations follow their instance; the unlinked box stays.
+                assert all(
+                    b.instance is None or id(b.instance) in kept for b in lf.bboxes
+                )
+                assert sum(b.instance is None for b in lf.bboxes) == 1
+                assert len(lf.bboxes) == len(lf.instances) + 1
+                assert [id(c.instance) for c in lf.centroids] == [
+                    id(i) for i in lf.instances if i.track.name == "t0"
+                ]
+    # A copy: editing a split's metadata leaves the source alone.
+    train[0].metadata["w"] = -1.0
+    assert all(lf.metadata["w"] >= 0 for lf in labels)

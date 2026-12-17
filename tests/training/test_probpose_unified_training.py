@@ -415,3 +415,87 @@ def test_view_factored_swap_permutes_3ch_probpose_mask():
         assert out["probpose_mask"].shape == ppm.shape
         assert torch.equal(out["probpose_mask"][0], ppm[0][..., f])
         assert torch.equal(out["probpose_mask"][1], ppm[1])
+
+
+def _occluded_paws_labels(tmp_path):
+    """Visible head and tail; both forepaws occluded (v=1) far below the body."""
+    pts_xy = np.array(
+        [[64, 30], [56, 36], [72, 36], [64, 60], [30, 120], [100, 124]],
+        dtype=np.float64,
+    )
+    vis = np.array([True, True, True, True, False, False])
+    return _make_dummy_labels(
+        tmp_path, "paws.train.slp", pts_xy, vis, np.ones(6, bool), img_hw=(160, 160)
+    )
+
+
+def test_node_loss_mask_off_keeps_unsupervised_occluded_points_absent(tmp_path):
+    """`node_loss_mask: false` + `supervise_occluded: false` + ProbPose: occluded
+    points train as absent (no Gaussian), as in 0.4.0a5, while ProbPose still
+    gets their in-crop / out-of-crop targets. Excluding nodes
+    needs the mask, so it is refused without it."""
+    lb = _occluded_paws_labels(tmp_path)
+    common = dict(
+        labels=[lb],
+        crop_size=(64, 64),
+        confmap_head_config=_head_cfg(),
+        bbox_crop=BBoxCropSpec(bbox_padding=4.0),
+        apply_aug=False,
+        node_loss_mask=False,
+    )
+    s = WarpCenteredInstanceDataset(
+        supervise_occluded=False, emit_probpose=True, **common
+    )[0]
+    kpts = s["instance"].numpy()[0]
+    assert np.isnan(kpts[4:]).all() and np.isfinite(kpts[:4]).all()
+    assert "node_weights" not in s  # every node trained; the paws as absent
+    ppt, ppm = s["probpose_targets"].numpy(), s["probpose_mask"].numpy()
+    # Located: in-crop / out-of-crop supervised (one of them set), not visible.
+    assert (ppm[:, 4:] == 1).all()
+    assert (ppt[0, 4:] + ppt[2, 4:]).tolist() == [1.0, 1.0]
+    assert ppt[1, 4:].tolist() == [0.0, 0.0]
+
+    with pytest.raises(ValueError, match="needs data_config.node_loss_mask: true"):
+        WarpCenteredInstanceDataset(
+            supervise_occluded_exclude_nodes=["*paw*"], emit_probpose=True, **common
+        )
+
+
+@pytest.mark.parametrize("emit_probpose", [False, True])
+def test_exclude_nodes_keep_crop_box_and_filter_counts(tmp_path, emit_probpose):
+    """Excluded occluded nodes lose only their localization loss: the crop box and
+    the instance filter's counts still include them."""
+    from sleap_nn.data.topdown_warp import InstanceFilter
+
+    lb = _occluded_paws_labels(tmp_path)
+    kw = dict(emit_probpose=emit_probpose, instance_filter=InstanceFilter(6))
+    base = build_instance_table([lb], _NODES, **kw)
+    excl = build_instance_table(
+        [lb], _NODES, supervise_occluded_exclude_nodes=["*paw*"], **kw
+    )
+    assert len(excl) == len(base) == 1
+    np.testing.assert_array_equal(excl.box, base.box)
+    assert base.box[0].tolist() == [30.0, 30.0, 100.0, 124.0]
+    assert excl.weight[0].tolist() == [1, 1, 1, 1, 0, 0]
+
+
+def test_exclude_nodes_warns_on_pattern_matching_no_node(tmp_path, monkeypatch):
+    """A pattern that matches no node is reported once, not silently ignored."""
+    from loguru import logger
+
+    import sleap_nn.data.topdown_warp as tw
+
+    monkeypatch.setattr(tw, "_WARNED_EXCLUDE_PATTERNS", set())
+    lb = _occluded_paws_labels(tmp_path)
+    msgs = []
+    sink = logger.add(lambda m: msgs.append(m.record["message"]), level="WARNING")
+    try:
+        for _ in range(2):  # e.g. the train and val tables
+            t = build_instance_table(
+                [lb], _NODES, supervise_occluded_exclude_nodes=["paw", "*paw*"]
+            )
+    finally:
+        logger.remove(sink)
+    hits = [m for m in msgs if "supervise_occluded_exclude_nodes" in m]
+    assert len(hits) == 1 and "['paw']" in hits[0]
+    assert t.weight[0].tolist() == [1, 1, 1, 1, 0, 0]  # "*paw*" still applies

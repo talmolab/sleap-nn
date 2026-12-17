@@ -31,7 +31,7 @@ data_config:
 | `merge_skeletons` | **Experimental.** Bottom-up, centroid and single-instance models on files with different skeletons, merged by node name (see [guide](../guides/multi-skeleton-pool.md)) | `false` |
 | `unlabeled_points` | Points with no location (NaN, or outside the image/crop after augmentation): `absent` trains them as absent, `ignore` gives them zero loss | `absent` |
 | `supervise_occluded` | Train occluded points that have estimated coordinates (labeled, not visible; COCO `v=1`) at those coordinates; `false` gives them zero loss | `true` |
-| `supervise_occluded_exclude_nodes` | **Experimental.** `centered_instance` with `preprocessing.crop_pipeline: warp` only: list of node name patterns (`fnmatch` wildcards, e.g. `["*paw*"]`) whose occluded points get zero localization loss even with `supervise_occluded: true`; a ProbPose head still trains on them. Saved only when set | `null` |
+| `supervise_occluded_exclude_nodes` | **Experimental.** `centered_instance` with `preprocessing.crop_pipeline: warp` only: list of node name patterns (`fnmatch` wildcards, e.g. `["*paw*"]`) whose occluded points get zero localization loss even with `supervise_occluded: true`; a ProbPose head still trains on them, and they still count for the crop box and `instance_filter`. Needs `node_loss_mask: true`; a pattern that matches no node is warned about. Saved only when set | `null` |
 | `node_group_weights` | Loss weights by node-name group on top of `node_loss_mask`: `mode` `fixed` (constant factor per group) or `balanced` (each sample's total weight split between the groups it labels by share) and `groups` (prefix -> share, `"*"` = every other node). See [Loss weights by node group](../guides/partial-labels.md#loss-weights-by-node-group) | `null` |
 
 ---
@@ -296,6 +296,11 @@ Used by the `embedding` model type (see the [embedding tracking guide](../guides
 | `n_folds` | int | `5` | Number of folds; the validation partition is `1 / n_folds` of the data |
 | `fold` | int | `0` | Which fold (0-based) to hold out as validation |
 | `seed` | int | `0` | Random seed of the splitter |
+
+The split frames keep their metadata (e.g. `balanced_sampler.frame_weight_key`
+weights), their boxes and centroids (those linked to an instance go with it), and
+their file's identity, so options that name files (`file_scales`,
+`chirality_no_swap_files`, `probpose_vis_ignore_files`) still match them.
 
 ### PreprocessingConfig
 

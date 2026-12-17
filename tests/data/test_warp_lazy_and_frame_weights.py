@@ -107,8 +107,17 @@ def test_warp_open_video_lru_evicts_old_readers(tmp_path):
     )
     ds._max_open_videos = 2
 
-    for i in range(len(ds)):
-        _ = ds[i]
+    from loguru import logger
+
+    msgs = []
+    sink = logger.add(lambda m: msgs.append(m.record["message"]), level="WARNING")
+    try:
+        for i in range(len(ds)):
+            _ = ds[i]
+    finally:
+        logger.remove(sink)
+    # Evictions are reported once (they mean readers reopen on most reads).
+    assert sum("than 2 videos" in m for m in msgs) == 1
 
     assert len(ds._open_video_lru) <= 2
     open_backends = [v.backend is not None for lb in lbls for v in lb.videos]
@@ -343,3 +352,30 @@ def test_warp_dataset_pickles_with_reader_opened_outside_read(
     assert vid_a.open_backend and vid_b.open_backend
     _ = ds2[i_b]
     ds2.close_open_videos()
+
+
+def test_load_lazy_resolves_and_replaces_filenames_without_opening(
+    small_robot_minimal, small_robot_minimal_video, tmp_path
+):
+    """`_load_lazy` finds a moved video next to the `.slp` like `sio.load_slp`
+    does, and (`sleap-nn train --prefix_map` etc.) applies path replacements
+    without leaving a reader open."""
+    # Recorded at tests/data/videos/, which does not exist; the file is next to
+    # the .slp.
+    lb = ModelTrainer._load_lazy(str(small_robot_minimal))
+    vid = lb.videos[0]
+    assert Path(vid.filename) == Path(small_robot_minimal_video)
+    assert vid.backend is None and vid.shape is not None
+
+    moved = tmp_path / "moved" / Path(small_robot_minimal_video).name
+    moved.parent.mkdir()
+    shutil.copy(small_robot_minimal_video, moved)
+    old_prefix = Path(small_robot_minimal_video).parent.as_posix()
+    lb = ModelTrainer._load_lazy(
+        str(small_robot_minimal),
+        {"prefix_map": {old_prefix: moved.parent.as_posix()}},
+    )
+    vid = lb.videos[0]
+    assert Path(vid.filename) == moved
+    assert vid.backend is None and vid.open_backend
+    assert vid.shape is not None
