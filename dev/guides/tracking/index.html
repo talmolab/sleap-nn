@@ -11045,23 +11045,50 @@ including running the embedding model and tracking in one command.</p>
 </span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a><span class="c1"># Any MOT tracker works on boxes too:</span>
 </span><span id="__span-6-6"><a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a>sleap-nn<span class="w"> </span>predict<span class="w"> </span>-i<span class="w"> </span>boxes.slp<span class="w"> </span>-t<span class="w"> </span>--tracker<span class="w"> </span>bytetrack
 </span></code></pre></div>
-<p>The boxes are tracked when the file holds boxes and no predicted pose, or with
+<p>The run tracks by boxes when the file holds boxes and no predicted pose, or with
 <code>--features bboxes</code> when it holds boxes. With <code>--tracker classic</code>, <code>--features</code>
 and <code>--scoring_method</code> left unset become <code>bboxes</code> and <code>iou</code>. The IoU is that of the
 boxes themselves (the axis-aligned extent of a rotated box), not of a box drawn
 around a pose. A frame with user-labeled boxes tracks those, and passes its
 predicted boxes through untracked, as for poses.</p>
-<p><strong>A box linked to a pose</strong> (<code>bbox.instance</code>, as in the output of a top-down model
-with boxes, or a box drawn for an instance) is never tracked on its own. After
-tracking, it takes its pose's track and tracking score, and the run logs a warning
-saying how many boxes did. On a file with predicted poses, the poses are tracked
-and every linked box follows its pose.</p>
-<p>On a file <strong>without</strong> boxes, <code>--features bboxes</code> keeps its older meaning with
-<code>--tracker classic</code>: the poses are tracked, scored by the box around their
-visible nodes. With a MOT tracker it is an error, since there are no boxes to
-track.</p>
-<p>Box tracking refuses the options it cannot honor: <code>--use_flow</code> and
-<code>--use_kalman</code>, which shift keypoints (the MOT trackers have a Kalman motion
+<p><strong>Boxes and poses in one file.</strong> Tracking by boxes tracks every animal once:</p>
+<table>
+<thead>
+<tr>
+<th>On a frame, the animal has</th>
+<th>It is tracked by</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>a pose and a box linked to it (<code>bbox.instance</code>)</td>
+<td>the box; the pose gets the same track</td>
+</tr>
+<tr>
+<td>a pose without a box</td>
+<td>the box around the pose's visible nodes</td>
+</tr>
+<tr>
+<td>a box without a pose</td>
+<td>the box</td>
+</tr>
+</tbody>
+</table>
+<p>The last case is common in the output of a top-down model with boxes, where a
+detection can give no pose. The animal then keeps its track through that frame. With
+<code>--tracker classic</code> and <code>--max_tracks</code>, a box without a pose can continue a track but
+not start one when the file has predicted poses, so a false detection cannot use up
+the limit; it stays in the file without a track.</p>
+<p>Without <code>--features bboxes</code>, a file with predicted poses is tracked by its poses.
+Each linked box takes its pose's track, and the other boxes stay untracked.</p>
+<p>On a file <strong>without</strong> boxes, <code>--features bboxes</code> tracks the poses by the box around
+their visible nodes with <code>--tracker classic</code>. With a MOT tracker it is an error; those
+compare poses by that box by default. On a file with predicted poses, the classic
+tracker also tracks the poses that way, and leaves the boxes unused, when an option
+needs the poses: <code>--use_flow</code>, <code>--use_kalman</code>, the cull/clean/connect options,
+<code>--appearance_weight</code> or <code>--link_tracklets</code>.</p>
+<p>On a file without predicted poses, box tracking refuses the options it cannot honor:
+<code>--use_flow</code> and <code>--use_kalman</code>, which shift keypoints (the MOT trackers have a Kalman motion
 model for boxes), and the pose cull/clean/connect options
 (<code>--tracking_pre_cull_to_target</code>, <code>--tracking_clean_instance_count</code>,
 <code>--post_connect_single_breaks</code>). The appearance trackers (<code>deepsort</code>,
@@ -11272,7 +11299,7 @@ warning.</p>
 </tr>
 <tr>
 <td><code>--features</code></td>
-<td>Carrier to track: <code>keypoints</code> (pose instances), <code>masks</code> or <code>bboxes</code> (the boxes not linked to a pose). Left unset, the masks are tracked when the file has masks but no predicted poses, else the boxes when it has boxes but no predicted poses. Appearance trackers track whichever carrier holds more re-ID vectors. Naming a carrier the labels do not hold is an error.</td>
+<td>Carrier to track: <code>keypoints</code> (pose instances), <code>masks</code> or <code>bboxes</code> (every animal by its box, or by its pose when it has none; see <a href="#bounding-boxes">Bounding boxes</a>). Left unset, the masks are tracked when the file has masks but no predicted poses, else the boxes when it has boxes but no predicted poses. Appearance trackers track whichever carrier holds more re-ID vectors. Naming a carrier the labels do not hold is an error.</td>
 <td>auto</td>
 </tr>
 </tbody>
