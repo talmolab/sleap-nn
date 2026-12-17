@@ -10298,9 +10298,22 @@ exceeds <code>--pose_nms_box_iou</code>, or if its box IoU is at least <code>pos
 <code>pose_nms_min_kpt_conf</code> (<code>0.25</code>) meets or exceeds <code>--pose_nms_oks_threshold</code>.
 The finer knobs are configurable on <code>PostprocessConfig</code> in Python.</p>
 <p>For <code>centered_instance</code> models trained with a ProbPose head,
-<code>--probpose_threshold</code> / <code>--probpose-threshold</code> (default <code>0.0</code>, disabled)
-additionally drops keypoints whose predicted in-crop probability falls below the
-threshold (see <a href="../topdown-pose-options/#probpose-head">ProbPose head</a>).</p>
+<code>--probpose_threshold</code> / <code>--probpose-threshold</code> additionally drops keypoints
+whose predicted in-crop probability falls below the threshold (off by default;
+<code>0.5</code> when <code>--probpose_vis_threshold</code> or <code>--probpose_drop_occluded</code> is set; <code>0</code>
+turns it off). <code>--probpose_vis_threshold</code> marks points below a visibility
+probability as occluded (<code>visible=False</code>, coordinates kept),
+<code>--probpose_drop_occluded</code> drops them instead, <code>--probpose_score_mode</code> picks
+the point-score source (point scores only), and <code>--probpose_save_metadata</code>
+writes the probabilities to instance metadata (<code>all</code> is experimental). Occluded
+points with coordinates and saved metadata make a default save write SLP format
+3.0. These apply to the main model only, not to a <code>--part_model</code> stage (see
+<a href="../topdown-pose-options/#probpose-head">ProbPose head</a>).</p>
+<p><code>--chirality_sign_enforce {none,positive,negative}</code> swaps an instance's
+left/right keypoints when their 2D handedness contradicts the camera side
+(<code>positive</code> = camera below the animal, ventral view; <code>negative</code> = camera above,
+dorsal view); see <a href="../topdown-pose-options/#post-hoc-chirality-sign-enforcement">Post-hoc chirality sign
+enforcement</a>.</p>
 <h2 id="combining-filters">Combining Filters<a class="headerlink" href="#combining-filters" title="Permanent link">&para;</a></h2>
 <p>All filters can be combined. They are applied in order: rescoring → node count →
 confidence → OKS-NMS → overlap → centroid distance.</p>

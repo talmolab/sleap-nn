@@ -10808,7 +10808,12 @@ batch). Import it from <code>sleap_nn.inference.outputs</code>:</p>
 <tr>
 <td><code>pred_probpose</code></td>
 <td><code>(B, I, N, 3)</code></td>
-<td>ProbPose per-node probabilities (in-crop, labelled, outside-crop; when enabled)</td>
+<td>ProbPose per-node probabilities (in-crop, visible and in-crop, outside-crop; when enabled). Models trained with 0.4.0a5 or earlier predict "labelled" in channel 1</td>
+</tr>
+<tr>
+<td><code>pred_point_visible</code></td>
+<td><code>(B, I, N)</code></td>
+<td>ProbPose visibility (with <code>probpose_vis_threshold</code>). Written as <code>points["visible"]</code>: occluded points keep their coordinates, <code>Instance.numpy()</code> returns <code>NaN</code> for them unless <code>invisible_as_nan=False</code>, and a default save writes SLP format 3.0</td>
 </tr>
 <tr>
 <td><code>pred_probpose_eoks</code></td>

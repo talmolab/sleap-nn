@@ -11577,14 +11577,14 @@ URL's file name.</p>
 <tr>
 <td><code>--probpose_threshold</code></td>
 <td>Top-down</td>
-<td>Minimum ProbPose in-crop probability to retain predicted keypoints for <code>centered_instance</code> models with a ProbPose head (alias <code>--probpose-threshold</code>)</td>
+<td>Minimum ProbPose in-crop probability to retain predicted keypoints for <code>centered_instance</code> models with a ProbPose head; lower ones become <code>NaN</code>. <code>0</code> turns it off (alias <code>--probpose-threshold</code>)</td>
 <td><code>FLOAT</code></td>
-<td><code>0.0</code> (off)</td>
+<td>off; <code>0.5</code> when <code>--probpose_vis_threshold</code> or <code>--probpose_drop_occluded</code> is set</td>
 </tr>
 <tr>
 <td><code>--probpose_vis_threshold</code></td>
 <td>Top-down</td>
-<td>ProbPose visibility probability threshold (<code>p_visible &gt;= threshold</code>) used to populate per-keypoint <code>Point.visible</code> flags for <code>centered_instance</code> models whose ProbPose head has a visibility channel (alias <code>--probpose-vis-threshold</code>)</td>
+<td>ProbPose visibility probability threshold (<code>p_visible &gt;= threshold</code>) used to populate per-keypoint <code>Point.visible</code> flags for <code>centered_instance</code> models whose ProbPose head has a visibility channel. Occluded points keep their coordinates with <code>visible=False</code>; absent / out-of-crop points (<code>p_in_crop &lt; 0.5</code>, unless <code>--probpose_threshold</code> is given) become <code>NaN</code>. On models trained with sleap-nn 0.4.0a5 or earlier the channel means "labelled", not "visible" (alias <code>--probpose-vis-threshold</code>)</td>
 <td><code>FLOAT</code></td>
 <td>off (<code>0.5</code> when <code>--probpose_drop_occluded</code> is set)</td>
 </tr>
@@ -11598,14 +11598,14 @@ URL's file name.</p>
 <tr>
 <td><code>--probpose_score_mode</code></td>
 <td>Top-down</td>
-<td>Source for saved per-keypoint <code>PredictedPoint.score</code> values on ProbPose models: <code>peak</code> (raw heatmap peak, legacy default), <code>in_crop</code> (<code>p_in_crop</code>), <code>visible</code> (<code>p_visible</code>), or <code>peak_x_in_crop</code> (<code>peak * p_in_crop</code>) (alias <code>--probpose-score-mode</code>)</td>
+<td>Source for saved per-keypoint <code>PredictedPoint.score</code> values on ProbPose models: <code>peak</code> (raw heatmap peak, legacy default), <code>in_crop</code> (<code>p_in_crop</code>), <code>visible</code> (<code>p_visible</code>), or <code>peak_x_in_crop</code> (<code>peak * p_in_crop</code>). Replaces only the point scores, not the instance score (alias <code>--probpose-score-mode</code>)</td>
 <td><code>peak</code>, <code>in_crop</code>, <code>visible</code>, <code>peak_x_in_crop</code></td>
 <td><code>peak</code></td>
 </tr>
 <tr>
 <td><code>--probpose_save_metadata</code></td>
 <td>Top-down</td>
-<td>Save ProbPose predictions into <code>PredictedInstance.metadata</code>: <code>none</code> (disabled), <code>eoks</code> (scalar <code>probpose_eoks</code> when available), or <code>all</code> (<code>probpose_eoks</code> plus JSON-encoded per-node <code>probpose_in_crop</code>, <code>probpose_visible</code>, and <code>probpose_oob</code> arrays, for the channels the head provides) (alias <code>--probpose-save-metadata</code>)</td>
+<td>Save ProbPose predictions into <code>PredictedInstance.metadata</code>: <code>none</code> (disabled), <code>eoks</code> (scalar <code>probpose_eoks</code> when available), or <code>all</code> (<code>probpose_eoks</code> plus JSON-encoded per-node <code>probpose_in_crop</code>, <code>probpose_visible</code>, and <code>probpose_oob</code> arrays, for the channels the head provides; <strong>experimental</strong>: this JSON layout will move to per-point columns). Saved metadata makes a default save write SLP format 3.0 (alias <code>--probpose-save-metadata</code>)</td>
 <td><code>none</code>, <code>eoks</code>, <code>all</code></td>
 <td><code>none</code></td>
 </tr>
@@ -11619,7 +11619,7 @@ URL's file name.</p>
 <tr>
 <td><code>--chirality_sign_enforce</code></td>
 <td>Top-down</td>
-<td>Optional post-hoc 2D anatomical chirality guard for non-factored pose models: <code>none</code> (default, off), <code>positive</code> (bottom-up camera), or <code>negative</code> (top-down camera); swaps configured L/R keypoint pairs when the 2D signed ear/body cross product disagrees with the declared view (alias <code>--chirality-sign-enforce</code>)</td>
+<td>Optional post-hoc 2D handedness guard on bilateral keypoints: <code>none</code> (default, off), <code>positive</code> (camera below the animal, ventral view), or <code>negative</code> (camera above, dorsal view). Swaps the left/right channels of an instance only when its observed 2D cross-product sign contradicts the target. The pairs are the head config's <code>chirality_bilateral_pairs</code> (<code>[left, right]</code>) when set, else the skeleton symmetries whose nodes are named left/right; the body axis is <code>chirality_anterior_node</code> / <code>chirality_posterior_node</code>, else <code>nose</code> / <code>tail_base</code> (alias <code>--chirality-sign-enforce</code>)</td>
 <td><code>none</code>, <code>positive</code>, <code>negative</code></td>
 <td><code>none</code></td>
 </tr>
@@ -11661,7 +11661,7 @@ URL's file name.</p>
 <tr>
 <td><code>--part_model</code></td>
 <td>Part stage</td>
-<td>A part model (centered-instance crop model) run after the pose model on square crops built from each predicted instance's keypoints by <code>--part_crop_rule</code>; its points are appended to that instance. See <a href="../../guides/part-stage/">Part stage</a></td>
+<td>A part model (centered-instance crop model) run after the pose model on square crops built from each predicted instance's keypoints by <code>--part_crop_rule</code>; its points are appended to that instance. The <code>--probpose_*</code> and <code>--chirality_sign_enforce</code> options apply to the main model only. See <a href="../../guides/part-stage/">Part stage</a></td>
 <td><code>PATH</code></td>
 <td>None (no part stage)</td>
 </tr>
