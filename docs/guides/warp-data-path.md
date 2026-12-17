@@ -448,3 +448,6 @@ loader rate with `scripts/ddp_loader_throughput.py` (see [Measuring loader throu
 - Boxes come from linked user boxes or keypoints; `bbox_source: masks` raises.
 - `data_pipeline_fw` caching does not apply: the warp path reads image files itself
   (frames of non-image videos, e.g. `.pkg.slp` or `.mp4`, are read through the labels).
+  Each data-loading process keeps up to 64 video readers open; with frames from more
+  videos, readers are closed and reopened as samples are read (warned once), which
+  slows loading. Frames stored as image files need no open reader.

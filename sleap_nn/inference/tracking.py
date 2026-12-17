@@ -49,6 +49,7 @@ import sleap_io as sio
 from sleap_nn.tracking.mot import APPEARANCE_TRACKERS, VECTOR_REQUIRED_TRACKERS
 from sleap_nn.tracking.mot.detections import has_usable_embedding
 from sleap_nn.tracking.mot.params import MOT_TRACKER_NAMES, MOTParams
+from sleap_nn.tracking.utils import box_area, is_bounding_box
 
 # Default candidate window. Mask tracking uses a larger default than the
 # pose/centroid default because bottom-up segmentation is over-segmented (a
@@ -121,7 +122,7 @@ _OPTION_FLAGS = {"window_size": "tracking_window_size", "mot_params": "mot_param
 _MOT_SIMILARITY = {"oks": "oks", "iou": "iou", "euclidean_dist": "centroid"}
 
 # `--features` values a MOT tracker honors: they pick the carrier.
-_MOT_FEATURES = ("keypoints", "masks")
+_MOT_FEATURES = ("keypoints", "masks", "bboxes")
 
 
 def _flag(name: str) -> str:
@@ -220,8 +221,9 @@ class TrackerConfig:
     ``max_tracks`` (the known animal count: closed-set identity linking),
     ``oks_stddev`` (``None`` = the MOT default), ``scoring_method`` (when
     explicit: ``oks`` / ``iou`` / ``euclidean_dist`` -> ``centroid`` similarity)
-    and ``features`` (``keypoints`` / ``masks``: the carrier). Every option of the
-    other family must stay at its default (see :func:`validate_mot_config`).
+    and ``features`` (``keypoints`` / ``masks`` / ``bboxes``: the carrier). Every
+    option of the other family must stay at its default (see
+    :func:`validate_mot_config`).
     ``link_tracklets`` runs identity linking after either family.
     """
 
@@ -415,10 +417,21 @@ class TrackerConfig:
         return self.features == "embeddings" or self.appearance_weight > 0.0
 
 
-# The two detection carriers of a ``LabeledFrame``: pose instances (``lf.instances``)
-# and segmentation masks (``lf.masks``).
+# The detection carriers of a ``LabeledFrame``: pose instances (``lf.instances``),
+# segmentation masks (``lf.masks``) and bounding boxes (``lf.bboxes``: a box
+# detector's output, or boxes the user labeled). A box linked to a pose
+# (``bbox.instance``) is never tracked on its own: it takes its pose's track
+# (:func:`_inherit_pose_tracks`), so only the UNLINKED boxes form the box carrier.
 POSE_CARRIER = "pose"
 MASK_CARRIER = "mask"
+BBOX_CARRIER = "bbox"
+
+# `--features` value naming each carrier (for messages and way-outs).
+_CARRIER_FEATURES = {
+    POSE_CARRIER: "keypoints",
+    MASK_CARRIER: "masks",
+    BBOX_CARRIER: "bboxes",
+}
 
 # Warn when at least this fraction of the tracked carrier's detections carries no
 # appearance vector: under appearance-only tracking each such detection can never
@@ -442,38 +455,57 @@ class CarrierCounts:
     n_mask: int = 0
     n_pose_with: int = 0
     n_mask_with: int = 0
+    # Unlinked bounding boxes (the box carrier); counted only on request (see
+    # `count_carriers(include_boxes=...)`), so they stay 0 for the callers that
+    # only know the pose and mask carriers.
+    n_bbox: int = 0
+    n_bbox_with: int = 0
 
     def total(self, carrier: str) -> int:
         """Detections on ``carrier``."""
+        if carrier == BBOX_CARRIER:
+            return self.n_bbox
         return self.n_mask if carrier == MASK_CARRIER else self.n_pose
 
     def n_with(self, carrier: str) -> int:
         """Qualifying detections on ``carrier``."""
+        if carrier == BBOX_CARRIER:
+            return self.n_bbox_with
         return self.n_mask_with if carrier == MASK_CARRIER else self.n_pose_with
 
     @property
     def dominant(self) -> Optional[str]:
-        """The carrier holding MORE qualifying detections; ``None`` if neither holds any.
+        """The carrier holding the MOST qualifying detections; ``None`` if none holds any.
 
         Ties go to the pose carrier, the one every tracker option supports (the
-        cull/clean/connect and motion-model options are pose-only).
+        cull/clean/connect and motion-model options are pose-only), then to masks.
         """
-        if not (self.n_pose_with or self.n_mask_with):
-            return None
-        return MASK_CARRIER if self.n_mask_with > self.n_pose_with else POSE_CARRIER
+        ranked = [
+            (self.n_pose_with, POSE_CARRIER),
+            (self.n_mask_with, MASK_CARRIER),
+            (self.n_bbox_with, BBOX_CARRIER),
+        ]
+        best_n, best = max(ranked, key=lambda r: r[0])  # First of a tie wins.
+        return best if best_n else None
 
 
 def count_carriers(
-    labels: sio.Labels, predicate: Callable[[object], bool]
+    labels: sio.Labels,
+    predicate: Callable[[object], bool],
+    include_boxes: bool = False,
 ) -> CarrierCounts:
     """Count each carrier's detections, and those satisfying ``predicate``.
 
     Args:
-        labels: Labels to scan (every frame's ``instances`` and ``masks``).
+        labels: Labels to scan (every frame's ``instances`` and ``masks``, and with
+            ``include_boxes`` its unlinked ``bboxes``).
         predicate: ``detection -> bool``, e.g. "carries an appearance vector"
             (:func:`embedding_carriers`) or "carries a track".
+        include_boxes: Also count the box carrier (the unlinked bounding boxes).
+            Off by default: the callers outside tracking (identity evaluation, the
+            embedding carrier choice) only know the pose and mask carriers.
     """
-    n_pose = n_mask = n_pose_with = n_mask_with = 0
+    n_pose = n_mask = n_pose_with = n_mask_with = n_bbox = n_bbox_with = 0
     for lf in labels.labeled_frames:
         for inst in lf.instances:
             n_pose += 1
@@ -481,9 +513,77 @@ def count_carriers(
         for m in getattr(lf, "masks", None) or []:
             n_mask += 1
             n_mask_with += bool(predicate(m))
+        if include_boxes:
+            for b in _unlinked_boxes(lf):
+                n_bbox += 1
+                n_bbox_with += bool(predicate(b))
     return CarrierCounts(
-        n_pose=n_pose, n_mask=n_mask, n_pose_with=n_pose_with, n_mask_with=n_mask_with
+        n_pose=n_pose,
+        n_mask=n_mask,
+        n_pose_with=n_pose_with,
+        n_mask_with=n_mask_with,
+        n_bbox=n_bbox,
+        n_bbox_with=n_bbox_with,
     )
+
+
+def _unlinked_boxes(lf: sio.LabeledFrame) -> list:
+    """The bounding boxes of ``lf`` not linked to a pose: the box carrier's detections.
+
+    A box linked to a pose instance (``bbox.instance``) takes its pose's track
+    instead of being tracked (:func:`_inherit_pose_tracks`).
+    """
+    return [
+        b
+        for b in getattr(lf, "bboxes", None) or []
+        if getattr(b, "instance", None) is None
+    ]
+
+
+def _has_unlinked_boxes(labels: sio.Labels) -> bool:
+    """Whether any frame holds a bounding box that is not linked to a pose."""
+    return any(_unlinked_boxes(lf) for lf in labels.labeled_frames)
+
+
+def _needs_pose_carrier(config: TrackerConfig) -> bool:
+    """Whether ``config`` (classic tracker) sets an option that only works on poses.
+
+    The motion models and the cull/clean/connect options read keypoints. An
+    appearance blend and identity linking read the tracked object's own re-ID
+    vector, which the embedding model puts on the pose and not on its box.
+    """
+    return bool(
+        config.use_flow
+        or config.use_kalman
+        or _uses_pose_cleanup(config)
+        or config.appearance_weight > 0.0
+        or config.link_tracklets
+    )
+
+
+def _has_boxes_to_track(
+    labels: sio.Labels, config: TrackerConfig, has_predicted_instances: bool
+) -> bool:
+    """Whether ``labels`` hold boxes this run can track.
+
+    The ``has_boxes`` of :func:`resolve_tracked_carrier`.
+    ``features="bboxes"`` uses every box, linked to a pose or not. On labels with
+    predicted poses, the classic tracker keeps tracking the poses themselves when an
+    option needs them (:func:`_needs_pose_carrier`). Otherwise only boxes not linked
+    to a pose count.
+    """
+    if config.features != "bboxes":
+        return _has_unlinked_boxes(labels)
+    if not any(getattr(lf, "bboxes", None) for lf in labels.labeled_frames):
+        return False
+    if not config.is_mot and has_predicted_instances and _needs_pose_carrier(config):
+        logger.info(
+            "--features bboxes: an option of this run works on poses only, so the "
+            "poses are tracked by the box around their visible nodes, and the boxes "
+            "in the labels are not used."
+        )
+        return False
+    return True
 
 
 def _has_embedding(detection) -> bool:
@@ -499,32 +599,55 @@ def _has_embedding(detection) -> bool:
 def embedding_carriers(labels: sio.Labels) -> CarrierCounts:
     """Where the appearance (re-ID) vectors are, per carrier.
 
-    Both carriers -- pose ``Instance`` / ``PredictedInstance`` and
-    ``PredictedSegmentationMask`` -- hold a vector in the single
-    ``identity_embedding`` slot (sleap-io #535). :func:`apply_tracking` routes
-    ``features="embeddings"`` to :attr:`CarrierCounts.dominant`, and checks that the
-    carrier an ``appearance_weight`` blend tracks actually holds vectors.
+    Every carrier -- pose ``Instance`` / ``PredictedInstance``,
+    ``PredictedSegmentationMask`` and ``BoundingBox`` -- holds a vector in the
+    single ``identity_embedding`` slot (sleap-io #535). :func:`apply_tracking`
+    routes ``features="embeddings"`` to :attr:`CarrierCounts.dominant`, and checks
+    that the carrier an ``appearance_weight`` blend tracks actually holds vectors.
     """
-    return count_carriers(labels, _has_embedding)
+    return count_carriers(labels, _has_embedding, include_boxes=True)
 
 
 def resolve_tracked_carrier(
-    features: Optional[str], has_masks: bool, has_predicted_instances: bool
+    features: Optional[str],
+    has_masks: bool,
+    has_predicted_instances: bool,
+    has_boxes: bool = False,
 ) -> str:
     """The carrier :func:`apply_tracking` tracks by geometry.
 
-    The masks (``lf.masks``) when the labels hold masks and either no predicted pose
-    or an explicit ``features="masks"``; the poses otherwise. It is also the carrier
-    an ``appearance_weight`` blend reads its vectors from. (``features="embeddings"``
-    instead follows the vectors to the carrier holding more of them.)
+    In order:
+
+    - the boxes (``lf.bboxes``) for ``features="bboxes"`` when the labels hold boxes;
+    - the masks (``lf.masks``) when the labels hold masks and either no predicted
+      pose or ``features="masks"``;
+    - the boxes when the labels hold unlinked boxes and no predicted pose (a box
+      detector's output, or boxes the user labeled);
+    - the poses otherwise.
+
+    Tracking the boxes tracks every animal once, poses included: by its box when it
+    has one, else by the box around its pose (:func:`_box_detections`).
+
+    ``features="bboxes"`` on labels WITHOUT boxes keeps its historical meaning:
+    the poses are tracked, scored by the box around their visible nodes.
+
+    It is also the carrier an ``appearance_weight`` blend reads its vectors from.
+    (``features="embeddings"`` instead follows the vectors to the carrier holding
+    more of them.)
 
     Args:
         features: The tracker's ``features``.
         has_masks: Whether any frame holds a mask.
         has_predicted_instances: Whether any frame holds a predicted pose.
+        has_boxes: Whether any frame holds a bounding box to track
+            (:func:`_has_boxes_to_track`).
     """
+    if has_boxes and features == "bboxes":
+        return BBOX_CARRIER
     if has_masks and (not has_predicted_instances or features == "masks"):
         return MASK_CARRIER
+    if has_boxes and not has_predicted_instances:
+        return BBOX_CARRIER
     return POSE_CARRIER
 
 
@@ -577,6 +700,43 @@ def resolve_mask_tracking_options(config: TrackerConfig) -> "tuple[str, str]":
     return features, scoring_method
 
 
+def resolve_bbox_tracking_options(config: TrackerConfig) -> "tuple[str, str]":
+    """``(features, scoring_method)`` for tracking the box carrier by geometry.
+
+    Unset (non-explicit) options resolve to ``bboxes`` / ``iou``: the boxes are
+    scored by their own overlap, not by a box computed from a pose.
+
+    Raises:
+        ValueError: An explicit option box tracking cannot honor: another
+            ``features`` / ``scoring_method``, a motion model, or a pose
+            cull/clean/connect option.
+    """
+    scoring_method = config.scoring_method if config.scoring_method_explicit else "iou"
+    features = config.features if config.features_explicit else "bboxes"
+    if features != "bboxes" or scoring_method != "iou":
+        raise ValueError(
+            "Tracking bounding boxes (a box detector's output, or labeled boxes) "
+            "requires features='bboxes' and scoring_method='iou' (got features="
+            f"{features!r}, scoring_method={scoring_method!r}). "
+            "Leave --features/--scoring_method unset to auto-select them."
+        )
+    if config.use_flow or config.use_kalman:
+        raise ValueError(
+            "Bounding-box tracking does not support the classic tracker's motion "
+            "models (--use_flow/--use_kalman), which shift keypoints. The MOT "
+            "trackers (--tracker sort / bytetrack / ocsort / ...) have a Kalman "
+            "motion model built for boxes."
+        )
+    if _uses_pose_cleanup(config):
+        raise ValueError(
+            "Bounding-box tracking does not support the instance cull/clean/connect "
+            "options (tracking_pre_cull_to_target / tracking_clean_instance_count / "
+            "post_connect_single_breaks); these operate on keypoint poses, not "
+            "boxes."
+        )
+    return features, scoring_method
+
+
 def check_embedding_mask_tracking_options(config: TrackerConfig) -> None:
     """Refuse the pose-only options for appearance-only tracking of masks.
 
@@ -596,6 +756,12 @@ def appearance_blend_way_out(vector_carrier: str) -> str:
 
     For a blend that tracks the other carrier, whose detections carry no vector.
     """
+    if vector_carrier == BBOX_CARRIER:
+        return (
+            "Track the boxes instead (`--features bboxes`, blending appearance "
+            "into box IoU), or track by appearance alone (`--features "
+            "embeddings`, which follows the vectors to their carrier)."
+        )
     if vector_carrier == MASK_CARRIER:
         return (
             "Track the masks instead (`--features masks`, blending appearance "
@@ -617,6 +783,7 @@ def check_tracking_plan(
     vector_carrier: Optional[str],
     vectors_from: str = "",
     vectors_kept: bool = False,
+    has_boxes: bool = False,
 ) -> None:
     """Raise what :func:`apply_tracking` will raise, before the labels are tracked.
 
@@ -643,12 +810,17 @@ def check_tracking_plan(
             (``--save_embeddings slp``). Identity linking that cannot read them
             then is not refused (they are not wasted); :func:`apply_tracking`
             warns instead.
+        has_boxes: Whether the labels will hold bounding boxes not linked to a
+            pose (a box detector's output).
 
     Raises:
         ValueError: The plan cannot be tracked.
     """
     _check_explicit_carrier(
-        config, has_masks=has_masks, has_predicted_instances=has_predicted_instances
+        config,
+        has_masks=has_masks,
+        has_predicted_instances=has_predicted_instances,
+        has_boxes=has_boxes,
     )
     if config.is_mot:
         _check_mot_tracking_plan(
@@ -658,18 +830,21 @@ def check_tracking_plan(
             vector_carrier=vector_carrier,
             vectors_from=vectors_from,
             vectors_kept=vectors_kept,
+            has_boxes=has_boxes,
         )
         return
     if config.follows_vector_carrier:
         # Appearance alone follows the vectors to their carrier.
-        if vector_carrier == MASK_CARRIER:
+        if vector_carrier in (MASK_CARRIER, BBOX_CARRIER):
             check_embedding_mask_tracking_options(config)
         return
     tracked = resolve_tracked_carrier(
-        config.features, has_masks, has_predicted_instances
+        config.features, has_masks, has_predicted_instances, has_boxes
     )
     if tracked == MASK_CARRIER:
         resolve_mask_tracking_options(config)
+    elif tracked == BBOX_CARRIER:
+        resolve_bbox_tracking_options(config)
     if (
         config.appearance_weight > 0.0
         and vector_carrier is not None
@@ -691,7 +866,11 @@ def check_tracking_plan(
 
 
 def _check_explicit_carrier(
-    config: TrackerConfig, *, has_masks: bool, has_predicted_instances: bool
+    config: TrackerConfig,
+    *,
+    has_masks: bool,
+    has_predicted_instances: bool,
+    has_boxes: bool = False,
 ) -> None:
     """Refuse an explicit ``features`` naming a carrier the labels do not hold.
 
@@ -711,6 +890,13 @@ def _check_explicit_carrier(
             "--features masks asks to track the segmentation masks, but no frame "
             "holds a mask. Drop --features to track the pose instances."
         )
+    if config.is_mot and config.features == "bboxes" and not has_boxes:
+        # (The classic tracker keeps `--features bboxes` on poses: it then scores
+        # each pose by the box around its visible nodes.)
+        raise ValueError(
+            "--features bboxes asks to track the bounding boxes, but no frame holds "
+            "a box. Drop --features to track the pose instances."
+        )
     if (
         config.is_mot
         and config.features == "keypoints"
@@ -722,15 +908,36 @@ def _check_explicit_carrier(
             "frame holds one (the labels hold segmentation masks). Drop --features, "
             "or pass --features masks, to track the masks."
         )
+    if (
+        config.is_mot
+        and config.features == "keypoints"
+        and has_boxes
+        and not has_predicted_instances
+    ):
+        raise ValueError(
+            "--features keypoints asks to track the predicted pose instances, but no "
+            "frame holds one (the labels hold bounding boxes). Drop --features, "
+            "or pass --features bboxes, to track the boxes."
+        )
 
 
-def _other_carrier(carrier: str) -> str:
+def _other_carrier(carrier: str, counts: Optional[CarrierCounts] = None) -> str:
+    """The carrier other than ``carrier`` holding the most vectors (by ``counts``).
+
+    Without ``counts`` (or when no other carrier holds any), the pose / mask
+    counterpart: masks for the pose and box carriers, poses for the mask carrier.
+    """
+    others = [c for c in (POSE_CARRIER, MASK_CARRIER, BBOX_CARRIER) if c != carrier]
+    if counts is not None:
+        best = max(others, key=counts.n_with)  # First of a tie wins.
+        if counts.n_with(best):
+            return best
     return POSE_CARRIER if carrier == MASK_CARRIER else MASK_CARRIER
 
 
 def _linking_vectors_way_out(vector_carrier: str) -> str:
     """How to make identity linking read vectors that ride on ``vector_carrier``."""
-    flag = "masks" if vector_carrier == MASK_CARRIER else "keypoints"
+    flag = _CARRIER_FEATURES[vector_carrier]
     return f"Pass `--features {flag}` to track (and link) the carrier that holds them."
 
 
@@ -774,7 +981,7 @@ def _vectors_elsewhere_message(
     """Why an appearance tracker cannot read vectors that ride on another carrier."""
     way_out = (
         "Drop --features so the tracker follows the vectors to their carrier, or "
-        f"pass `--features {'masks' if vector_carrier == MASK_CARRIER else 'keypoints'}`."
+        f"pass `--features {_CARRIER_FEATURES[vector_carrier]}`."
     )
     return (
         f"--tracker {config.tracker} associates by appearance, but it tracks the "
@@ -791,6 +998,7 @@ def _check_mot_tracking_plan(
     vector_carrier: Optional[str],
     vectors_from: str = "",
     vectors_kept: bool = False,
+    has_boxes: bool = False,
 ) -> None:
     """The MOT half of :func:`check_tracking_plan` (see there for the arguments).
 
@@ -801,7 +1009,7 @@ def _check_mot_tracking_plan(
     """
     validate_mot_config(config)
     tracked = resolve_tracked_carrier(
-        config.features, has_masks, has_predicted_instances
+        config.features, has_masks, has_predicted_instances, has_boxes
     )
     if config.follows_vector_carrier and vector_carrier is not None:
         tracked = vector_carrier
@@ -977,8 +1185,8 @@ def validate_mot_config(config: TrackerConfig) -> None:
         )
     if config.features_explicit and config.features not in _MOT_FEATURES:
         raise ValueError(
-            f"--tracker {config.tracker} takes --features keypoints or masks (the "
-            f"carrier to track), got {config.features!r}. Choose the geometric "
+            f"--tracker {config.tracker} takes --features keypoints, masks or bboxes "
+            f"(the carrier to track), got {config.features!r}. Choose the geometric "
             "similarity with --scoring_method oks / iou / euclidean_dist."
         )
     # Resolves (and so validates) the MOT parameters, scoring_method included.
@@ -1076,16 +1284,74 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
-def _objects_to_track(lf: sio.LabeledFrame, carrier: str) -> list:
+def _box_of_pose(inst, linked: list):
+    """The box that stands for ``inst`` among its ``linked`` boxes, or ``None``.
+
+    A user box wins over a predicted one, then the higher score. A box without an
+    area (or with NaN corners) cannot be matched, so it never stands for a pose.
+    """
+    usable = [b for b in linked if box_area(b) > 0]
+    if not usable:
+        return None
+    return max(
+        usable, key=lambda b: (not b.is_predicted, getattr(b, "score", None) or 0.0)
+    )
+
+
+def _box_detections(lf: sio.LabeledFrame) -> list:
+    """Every animal of ``lf`` once, as ``(object to track, its pose or None)``.
+
+    For tracking by boxes:
+
+    - a pose with a linked box (``bbox.instance``): the box;
+    - a pose without one: the pose, measured by the box around its visible nodes;
+    - a box without a pose (a detection whose crop gave no pose): the box.
+
+    The poses are those pose tracking would track (the user instances when the frame
+    has any, else the predicted ones); likewise the unlinked boxes. Poses come first:
+    when several detections start a track, the poses do so before the stray boxes.
+    """
+    linked: dict = {}
+    for b in getattr(lf, "bboxes", None) or []:
+        if getattr(b, "instance", None) is not None:
+            linked.setdefault(id(b.instance), []).append(b)
+    detections = []
+    for inst in _objects_to_track(lf, POSE_CARRIER):
+        box = _box_of_pose(inst, linked.get(id(inst), []))
+        detections.append((inst if box is None else box, inst))
+    detections.extend((b, None) for b in _objects_to_track(lf, BBOX_CARRIER))
+    return detections
+
+
+def _tracks_to_poses(lf: sio.LabeledFrame) -> None:
+    """Give each pose tracked by its linked box the track of that box."""
+    for obj, inst in _box_detections(lf):
+        if inst is not None and obj is not inst:
+            inst.track = obj.track
+            inst.tracking_score = obj.tracking_score
+
+
+def _objects_to_track(
+    lf: sio.LabeledFrame, carrier: str, with_poses: bool = False
+) -> list:
     """The detections of ``lf`` a tracker of ``carrier`` is given.
 
     Shared by the MOT pre-pass (``prepare``) and the tracking loop, so both see
     exactly the same objects. Masks: every mask of the frame. Poses: the user
     instances when the frame has any (the predicted ones are passed through
-    untracked), else the predicted instances.
+    untracked), else the predicted instances. Boxes: likewise among the boxes NOT
+    linked to a pose -- the user boxes when the frame has any, else the predicted
+    ones (a linked box takes its pose's track instead). With ``with_poses``, the
+    boxes are those of :func:`_box_detections`: every animal once, poses included.
     """
     if carrier == MASK_CARRIER:
         return list(getattr(lf, "masks", None) or [])
+    if carrier == BBOX_CARRIER and with_poses:
+        return [obj for obj, _ in _box_detections(lf)]
+    if carrier == BBOX_CARRIER:
+        boxes = _unlinked_boxes(lf)
+        user_boxes = [b for b in boxes if not b.is_predicted]
+        return user_boxes if user_boxes else boxes
     if lf.has_user_instances:
         return list(lf.user_instances)
     return list(lf.predicted_instances)
@@ -1259,6 +1525,7 @@ def _link_tracked_video(
     max_tracks: Optional[int],
     time_base: str = "auto",
     body_size: Optional[float] = None,
+    with_poses: bool = False,
 ) -> Dict[str, Any]:
     """Identity linking over one video tracked by the classic tracker, in place.
 
@@ -1276,7 +1543,9 @@ def _link_tracked_video(
     from sleap_nn.tracking.mot.linking import link_tracklets
 
     defaults = {a.name: a.default for a in attrs.fields(MOTParams)}
-    frames = [(lf.frame_idx, _objects_to_track(lf, carrier)) for lf in video_lfs]
+    frames = [
+        (lf.frame_idx, _objects_to_track(lf, carrier, with_poses)) for lf in video_lfs
+    ]
     dets = [
         extract_detections(
             objs,
@@ -1342,7 +1611,7 @@ def _check_mot_vectors(
             "bytetrack / ocsort / sort)."
         )
     if counts.n_with(carrier) == 0:
-        other = _other_carrier(carrier)
+        other = _other_carrier(carrier, counts)
         detail = f" ({counts.n_with(other)} of {counts.total(other)})"
         message = _vectors_elsewhere_message(config, carrier, other, detail)
         if config.tracker in VECTOR_REQUIRED_TRACKERS:
@@ -1364,7 +1633,7 @@ def _warn_linking_vectors_elsewhere(counts: CarrierCounts, carrier: str) -> None
     other carrier (a mask-trained embedder on a pose+mask file) are never read, so
     linking falls back to spatial rules.
     """
-    other = _other_carrier(carrier)
+    other = _other_carrier(carrier, counts)
     if counts.n_with(carrier) or not counts.n_with(other):
         return
     logger.warning(
@@ -1374,6 +1643,136 @@ def _warn_linking_vectors_elsewhere(counts: CarrierCounts, carrier: str) -> None
         f"{counts.total(other)}), so linking uses spatial rules alone. "
         f"{_linking_vectors_way_out(other)}"
     )
+
+
+def _replace_tracked_boxes(
+    lf: sio.LabeledFrame,
+    objs: list,
+    tracked: list,
+    clear_passed_through: bool,
+    keep_untracked: bool = False,
+) -> None:
+    """Put the tracker's output back into ``lf.bboxes``, in place, in frame order.
+
+    ``objs`` are the boxes the tracker was given (:func:`_objects_to_track`) and
+    ``tracked`` the ones it returned (the same objects, with their track set). A
+    given box the tracker did not return is dropped, as an untracked pose is. Every
+    other box (linked to a pose, or a predicted box passed through on a frame
+    whose user boxes were tracked) stays.
+
+    Args:
+        lf: The frame.
+        objs: The boxes given to the tracker.
+        tracked: The boxes it returned.
+        clear_passed_through: Untrack the predicted, unlinked boxes passed through
+            untracked (a MOT run, so the output never mixes two runs' identities).
+        keep_untracked: Keep a given box the tracker did not return, untracked.
+    """
+    given = {id(b) for b in objs}
+    returned = {id(b) for b in tracked}
+    kept = []
+    for b in lf.bboxes:
+        if id(b) in given:
+            if id(b) in returned:
+                kept.append(b)
+            elif keep_untracked:
+                b.track = None
+                b.tracking_score = None
+                kept.append(b)
+            continue
+        if (
+            clear_passed_through
+            and getattr(b, "instance", None) is None
+            and b.is_predicted
+        ):
+            b.track = None
+            b.tracking_score = None
+        kept.append(b)
+    lf.bboxes = kept
+
+
+def _inherit_pose_tracks(lf: sio.LabeledFrame) -> int:
+    """Copy each pose's track onto the bounding boxes linked to it.
+
+    A box linked to a pose instance (``bbox.instance``: top-down-with-boxes output,
+    or a box the user drew for an instance) is never tracked on its own -- it IS
+    that animal, so it takes the pose's track (and tracking score), whatever the
+    pose's track is (``None`` included). Only links to an instance on this frame
+    are followed.
+
+    Returns:
+        How many of the frame's boxes took their pose's track.
+    """
+    on_frame = {id(inst) for inst in lf.instances}
+    n = 0
+    for b in getattr(lf, "bboxes", None) or []:
+        inst = getattr(b, "instance", None)
+        if inst is None or id(inst) not in on_frame:
+            continue
+        b.track = inst.track
+        b.tracking_score = inst.tracking_score if inst.track is not None else None
+        n += 1
+    return n
+
+
+def _log_box_inheritance(n_boxes_inherited: int) -> None:
+    """Warn that the boxes linked to a pose took the pose's track."""
+    if n_boxes_inherited:
+        logger.warning(
+            f"{n_boxes_inherited} bounding box(es) are linked to a pose instance "
+            "(`bbox.instance`): each one uses the same track as its pose instead "
+            "of being tracked on its own."
+        )
+
+
+def _replace_box_detections(
+    lf: sio.LabeledFrame, detections: list, tracked: list, mot: bool
+) -> None:
+    """Put the tracker's output for :func:`_box_detections` back into ``lf``.
+
+    As when tracking poses, the classic tracker drops a pose it did not track
+    (``max_tracks``, ``min_new_track_points``). A box is never dropped from a frame
+    with poses. ``mot`` also clears the tracks of the predicted poses and boxes
+    passed through, so the output never mixes two runs' identities.
+    """
+    returned = {id(obj) for obj in tracked}
+    poses = {id(inst): obj for obj, inst in detections if inst is not None}
+    instances = []
+    for inst in lf.instances:
+        obj = poses.get(id(inst))
+        if obj is None:  # Passed through untracked.
+            if mot:
+                inst.track = None
+                inst.tracking_score = 0.0
+        elif id(obj) not in returned:
+            obj.track = None
+            obj.tracking_score = None
+            continue
+        instances.append(inst)
+    lf.instances = instances
+    _replace_tracked_boxes(
+        lf,
+        [obj for obj, inst in detections if inst is None],
+        tracked,
+        clear_passed_through=mot,
+        keep_untracked=bool(poses),
+    )
+
+
+def _log_box_detections(video_lfs: list) -> None:
+    """Report what a run that tracks by boxes measured each animal by."""
+    n_linked = n_pose = n_stray = 0
+    for lf in video_lfs:
+        for obj, inst in _box_detections(lf):
+            n_linked += inst is not None and obj is not inst
+            n_pose += obj is inst
+            n_stray += inst is None
+    if n_linked or n_pose:
+        logger.info(
+            f"Tracking by bounding boxes: {n_linked} pose(s) by their linked box, "
+            f"{n_pose} pose(s) without a box by the box around their visible nodes, "
+            f"and {n_stray} box(es) without a pose."
+        )
 
 
 def _apply_mot_tracking(
@@ -1400,16 +1799,25 @@ def _apply_mot_tracking(
 
     has_masks = any(getattr(lf, "masks", None) for lf in labels.labeled_frames)
     has_predicted = any(lf.has_predicted_instances for lf in labels.labeled_frames)
+    has_boxes = _has_boxes_to_track(labels, config, has_predicted)
     _check_explicit_carrier(
-        config, has_masks=has_masks, has_predicted_instances=has_predicted
+        config,
+        has_masks=has_masks,
+        has_predicted_instances=has_predicted,
+        has_boxes=has_boxes,
     )
     counts = embedding_carriers(labels) if config.uses_appearance else CarrierCounts()
-    carrier = resolve_tracked_carrier(config.features, has_masks, has_predicted)
+    carrier = resolve_tracked_carrier(
+        config.features, has_masks, has_predicted, has_boxes
+    )
     if config.follows_vector_carrier and counts.dominant is not None:
         # An appearance tracker follows its vectors (a pose+mask file may carry
         # them on either carrier) unless --features chose the carrier.
         carrier = counts.dominant
     _check_mot_vectors(config, counts, carrier)
+    # Tracking by boxes covers the poses too, unless it follows re-ID vectors, which
+    # the poses then do not have.
+    with_poses = carrier == BBOX_CARRIER and not config.follows_vector_carrier
 
     # Skeleton size (pose carrier) decides the "auto" similarity: a single-node
     # (centroid) skeleton is tracked by centroid distance.
@@ -1440,6 +1848,7 @@ def _apply_mot_tracking(
     n_done = 0
     n_poses_inherited = 0
     n_poses_mask_mode = 0
+    n_boxes_inherited = 0
     track_name_offset = 0
     tracker = None
     for video_lfs in per_video:
@@ -1449,7 +1858,12 @@ def _apply_mot_tracking(
         tracker = build_mot_tracker(params, carrier=carrier, n_nodes=n_nodes)
         tracker.track_name_offset = track_name_offset
 
-        frames = [(lf.frame_idx, _objects_to_track(lf, carrier)) for lf in video_lfs]
+        if with_poses:
+            _log_box_detections(video_lfs)
+        frames = [
+            (lf.frame_idx, _objects_to_track(lf, carrier, with_poses))
+            for lf in video_lfs
+        ]
         tracker.prepare(frames)
         for lf, (frame_idx, objs) in zip(video_lfs, frames):
             tracked = tracker.track(objs, frame_idx, image=None)
@@ -1457,6 +1871,10 @@ def _apply_mot_tracking(
                 if objs:
                     lf.masks = tracked
                 n_poses_mask_mode += len(lf.instances)
+            elif with_poses:
+                _replace_box_detections(lf, _box_detections(lf), tracked, mot=True)
+            elif carrier == BBOX_CARRIER:
+                _replace_tracked_boxes(lf, objs, tracked, clear_passed_through=True)
             else:
                 passed_through: list = []
                 if lf.has_user_instances:
@@ -1482,6 +1900,11 @@ def _apply_mot_tracking(
                 # track, which would share a name with one of this run's (M11).
                 _clear_predicted_tracks(lf)
                 n_poses_inherited += _inherit_mask_tracks(lf)
+        # Boxes linked to a pose follow it, once the poses' tracks are final.
+        for lf in video_lfs:
+            if with_poses:
+                _tracks_to_poses(lf)
+            n_boxes_inherited += _inherit_pose_tracks(lf)
 
         resolved = {
             k: v for k, v in tracker.resolved.items() if k not in ("tracker", "params")
@@ -1491,6 +1914,8 @@ def _apply_mot_tracking(
     if not ordered_lfs:
         logger.info("0 frames to track; skipping tracking post-processing.")
     _log_mask_inheritance(n_poses_inherited, n_poses_mask_mode, stale="cleared")
+    if not with_poses:
+        _log_box_inheritance(n_boxes_inherited)
     _finish_tracked_labels(labels, ordered_lfs)
     # After `_finish_tracked_labels`, which lists every tracked video.
     record["videos"] = _video_records(labels, video_entries)
@@ -1579,8 +2004,10 @@ def apply_tracking(
     scores are written onto the input's detections, each frame's tracked carrier
     (``lf.instances`` or ``lf.masks``) is replaced by the tracker's output, frames
     are reordered to ``(video, frame_idx)`` order, and ``labels.tracks`` is rebuilt
-    to the tracks the frames reference. Everything else passes through untouched:
-    the other carrier, ``lf.rois`` / ``lf.centroids`` / ``lf.bboxes``, suggestions,
+    to the tracks the frames reference. A bounding box linked to a pose
+    (``bbox.instance``) takes that pose's track (with a warning) rather than being
+    tracked on its own. Everything else passes through untouched: the other
+    carriers, ``lf.rois`` / ``lf.centroids``, suggestions,
     sessions, identities, provenance -- except an earlier run's
     ``provenance["tracking"]`` record, which no longer describes the tracks and is
     replaced (MOT / identity linking) or removed (snapshot ``labels.provenance``
@@ -1606,6 +2033,11 @@ def apply_tracking(
             linked to exactly one tracked mask (``mask.instance``) inherits that
             mask's track; a MOT tracker first clears every predicted pose's
             stale track (a pose whose mask stays untracked comes out untracked).
+            In box mode (labels holding bounding boxes not linked to a pose, and
+            no predicted pose -- a box detector's output or labeled boxes -- or an
+            explicit ``features="bboxes"``) those boxes are tracked by box IoU:
+            ``lf.bboxes``' user boxes when the frame has any, else its predicted
+            ones.
         config: Tracking configuration.
         progress_callback: Optional ``(processed_frames, total_frames)``
             callback invoked after each frame is tracked.
@@ -1708,18 +2140,24 @@ def apply_tracking(
     # geometry. Decided BEFORE the single-node branch, which resolves POSE defaults
     # and must not run (or log) for a mask-carrier run.
     has_masks = any(getattr(lf, "masks", None) for lf in labels.labeled_frames)
-    is_mask_mode = (
-        resolve_tracked_carrier(
-            config.features,
-            has_masks,
-            any(lf.has_predicted_instances for lf in labels.labeled_frames),
-        )
-        == MASK_CARRIER
+    has_predicted = any(lf.has_predicted_instances for lf in labels.labeled_frames)
+    geometry_carrier = resolve_tracked_carrier(
+        config.features,
+        has_masks,
+        has_predicted,
+        _has_boxes_to_track(labels, config, has_predicted),
     )
+    is_mask_mode = geometry_carrier == MASK_CARRIER
+    # Bounding-box (box carrier) detection: a box detector emits
+    # sio.PredictedBoundingBox into LabeledFrame.bboxes and no pose; boxes the user
+    # labeled are tracked the same way. Tracked by box IoU on the boxes themselves
+    # (`features="bboxes"` reads a box's own extent, not one computed from a pose).
+    is_bbox_mode = geometry_carrier == BBOX_CARRIER
 
     if (
         not is_embedding_mode
         and not is_mask_mode
+        and not is_bbox_mode
         and len(labels.skeletons) == 1
         and len(labels.skeletons[0].nodes) == 1
     ):
@@ -1769,6 +2207,17 @@ def apply_tracking(
             "known animal count via --max_tracks/--tracking_target_instance_count."
         )
 
+    # Bounding-box (box carrier) default resolution.
+    if is_bbox_mode and not is_embedding_mode:
+        # bboxes / iou, or a ValueError for an option box tracking cannot honor.
+        effective_features, effective_scoring_method = resolve_bbox_tracking_options(
+            config
+        )
+        logger.info(
+            "Bounding boxes detected; applying box tracking defaults: "
+            "features='bboxes', scoring_method='iou'."
+        )
+
     # Every appearance rule that does not need the labels -- vector-valued metric
     # for `features='embeddings'`, no motion models, a BOUNDED geometric score to
     # blend into, the weight's range -- is shared with `Tracker.from_config` so the
@@ -1814,9 +2263,11 @@ def apply_tracking(
                 "resulting .slp."
             )
         is_mask_mode = carrier == MASK_CARRIER
-        # Mask-carried embeddings reuse the mask routing (track ``lf.masks``); the
-        # pose-shaped cull/clean/connect ops crash on masks (same as mask_iou mode).
-        if is_mask_mode:
+        is_bbox_mode = carrier == BBOX_CARRIER
+        # Mask- (box-) carried embeddings reuse the mask (box) routing (track
+        # ``lf.masks`` / ``lf.bboxes``); the pose-shaped cull/clean/connect ops
+        # crash on them (same as mask_iou mode).
+        if is_mask_mode or is_bbox_mode:
             check_embedding_mask_tracking_options(config)
         # Appearance-only tracking is for re-identification after occlusions and
         # across sparse frames. `fixed_window` forgets any track absent for more than
@@ -1832,9 +2283,11 @@ def apply_tracking(
             f"candidates_method={effective_candidates_method!r}."
         )
 
-    tracked_carrier = MASK_CARRIER if is_mask_mode else POSE_CARRIER
+    tracked_carrier = (
+        MASK_CARRIER if is_mask_mode else BBOX_CARRIER if is_bbox_mode else POSE_CARRIER
+    )
     if config.appearance_weight > 0.0:
-        other_carrier = POSE_CARRIER if is_mask_mode else MASK_CARRIER
+        other_carrier = _other_carrier(tracked_carrier, vector_counts)
         if vector_counts.dominant is None:
             # `appearance_weight` says "use appearance as a complementary cue", so
             # with no vectors anywhere the blend is a silent no-op byte-identical to
@@ -1873,6 +2326,18 @@ def apply_tracking(
         # all ride on the carrier it does not link.
         _warn_linking_vectors_elsewhere(embedding_carriers(labels), tracked_carrier)
 
+    # Tracking by boxes covers the poses too, unless it follows re-ID vectors, which
+    # the poses then do not have.
+    with_poses = is_bbox_mode and not is_embedding_mode
+
+    def _starts_tracks(obj) -> bool:
+        """With a track limit, a stray box next to predicted poses starts no track.
+
+        Such a box is often a false detection. It may continue a track, but starting
+        one could use up the limit and so delete a real animal's poses.
+        """
+        return not is_bounding_box(obj) or obj.instance is not None
+
     def _new_tracker(track_name_offset: int) -> "Tracker":
         tracker = Tracker.from_config(
             window_size=effective_window_size,
@@ -1902,6 +2367,8 @@ def apply_tracking(
             tracking_pre_cull_iou_threshold=config.tracking_pre_cull_iou_threshold,
         )
         tracker.track_name_offset = track_name_offset
+        if with_poses and has_predicted and effective_max_tracks is not None:
+            tracker.candidate.starts_tracks = _starts_tracks
         return tracker
 
     # Built before the first frame so a config the tracker rejects fails before
@@ -1917,6 +2384,7 @@ def apply_tracking(
     n_done = 0
     n_poses_inherited = 0
     n_poses_mask_mode = 0
+    n_boxes_inherited = 0
     track_name_offset = 0
     linked_videos: list = []
     for video_idx, video_lfs in enumerate(per_video):
@@ -1926,6 +2394,8 @@ def apply_tracking(
             # video 1's last frame. Names continue past the previous video's.
             track_name_offset += max(tracker._track_objects, default=-1) + 1
             tracker = _new_tracker(track_name_offset)
+        if with_poses:
+            _log_box_detections(video_lfs)
         for lf in video_lfs:
             if is_mask_mode:
                 # Track segmentation masks: feed lf.masks through the same tracker
@@ -1940,6 +2410,31 @@ def apply_tracking(
                         image=None,
                     )
                 n_poses_mask_mode += len(lf.instances)
+            elif with_poses:
+                # Track every animal by its box, or by its pose when it has none.
+                # The poses take the tracks once the video is tracked (below).
+                detections = _box_detections(lf)
+                if detections:
+                    tracked = tracker.track(
+                        untracked_instances=[obj for obj, _ in detections],
+                        frame_idx=lf.frame_idx,
+                        image=None,
+                    )
+                    _replace_box_detections(lf, detections, tracked, mot=False)
+            elif is_bbox_mode:
+                # Track the boxes not linked to a pose (duck-typed, like masks);
+                # the poses stay on the frame untouched, and each box linked to
+                # one takes its track once the video is tracked (below).
+                objs = _objects_to_track(lf, BBOX_CARRIER)
+                if objs:
+                    tracked = tracker.track(
+                        untracked_instances=objs,
+                        frame_idx=lf.frame_idx,
+                        image=None,
+                    )
+                    _replace_tracked_boxes(
+                        lf, objs, tracked, clear_passed_through=False
+                    )
             else:
                 instances: list = []
                 if lf.has_user_instances:
@@ -1971,6 +2466,7 @@ def apply_tracking(
                         tracked_carrier,
                         tracker._track_objects,
                         effective_max_tracks,
+                        with_poses=with_poses,
                         **classic_linking_params(config),
                     ),
                 )
@@ -1983,11 +2479,12 @@ def apply_tracking(
                     lf, clear_linked=config.link_tracklets
                 )
 
-        # Cull/connect cleanups are pose-only (and rejected above for mask mode),
+        # Cull/connect cleanups are pose-only (and rejected above for mask / box
+        # mode),
         # and per video like the tracking itself: connecting a break across two
         # videos would join two unrelated identities.
         # Both edit the frames in place.
-        if not is_mask_mode and config.tracking_clean_instance_count > 0:
+        if tracked_carrier == POSE_CARRIER and config.tracking_clean_instance_count > 0:
             cull_instances(
                 video_lfs,
                 config.tracking_clean_instance_count,
@@ -1995,10 +2492,16 @@ def apply_tracking(
             )
             if not config.post_connect_single_breaks:
                 connect_single_breaks(video_lfs, config.tracking_clean_instance_count)
-        if not is_mask_mode and config.post_connect_single_breaks:
+        if tracked_carrier == POSE_CARRIER and config.post_connect_single_breaks:
             connect_single_breaks(
                 video_lfs, max_instances=config.tracking_target_instance_count
             )
+
+        # Boxes linked to a pose follow it, once the poses' tracks are final.
+        for lf in video_lfs:
+            if with_poses:
+                _tracks_to_poses(lf)
+            n_boxes_inherited += _inherit_pose_tracks(lf)
 
     if not ordered_lfs:
         logger.info("0 frames to track; skipping tracking post-processing.")
@@ -2008,6 +2511,8 @@ def apply_tracking(
         n_poses_mask_mode,
         stale="cleared_linked" if config.link_tracklets else "kept",
     )
+    if not with_poses:
+        _log_box_inheritance(n_boxes_inherited)
     _finish_tracked_labels(labels, ordered_lfs)
     if config.link_tracklets:
         labels.provenance[TRACKING_PROVENANCE_KEY] = _json_safe(

@@ -765,6 +765,16 @@ def _recorded_frame_hw(video: "sio.Video") -> tuple:
     return (int(shape[1]), int(shape[2]))
 
 
+def _is_video_file(video: "sio.Video") -> bool:
+    """Whether ``video`` is a video file (``.mp4``, ...), not images or HDF5."""
+    from sleap_io.io.video_reading import MediaVideo
+
+    filename = getattr(video, "filename", None)
+    return isinstance(filename, str) and filename.lower().endswith(
+        tuple(f".{ext.lower().lstrip('.')}" for ext in MediaVideo.EXTS)
+    )
+
+
 @attrs.frozen
 class FrameFit:
     """Fit frames to a model's input size as they are read.
@@ -814,10 +824,16 @@ class FrameFit:
         """
         from sleap_nn.data.resizing import apply_sizematcher, apply_squash_resize
 
-        # Image lists read this from the file header, other videos from `shape`.
-        height, width = video.get_frame_size(frame_idx)
         # (H, W, C), whatever the backend.
-        img = video.get_frame(frame_idx, downscale=self.downscale(height, width))
+        if _is_video_file(video):
+            # Video files have no reduced decode. Asking for the size first would open
+            # the decoder twice: sleap-io 0.10.0a4 closes one opened for metadata.
+            img = video.get_frame(frame_idx)
+            height, width = img.shape[:2]
+        else:
+            # Image lists read this from the file header, other videos from `shape`.
+            height, width = video.get_frame_size(frame_idx)
+            img = video.get_frame(frame_idx, downscale=self.downscale(height, width))
         read_h, read_w = img.shape[:2]  # Full size if there was no reduced decode.
         x = torch.from_numpy(np.ascontiguousarray(img.transpose(2, 0, 1)))
         if self.resize_mode == "squash":

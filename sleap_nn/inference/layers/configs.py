@@ -99,8 +99,34 @@ class PostprocessConfig:
             bottom-up; heavy).
         return_class_vectors: Keep ``(B, I, N, C)`` class logits
             (multi-class top-down).
+        probpose_threshold: Minimum ProbPose ``p_in_crop`` to keep a keypoint
+            (centered-instance models with a ProbPose head); lower ones become
+            ``NaN``. ``None`` (default) means "not given": ``0.5`` when a
+            visibility threshold is in effect (``probpose_vis_threshold`` or
+            ``probpose_drop_occluded``), else off. An explicit ``0.0`` is off.
+        probpose_vis_threshold: ProbPose ``p_visible`` threshold that fills
+            ``Outputs.pred_point_visible`` (``points["visible"]``): occluded
+            points keep finite coordinates with ``visible=False``. ``None``
+            (default) leaves visibility unset. On models trained with sleap-nn
+            0.4.0a5 or earlier, channel 1 means "labelled", not "visible".
+        probpose_drop_occluded: Drop predicted occluded points to ``NaN``
+            instead of keeping them with ``visible=False`` (visibility
+            threshold ``0.5`` when ``probpose_vis_threshold`` is unset).
+        probpose_score_mode: Point score source with a ProbPose head:
+            ``"peak"`` (default), ``"in_crop"``, ``"visible"`` or
+            ``"peak_x_in_crop"``. Replaces only the point scores.
+        probpose_save_metadata: ProbPose outputs written to
+            ``PredictedInstance.metadata``: ``"none"`` (default), ``"eoks"``
+            or ``"all"`` (experimental layout).
         chirality_prior: Handedness prior for view-factored chirality models
             (``"auto"``, ``"positive"``, or ``"negative"``). Default: ``"auto"``.
+        chirality_sign_enforce: Post-hoc 2D handedness guard for top-down
+            keypoints: ``"none"`` (default, does nothing), ``"positive"``
+            (camera below the animal, ventral view) or ``"negative"`` (camera
+            above, dorsal view). Instances whose left/right sign contradicts it
+            get their bilateral channels swapped. Uses the head config's
+            ``chirality_bilateral_pairs`` (``[left, right]``) when set, else
+            the skeleton symmetries.
         pose_nms_oks_threshold: Optional Stage-2 Pose-OKS duplicate suppression
             threshold in ``[0, 1]`` for top-down inference. ``None`` (default)
             disables Pose-NMS completely. When set, instances are suppressed
@@ -125,7 +151,7 @@ class PostprocessConfig:
     dark_blur_sigma: float = 1.0
     max_instances: Optional[int] = None
     bbox_vis_beta: Optional[float] = None
-    probpose_threshold: float = 0.0
+    probpose_threshold: Optional[float] = None
     probpose_vis_threshold: Optional[float] = None
     probpose_drop_occluded: bool = False
     probpose_score_mode: Literal["peak", "in_crop", "visible", "peak_x_in_crop"] = (

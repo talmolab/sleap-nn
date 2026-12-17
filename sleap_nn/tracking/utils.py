@@ -76,8 +76,18 @@ def get_centroid(pred_instance: Union[sio.PredictedInstance, np.ndarray]):
     return centroid
 
 
-def get_bbox(pred_instance: Union[sio.PredictedInstance, np.ndarray]):
-    """Return the bounding box coordinates for the `PredictedInstance` object."""
+def get_bbox(
+    pred_instance: Union[sio.PredictedInstance, "sio.BoundingBox", np.ndarray],
+):
+    """Return ``[xmin, ymin, xmax, ymax]`` for a detection.
+
+    A bounding box (``sio.UserBoundingBox`` / ``sio.PredictedBoundingBox``, the
+    ``"bboxes"`` feature on the box carrier) gives its own extent: the box itself,
+    or the axis-aligned extent of a rotated one. A pose instance (or a points
+    array) gives the extent of its visible nodes.
+    """
+    if is_bounding_box(pred_instance):
+        return np.asarray(pred_instance.bounds, dtype=np.float64)
     points = (
         pred_instance.numpy()
         if not isinstance(pred_instance, np.ndarray)
@@ -112,6 +122,31 @@ def _segmentation_mask_types() -> tuple:
     would load the classes eagerly for every importer of this module).
     """
     return (sio.PredictedSegmentationMask, sio.SegmentationMask)
+
+
+def is_bounding_box(obj) -> bool:
+    """True if ``obj`` is a bounding box (``sio.UserBoundingBox`` / ``PredictedBoundingBox``).
+
+    Box tracking flows ``sio.BoundingBox`` objects through the same code paths as
+    pose instances and masks; this predicate dispatches the box-specific geometry
+    (the box's own extent, no ``.numpy()`` keypoints).
+    """
+    return isinstance(obj, _bounding_box_types())
+
+
+@functools.lru_cache(maxsize=None)
+def _bounding_box_types() -> tuple:
+    """The sleap-io bounding-box base class, resolved once (see ``_segmentation_mask_types``)."""
+    return (sio.BoundingBox,)
+
+
+def box_area(obj) -> float:
+    """Axis-aligned area (px) of a bounding box's extent; 0 for an empty/NaN box."""
+    x1, y1, x2, y2 = (float(v) for v in obj.bounds)
+    w, h = x2 - x1, y2 - y1
+    if not (np.isfinite(w) and np.isfinite(h)) or w < 0 or h < 0:
+        return 0.0
+    return w * h
 
 
 class MaskFeature:
@@ -198,13 +233,22 @@ def count_valid_points(obj) -> int:
     """Number of valid points used to gate track spawning/matching.
 
     For a keypoint instance this is the count of non-NaN nodes; for a
-    segmentation mask there are no keypoints, so the mask area (foreground px)
-    is the analogous "support" measure (``min_new_track_points`` /
+    segmentation mask (or a bounding box) there are no keypoints, so the area
+    (foreground px; the box's extent) is the analogous "support" measure (``min_new_track_points`` /
     ``min_match_points`` then read as a pixel-area threshold; default 0 keeps
     every non-empty mask and drops empty ones).
     """
     if is_segmentation_mask(obj):
         return int(obj.area)
+    if is_bounding_box(obj) and getattr(obj, "instance", None) is not None:
+        # A box that stands for its pose: the thresholds are about the pose.
+        return count_valid_points(obj.instance)
+    if is_bounding_box(obj):
+        # A box has no keypoints either: its area is the support measure, as for a
+        # mask. A valid box always counts at least 1 (a sub-pixel box is still a
+        # detection), an empty / NaN box 0.
+        area = box_area(obj)
+        return max(1, int(area)) if area > 0 else 0
     points = obj if isinstance(obj, np.ndarray) else obj.numpy()
     return int((~np.isnan(points).any(axis=1)).sum())
 

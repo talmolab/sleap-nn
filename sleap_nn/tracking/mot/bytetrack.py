@@ -244,7 +244,7 @@ class ByteTracker(BaseMOTTracker):
 
         Args:
             params: Resolved :class:`~sleap_nn.tracking.mot.params.MOTParams`.
-            carrier: ``"pose"`` or ``"mask"``.
+            carrier: ``"pose"``, ``"mask"`` or ``"bbox"``.
             n_nodes: Skeleton size for pose detections (``None`` if unknown).
         """
         super().__init__(params, carrier=carrier, n_nodes=n_nodes)
@@ -562,7 +562,7 @@ class BoTSORTTracker(ByteTracker):
 
         Args:
             params: Resolved :class:`~sleap_nn.tracking.mot.params.MOTParams`.
-            carrier: ``"pose"`` or ``"mask"``.
+            carrier: ``"pose"``, ``"mask"`` or ``"bbox"``.
             n_nodes: Skeleton size for pose detections (``None`` if unknown).
         """
         super().__init__(params, carrier=carrier, n_nodes=n_nodes)

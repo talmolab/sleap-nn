@@ -1993,3 +1993,49 @@ class TestTrainCommandInProcess:
         )
         assert cfg.trainer_config.run_name == "orig-1"
         assert cfg.trainer_config.max_epochs == 3
+
+
+def test_train_cli_prefix_map_loads_labels_without_open_readers(
+    sample_config, tmp_path, small_robot_minimal, small_robot_minimal_video, monkeypatch
+):
+    """`--prefix-map` (like `--video-paths` / `--video-path-map`) loads the labels
+    lazily: the videos point at the new files and no reader is left open."""
+    import shutil
+
+    import sleap_nn.cli as cli_module
+    import sleap_nn.train as train_module
+
+    from sleap_nn.cli import cli
+
+    sample_config.data_config.train_labels_path = [small_robot_minimal.as_posix()]
+    sample_config.data_config.val_labels_path = None
+    sample_config.trainer_config.run_name = "lazy_prefix_map"
+    OmegaConf.save(sample_config, (Path(tmp_path) / "test_config.yaml").as_posix())
+    old = Path(small_robot_minimal_video)  # where `sio.load_slp` finds it
+    new = tmp_path / "moved" / old.name
+    new.parent.mkdir()
+    shutil.copy(old, new)
+
+    seen = {}
+    monkeypatch.setattr(cli_module, "_get_num_devices_from_config", lambda cfg: 1)
+    monkeypatch.setattr(
+        train_module, "run_training", lambda **kw: seen.update(kw) or None
+    )
+    result = CliRunner().invoke(
+        cli,
+        [
+            "train",
+            "--config-dir",
+            str(tmp_path),
+            "--config-name",
+            "test_config",
+            "--prefix-map",
+            old.parent.as_posix(),
+            new.parent.as_posix(),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    (labels,) = seen["train_labels"]
+    vid = labels.videos[0]
+    assert Path(vid.filename).as_posix() == new.as_posix()
+    assert vid.backend is None and vid.open_backend

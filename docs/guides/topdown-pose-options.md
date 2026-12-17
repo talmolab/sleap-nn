@@ -178,8 +178,8 @@ Two additional warp-path augmentations live under `augmentation_config.geometric
 ## ProbPose head
 
 `head_configs.centered_instance.confmaps.probpose_head: true` adds a small head
-predicting, per node, whether the point is inside the crop, labelled, and outside
-the crop (ProbPose, Purkrabek and Matas, CVPR 2025), trained with a binary
+predicting, per node, whether the point is inside the crop, visible and inside
+the crop, and outside the crop (ProbPose, Purkrabek and Matas, CVPR 2025), trained with a binary
 cross-entropy weighted by `probpose_loss_weight`. `probpose_eoks_head: true` also
 predicts each crop's expected OKS (`probpose_eoks_loss_weight`). The warp dataset
 emits the targets, so these heads need `crop_pipeline: warp`: with the legacy
@@ -190,8 +190,49 @@ and `Outputs.pred_probpose_eoks`), and `--probpose_threshold` /
 `probpose_threshold=`) drops points whose in-crop probability falls below the
 threshold on both checkpoints and exported models.
 
+Channel 1 means "visible and inside the crop" since sleap-nn 0.4.0a6 (PR 969).
+Models trained with 0.4.0a5 or earlier predict "labelled, has a location" on it,
+so on them the visibility options below do not threshold visibility.
+
+More inference options (all off by default; checkpoints, `--flip_test` and
+refined-peaks exports; they apply to the main model only, not to a
+`--part_model` stage):
+
+- `--probpose_vis_threshold T` (`probpose_vis_threshold=`): `points["visible"]`
+  is `p_visible >= T`. Occluded points keep their coordinates with
+  `visible=False`. Absent / out-of-crop points (`p_in_crop < 0.5`) become `NaN`
+  unless `--probpose_threshold` is given (`0` keeps them).
+- `--probpose_drop_occluded`: occluded points become `NaN` too (threshold `0.5`
+  when `--probpose_vis_threshold` is not set).
+- `--probpose_score_mode {peak,in_crop,visible,peak_x_in_crop}`: the source of
+  the point scores. Only point scores change; instance scores stay the same.
+- `--probpose_save_metadata {none,eoks,all}`: write `probpose_eoks` (and, with
+  `all`, JSON per-point `probpose_in_crop` / `probpose_visible` /
+  `probpose_oob`) to `PredictedInstance.metadata`. `all` is **experimental**:
+  its JSON layout will move to per-point columns.
+
+`visible=False` points with coordinates, and saved metadata, make a default
+`Labels.save` write SLP format 3.0, which sleap-io < 0.10 cannot open (pass
+`slp_version="v2"` for the older layout, which loses them). `Instance.numpy()`
+returns `NaN` for such points unless called with `invisible_as_nan=False`. These
+options on a model with no ProbPose output log a warning and do nothing.
+
 `cosine_head: true` replaces the confidence-map head's output convolution with a
 cosine-similarity one (`cosine_scale`).
+
+Two training options adjust what the ProbPose head and the confidence maps
+learn from occluded points. `data_config.preprocessing.probpose_vis_ignore_files` lists
+training or validation files (matched as `file_scales` keys are) whose visibility
+flags are not meaningful, for example 3D reprojections: their `visible` target
+gets no loss, while in-crop and out-of-crop stay trained. Each entry must match
+exactly one file. `data_config.supervise_occluded_exclude_nodes` lists node name
+patterns (`fnmatch` wildcards such as `"*paw*"`, matched against the whole name)
+whose occluded points with estimated coordinates get no confidence-map loss, for
+nodes whose estimates are unreliable; the ProbPose head still trains on them, and
+they still count for the crop box and `instance_filter`. It needs
+`node_loss_mask: true`, and a pattern that matches no node is warned about. Both
+are experimental, need `crop_pipeline: warp`, and are saved to
+`training_config.yaml` only when set.
 
 ## ImCorr sub-pixel refinement head
 
@@ -255,6 +296,26 @@ model_config:
   Predictions also expose `Outputs.pred_chirality`. In-graph permutation is
   skipped during training and ONNX/JIT tracing so exported graphs stay
   static-shape and caller-controllable post-graph.
+
+### Post-hoc chirality sign enforcement
+
+For models without a view-factored chirality head, `--chirality_sign_enforce`
+(Python: `chirality_sign_enforce=`, `PostprocessConfig.chirality_sign_enforce`)
+fixes left/right swaps when the camera side is known: `positive` = camera below
+the animal (ventral view), `negative` = camera above (dorsal view), `none`
+(default) does nothing. Per instance, the mean signed sine of
+`(anterior - posterior) x (left - right)` over the bilateral pairs is compared
+with the target, and the bilateral channels (keypoints, scores, ProbPose
+outputs, visibility and returned confmaps) are swapped when it contradicts it.
+The pairs are `chirality_bilateral_pairs` (`[left, right]`) when the head config
+sets them, and the swap then uses exactly those pairs; otherwise the measured
+pairs are the skeleton symmetries whose nodes carry left/right tokens and the
+swap uses all symmetries. The axis is `chirality_anterior_node` /
+`chirality_posterior_node`, else nodes named `nose` / `tail_base`. Missing
+geometry logs a warning and disables it; a skeleton where a node has two
+symmetry partners (and no configured pairs) raises. It applies to top-down
+centered-instance models (main model only, not a `--part_model` stage); on other
+models it logs a warning and does nothing.
 
 ### Files exempt from the swap
 
@@ -480,7 +541,8 @@ both from external runtimes and natively through `sleap-nn predict` /
   - `peak_vals` `(batch, nodes)`: each node's maximum confidence-map value;
   - `imcorr_xy` `(batch, nodes, 2)`: image-correlated refined coordinates in crop
     pixels (only when `imcorr_head: true`);
-  - `probpose` `(batch, nodes, 3)` (sigmoid: in crop, labelled, outside the crop)
+  - `probpose` `(batch, nodes, 3)` (sigmoid: in crop, visible and in crop,
+    outside the crop)
     and `probpose_eoks` `(batch, 1)` (sigmoid), when the ProbPose heads are
     present;
   - `chirality` `(batch, 1)` (sigmoid), when `chirality_head: true` (in-graph

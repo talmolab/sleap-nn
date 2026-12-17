@@ -46,7 +46,7 @@ def build_mot_tracker(
 
     Args:
         params: Resolved parameters (see :meth:`MOTParams.for_tracker`).
-        carrier: ``"pose"`` or ``"mask"``.
+        carrier: ``"pose"``, ``"mask"`` or ``"bbox"``.
         n_nodes: Skeleton size for pose detections (``None`` if unknown).
 
     Returns:

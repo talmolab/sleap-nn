@@ -1034,19 +1034,7 @@ def train(
         val_labels = None
 
         if options_used == 1:
-            # Load train labels
-            train_labels = [
-                sio.load_slp(path) for path in cfg.data_config.train_labels_path
-            ]
-
-            # Load val labels if they exist
-            if (
-                cfg.data_config.val_labels_path is not None
-                and len(cfg.data_config.val_labels_path) > 0
-            ):
-                val_labels = [
-                    sio.load_slp(path) for path in cfg.data_config.val_labels_path
-                ]
+            from sleap_nn.training.model_trainer import ModelTrainer
 
             # Build replacement arguments based on option used
             if has_video_paths:
@@ -1058,14 +1046,22 @@ def train(
             else:  # has_prefix_map
                 replace_kwargs = {"prefix_map": prefix_map}
 
-            # Apply replacement to train labels
-            for labels in train_labels:
-                labels.replace_filenames(**replace_kwargs)
+            # Loaded like `train_labels_path` is (`ModelTrainer._load_lazy`): no
+            # video reader stays open per video; readers open on first read.
+            train_labels = [
+                ModelTrainer._load_lazy(path, replace_kwargs)
+                for path in cfg.data_config.train_labels_path
+            ]
 
-            # Apply replacement to val labels if they exist
-            if val_labels:
-                for labels in val_labels:
-                    labels.replace_filenames(**replace_kwargs)
+            # Load val labels if they exist
+            if (
+                cfg.data_config.val_labels_path is not None
+                and len(cfg.data_config.val_labels_path) > 0
+            ):
+                val_labels = [
+                    ModelTrainer._load_lazy(path, replace_kwargs)
+                    for path in cfg.data_config.val_labels_path
+                ]
 
         run_training(
             config=cfg,
@@ -2104,13 +2100,19 @@ _DETECTION_STACK_CARRIERS = (
     ("centroid", "pose"),
     ("centered_instance", "pose"),
     ("multi_class_topdown", "pose"),
+    # A box detector alone emits boxes; with a pose model (top-down with boxes)
+    # the stack emits poses (listed first) and each box takes its pose's track.
+    ("bbox_centernet", "bbox"),
+    ("bbox_ssd", "bbox"),
+    ("bbox_detr", "bbox"),
 )
 
 
 def _detection_stack_output(detection_dirs, centroid_only: bool = False):
     """``(carrier, model_types)`` a fused route's detection stack will emit.
 
-    ``carrier`` is ``"pose"`` or ``"mask"`` (see ``_DETECTION_STACK_CARRIERS``), or
+    ``carrier`` is ``"pose"``, ``"mask"`` or ``"bbox"`` (see
+    ``_DETECTION_STACK_CARRIERS``), or
     ``None`` when it cannot be determined (an export directory, an unreadable
     config, an unknown model type): the early check it feeds then stays silent and
     ``apply_tracking`` validates the real labels.
@@ -2173,7 +2175,12 @@ def _check_fused_tracking_early(
         predict_embedding_carrier,
     )
     from sleap_nn.inference.loaders import _load_training_config
-    from sleap_nn.inference.tracking import MASK_CARRIER, check_tracking_plan
+    from sleap_nn.inference.tracking import (
+        BBOX_CARRIER,
+        MASK_CARRIER,
+        POSE_CARRIER,
+        check_tracking_plan,
+    )
 
     carrier, types = _detection_stack_output(detection_dirs, centroid_only)
     if carrier is None:
@@ -2191,7 +2198,12 @@ def _check_fused_tracking_early(
         check_tracking_plan(
             tracker_config,
             has_masks=carrier == MASK_CARRIER,
-            has_predicted_instances=carrier != MASK_CARRIER,
+            has_predicted_instances=carrier == POSE_CARRIER,
+            # Top-down with boxes: a MOT tracker's `--features bboxes` tracks each
+            # pose by its box. (The classic tracker can fall back to the poses, so
+            # nothing about the boxes is refused up front.)
+            has_boxes=carrier == BBOX_CARRIER
+            or (tracker_config.is_mot and any(t.startswith("bbox_") for t in types)),
             vector_carrier=vector_carrier,
             vectors_from="the only carrier the detection stack emits",
             vectors_kept=vectors_kept,
@@ -4674,8 +4686,9 @@ def _common_inference_options(f):
             type=float,
             default=None,
             help="Minimum ProbPose in-crop probability to retain predicted "
-            "keypoints (centered_instance models with ProbPose head). Default: "
-            "0.0 (disabled).",
+            "keypoints (centered_instance models with ProbPose head); lower ones "
+            "become NaN. 0 turns it off. Default: off, or 0.5 when "
+            "--probpose_vis_threshold or --probpose_drop_occluded is set.",
         ),
         click.option(
             "--probpose_vis_threshold",
@@ -4685,7 +4698,10 @@ def _common_inference_options(f):
             default=None,
             help="ProbPose visibility threshold in [0, 1] used to populate "
             "per-point PredictedInstance.points['visible'] (True=visible, "
-            "False=occluded while retaining finite xy). Default: off (None).",
+            "False=occluded while retaining finite xy). Absent / out-of-crop "
+            "points (p_in_crop < 0.5 unless --probpose_threshold is given) "
+            "become NaN. Models trained with sleap-nn 0.4.0a5 or earlier "
+            "predict 'labelled', not 'visible', on this channel. Default: off.",
         ),
         click.option(
             "--probpose_drop_occluded",
@@ -4719,7 +4735,8 @@ def _common_inference_options(f):
             default=None,
             help="Persist ProbPose outputs in PredictedInstance.metadata: "
             "'none' (default), 'eoks' (instance E[OKS] scalar), or 'all' "
-            "(E[OKS] plus per-point in_crop/visible/oob probabilities).",
+            "(E[OKS] plus per-point in_crop/visible/oob probabilities; "
+            "experimental: its JSON layout will move to per-point columns).",
         ),
         click.option(
             "--chirality_view",
@@ -4737,9 +4754,12 @@ def _common_inference_options(f):
             type=click.Choice(["none", "positive", "negative"], case_sensitive=False),
             default=None,
             help="Optional post-hoc 2D handedness sign guard on bilateral "
-            "keypoints: 'none' (default), 'positive' (bottom/ventral camera), "
-            "or 'negative' (top/dorsal camera). Swaps L/R channels only when "
-            "an instance's observed 2D cross-product sign contradicts the target.",
+            "keypoints: 'none' (default), 'positive' (camera below the animal, "
+            "ventral view), or 'negative' (camera above, dorsal view). Swaps L/R "
+            "channels only when an instance's observed 2D cross-product sign "
+            "contradicts the target. Pairs: the head config's "
+            "chirality_bilateral_pairs ([left, right]) when set, else the "
+            "skeleton symmetries.",
         ),
         click.option(
             "--pose_nms_oks_threshold",
@@ -5181,7 +5201,9 @@ def _common_inference_options(f):
                 "A part model (centered-instance crop model) run after the pose "
                 "model on square crops built from each predicted instance's "
                 "keypoints by --part_crop_rule; its points are appended to that "
-                "instance. Default: no part stage. See the docs page 'Part stage'."
+                "instance. The --probpose_* and --chirality_sign_enforce options "
+                "apply to the main model only. Default: no part stage. See the "
+                "docs page 'Part stage'."
             ),
         ),
         click.option(

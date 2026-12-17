@@ -284,22 +284,35 @@ class ModelTrainer:
         return model_trainer
 
     @staticmethod
-    def _load_lazy(path: str) -> sio.Labels:
+    def _load_lazy(path: str, replace_kwargs: Optional[dict] = None) -> sio.Labels:
         """Load a `.slp` without keeping its video readers open.
 
         Loads with `open_videos=False` and sets `open_backend=True` on every video,
         so readers open on first frame access instead of all at once (with many
         video files, opening every reader up front can spawn a very large number of
         decoder threads and memory maps). Videos whose shape is unknown are opened
-        once to read it and closed again.
+        once to read it and closed again. A video file that is missing at its
+        recorded path but sits next to the `.slp` is used from there, as
+        `sio.load_slp` with open videos does.
 
         Args:
             path: Path to the `.slp` / `.pkg.slp` file.
+            replace_kwargs: Optional `sio.Labels.replace_filenames` arguments
+                (`new_filenames`, `filename_map` or `prefix_map`), applied before
+                the videos are set up, without opening them.
 
         Returns:
             The loaded `sio.Labels`.
         """
         lb = sio.load_slp(path, open_videos=False)
+        for v in lb.videos:
+            fn = v.filename
+            if isinstance(fn, str) and fn and "://" not in fn and not Path(fn).exists():
+                candidate = Path(path).parent / Path(fn).name
+                if candidate.is_file():
+                    v.replace_filename(candidate.as_posix(), open=False)
+        if replace_kwargs:
+            lb.replace_filenames(**replace_kwargs, open_videos=False)
         for v in lb.videos:
             # Embedded pkg.slp videos store backend_metadata["filename"] = "."
             # when loaded with open_videos=False. Resolve "." to the source

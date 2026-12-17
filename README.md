@@ -79,3 +79,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | ie
 > uv sync --upgrade
 > ```
 > This will upgrade all installed packages in your environment to the latest available versions compatible with your `pyproject.toml`.
+
+## License
+
+BSD 3-Clause License. See [`LICENSE`](LICENSE) for details. Code adapted from other projects is listed with its licenses in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

@@ -35,6 +35,7 @@ detections on ``lf.masks``.
 
 from __future__ import annotations
 
+import copy
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -298,22 +299,47 @@ def _rebuild_labels(
                 inst is None and id(m) in selected_ids
             ):
                 masks.append(m)
+        # Boxes and centroids (crop boxes, ignore boxes, centroid targets) follow
+        # their linked instance like masks; unlinked ones belong to the frame.
+        kept = [
+            [
+                a
+                for a in getattr(src_lf, attr, None) or []
+                if _linked_instance(a, src_instances) is None
+                or id(_linked_instance(a, src_instances)) in kept_instance_ids
+            ]
+            for attr in ("bboxes", "centroids")
+        ]
+        bboxes, centroids = kept
         new_frames.append(
             sio.LabeledFrame(
                 video=src_lf.video,
                 frame_idx=src_lf.frame_idx,
                 instances=instances,
                 masks=masks,
+                bboxes=bboxes,
+                centroids=centroids,
                 is_negative=src_lf.is_negative,
+                # e.g. `balanced_sampler.frame_weight_key`'s per-frame weights.
+                metadata=copy.deepcopy(getattr(src_lf, "metadata", None) or {}),
             )
         )
 
-    return sio.Labels(
+    out = sio.Labels(
         labeled_frames=new_frames,
         videos=list(source.videos),
         skeletons=list(source.skeletons),
         tracks=list(source.tracks),
     )
+    # Like sleap-io's own splits: the source's provenance minus "filename", which
+    # is recorded as "source_labels" (per-file options such as `file_scales` match
+    # files through it).
+    prov = dict(source.provenance or {})
+    filename = prov.pop("filename", None)
+    out.provenance = copy.deepcopy(prov)
+    if filename is not None or "source_labels" not in out.provenance:
+        out.provenance["source_labels"] = filename
+    return out
 
 
 def split_labels_train_val(

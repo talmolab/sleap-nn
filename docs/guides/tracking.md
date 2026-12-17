@@ -34,8 +34,8 @@ These options belong to the `classic` tracker (`--tracker classic`, the default)
 | `--min_new_track_points` | Min points for new track | `INT` | `0` |
 | `--candidates_method` | Candidate selection method | `fixed_window`, `local_queues` | `fixed_window` (`local_queues` for `--features embeddings` and mask tracking) |
 | `--min_match_points` | Min non-NaN points for matching | `INT` | `0` |
-| `--features` | Features for matching | `keypoints`, `centroids`, `bboxes`, `masks`, `embeddings` | `keypoints` (`centroids` for single-node skeletons, `masks` for segmentation-only output) |
-| `--scoring_method` | Similarity scoring method | `oks`, `cosine_sim`, `iou`, `mask_iou`, `euclidean_dist` | `oks` (`euclidean_dist` for single-node skeletons, `mask_iou` for masks, `cosine_sim` for `--features embeddings`) |
+| `--features` | Features for matching | `keypoints`, `centroids`, `bboxes`, `masks`, `embeddings` | `keypoints` (`centroids` for single-node skeletons, `masks` for segmentation-only output, `bboxes` for [bounding boxes](#bounding-boxes)) |
+| `--scoring_method` | Similarity scoring method | `oks`, `cosine_sim`, `iou`, `mask_iou`, `euclidean_dist` | `oks` (`euclidean_dist` for single-node skeletons, `mask_iou` for masks, `iou` for bounding boxes, `cosine_sim` for `--features embeddings`) |
 | `--appearance_weight` | Blend appearance (re-ID vector cosine) into the geometric score: `(1 - w) * geometry + w * appearance`. `0.15-0.5` is the measured range; needs embeddings in the input ([details](embedding-tracking.md#blending-appearance-with-geometry)) | `FLOAT` in `[0, 1]` | `0.0` (geometry only) |
 | `--euclidean_scale` | Pixel length scale mapping an `euclidean_dist` score to a bounded similarity, `exp(-distance / scale)`. Required with `--appearance_weight` when the score is `euclidean_dist` (centroid-only detections auto-select it); ignored otherwise | `FLOAT` (px) | `None` |
 | `--scoring_reduction` | Score reduction method | `mean`, `max`, `robust_quantile` | `mean` |
@@ -213,13 +213,66 @@ continuous video prefer a geometric `--features` with `--appearance_weight`. See
 [embedding (re-ID) tracking guide](embedding-tracking.md) for the full workflow,
 including running the embedding model and tracking in one command.
 
+### Bounding boxes
+
+The boxes in a file (`LabeledFrame.bboxes`) are tracked on their own: the boxes a
+[box detector](bbox-detection.md) predicts, or boxes you labeled.
+
+```bash
+# Detect and track in one command:
+sleap-nn predict -i video.mp4 -m models/my_detector/ -t
+# Track the boxes already in a file:
+sleap-nn predict -i boxes.slp -t
+# Any MOT tracker works on boxes too:
+sleap-nn predict -i boxes.slp -t --tracker bytetrack
+```
+
+The run tracks by boxes when the file holds boxes and no predicted pose, or with
+`--features bboxes` when it holds boxes. With `--tracker classic`, `--features`
+and `--scoring_method` left unset become `bboxes` and `iou`. The IoU is that of the
+boxes themselves (the axis-aligned extent of a rotated box), not of a box drawn
+around a pose. A frame with user-labeled boxes tracks those, and passes its
+predicted boxes through untracked, as for poses.
+
+**Boxes and poses in one file.** Tracking by boxes tracks every animal once:
+
+| On a frame, the animal has | It is tracked by |
+|---|---|
+| a pose and a box linked to it (`bbox.instance`) | the box; the pose gets the same track |
+| a pose without a box | the box around the pose's visible nodes |
+| a box without a pose | the box |
+
+The last case is common in the output of a top-down model with boxes, where a
+detection can give no pose. The animal then keeps its track through that frame. With
+`--tracker classic` and `--max_tracks`, a box without a pose can continue a track but
+not start one when the file has predicted poses, so a false detection cannot use up
+the limit; it stays in the file without a track.
+
+Without `--features bboxes`, a file with predicted poses is tracked by its poses.
+Each linked box takes its pose's track, and the other boxes stay untracked.
+
+On a file **without** boxes, `--features bboxes` tracks the poses by the box around
+their visible nodes with `--tracker classic`. With a MOT tracker it is an error; those
+compare poses by that box by default. On a file with predicted poses, the classic
+tracker also tracks the poses that way, and leaves the boxes unused, when an option
+needs the poses: `--use_flow`, `--use_kalman`, the cull/clean/connect options,
+`--appearance_weight` or `--link_tracklets`.
+
+On a file without predicted poses, box tracking refuses the options it cannot honor:
+`--use_flow` and `--use_kalman`, which shift keypoints (the MOT trackers have a Kalman motion
+model for boxes), and the pose cull/clean/connect options
+(`--tracking_pre_cull_to_target`, `--tracking_clean_instance_count`,
+`--post_connect_single_breaks`). The appearance trackers (`deepsort`,
+`strongsort`, `botsort`, `deepocsort`) need re-ID vectors on the boxes
+themselves (`identity_embedding`).
+
 ---
 
 ## Modern MOT trackers
 
 Besides `classic`, `--tracker` accepts seven standard tracking-by-detection
 ("MOT") algorithms. Each is a native numpy/scipy implementation, adapted to pose
-instances and segmentation masks:
+instances, segmentation masks and [bounding boxes](#bounding-boxes):
 
 ```bash
 sleap-nn predict -i video.mp4 -m models/centroid/ -m models/centered_instance/ \
@@ -314,7 +367,7 @@ Every MOT option defaults to *unset*, which means the tracker's
 | `--mot_param KEY=VALUE` | Override any [MOT parameter](#mot-parameter-overrides). Repeatable, and accepts `preset=paper`. With `--tracker classic`, only `time_base` and `body_size`, together with `--link_tracklets`: the classic tracker's identity linking reads them. | — |
 | `--scoring_method` | Geometric [similarity](#geometric-similarity): `iou`, `oks`, or `euclidean_dist` (centroid). | `auto` |
 | `--oks_stddev FLOAT` | Per-keypoint spread used by `--scoring_method oks`. Refused with any other similarity, which would ignore it. | `0.1` |
-| `--features` | Carrier to track: `keypoints` (pose instances) or `masks`. Left unset, the masks are tracked when the file has masks but no predicted poses. Appearance trackers track whichever carrier holds more re-ID vectors. Naming a carrier the labels do not hold is an error. | auto |
+| `--features` | Carrier to track: `keypoints` (pose instances), `masks` or `bboxes` (every animal by its box, or by its pose when it has none; see [Bounding boxes](#bounding-boxes)). Left unset, the masks are tracked when the file has masks but no predicted poses, else the boxes when it has boxes but no predicted poses. Appearance trackers track whichever carrier holds more re-ID vectors. Naming a carrier the labels do not hold is an error. | auto |
 
 The following combinations are refused with an error rather than silently
 ignored. Checks that do not need the labels run before any inference:
@@ -428,7 +481,7 @@ own:
 | `preset` | `animal` | all | `animal` or `paper`. |
 | `similarity` | `auto` | all | `auto`, `iou`, `oks` or `centroid`: the same choice as `--scoring_method`, under the MOT names. |
 | `score_mode` | `auto` | all | Detection score: `auto` (mean point score), `instance` or `none` (all 1.0). See [Detection scores](#detection-scores). `none` is currently settable only from Python: `--mot_param score_mode=none` is rejected ("score_mode cannot be None"). |
-| `box_padding` | `0.1` | all | Padding added to each side of a keypoint or mask box, as a fraction of `max(w, h)`. |
+| `box_padding` | `0.1` | all | Padding added to each side of a keypoint, mask or bounding box, as a fraction of `max(w, h)`. |
 | `kalman` | `xysr` for `sort` / `ocsort`, `xywh` for the rest | all | Replace the tracker's own filter with `xywh`, `xyah` or `xysr`. |
 | `time_base` | `auto` | all, identity linking | `frames` or `steps`. See [Time base](#time-base). Also read by the classic tracker's identity linking. |
 | `normalize_scores` | `true` (`paper`: `false`) | all | Divide each detection score by the video's 95th-percentile score before the score thresholds apply. `false` compares raw scores. |
@@ -461,7 +514,8 @@ The score thresholds compare against one confidence per detection, chosen by
 
 - `auto` (default). A predicted pose scores the **mean confidence of its visible
   keypoints**; if none of them has a finite score, the instance score is used. A
-  predicted mask scores its `score`. A user-labeled `Instance` scores 1.0.
+  predicted mask or box scores its `score`. A user-labeled `Instance`, mask or box
+  scores 1.0.
 - `instance`. The detection's own `score` (1.0 if it has none).
 - `none`. Every detection scores 1.0, which turns the score logic off. Use it for
   curated detections, such as ground-truth poses saved as predictions. The CLI
@@ -500,7 +554,7 @@ selects the similarity:
 
 | `--scoring_method` | similarity | between |
 |---|---|---|
-| unset (`auto`) | `iou` for masks; `centroid` for single-node skeletons; `iou` otherwise | |
+| unset (`auto`) | `iou` for masks and bounding boxes; `centroid` for single-node skeletons; `iou` otherwise | |
 | `iou` | IoU of padded boxes | the track's predicted box and the detection's box (the extent of the visible keypoints, or the mask's bounding box, padded by `box_padding`). On masks this is **bounding-box** IoU, not pixel IoU. For poses, ByteTrack and BoT-SORT take the larger of that IoU and the **shared-node IoU**: the IoU of the boxes of only the nodes visible on both sides (at least 2), on the detection and on the track's predicted pose. A partly occluded pose's box spans only its visible nodes, while the track's box keeps the full body, so without it an occluded, low-score animal would never match in the low-score stage. |
 | `oks` | OKS with spread `--oks_stddev` (default 0.1) | the detection's keypoints and the track's predicted pose: its last pose shifted by the Kalman-predicted displacement. Requires poses with at least 2 nodes; on masks it falls back to `iou`, and on single-node skeletons to `centroid`, with a warning. |
 | `euclidean_dist` | centroid: `exp(-d² / (2 s²))` with `s = body_size / 2` | the predicted box center and the detection's box center. `body_size` is calibrated per video ([Body size](#body-size)). |
@@ -822,8 +876,9 @@ Note: Omit `--model_paths` for track-only mode.
 Each video is tracked independently: a track never spans two videos, and track
 names continue across videos (`track_0`, `track_1` in the first; `track_2`, … in the
 next) so no two videos share one. Everything tracking does not assign -- masks
-on a pose-tracked file, ROIs, centroids, suggestions -- is carried through to the
-output unchanged.
+on a pose-tracked file, boxes not linked to a pose, ROIs, centroids, suggestions --
+is carried through to the output unchanged. A box linked to a pose takes the
+pose's track.
 
 With specific frames:
 

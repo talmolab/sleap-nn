@@ -256,7 +256,8 @@ Key tensor fields (shape convention: `B`=batch, `I`=max instances,
 | `pred_centroids` | `(B, I, 2)` | Centroids (top-down / centroid-only) |
 | `pred_centroid_values` | `(B, I)` | Centroid confidence |
 | `instance_scores` | `(B, I)` | Per-instance score |
-| `pred_probpose` | `(B, I, N, 3)` | ProbPose per-node probabilities (in-crop, labelled, outside-crop; when enabled) |
+| `pred_probpose` | `(B, I, N, 3)` | ProbPose per-node probabilities (in-crop, visible and in-crop, outside-crop; when enabled). Models trained with 0.4.0a5 or earlier predict "labelled" in channel 1 |
+| `pred_point_visible` | `(B, I, N)` | ProbPose visibility (with `probpose_vis_threshold`). Written as `points["visible"]`: occluded points keep their coordinates, `Instance.numpy()` returns `NaN` for them unless `invisible_as_nan=False`, and a default save writes SLP format 3.0 |
 | `pred_probpose_eoks` | `(B, I, 1)` | ProbPose predicted expected OKS (when `probpose_eoks_head: true`) |
 | `pred_chirality` | `(B, I, 1)` | ChiralityHead predicted handedness probability (when `chirality_head: true`) |
 | `pred_query_features` | `(B, I, D)` | Final `bbox_detr` decoder query embeddings aligned with `pred_bboxes` (opt-in with `return_features=True`) |

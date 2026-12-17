@@ -5573,118 +5573,132 @@ class SingleInstanceTiledDataset(BaseDataset):
         return sample
 
 
-class InfiniteDataLoader(DataLoader):
-    """Dataloader that reuses workers for infinite iteration.
-
-    This dataloader extends the PyTorch DataLoader to provide infinite recycling of workers, which improves efficiency
-    for training loops that need to iterate through the dataset multiple times without recreating workers.
-
-    The iterator (and with it the workers) is created on the first ``__iter__``,
-    not in ``__init__``, so the first pass over the sampler uses the epoch
-    Lightning set for it (e.g. the resumed epoch). Each later pass advances an
-    epoch-aware sampler itself (see :class:`_RepeatSampler`), because the workers
-    prefetch the next pass's first batches before Lightning's ``set_epoch``.
-
-    Attributes:
-        batch_sampler (_RepeatSampler): A sampler that repeats indefinitely.
-        iterator (Optional[Iterator]): The iterator from the parent DataLoader
-            (``None`` until the first ``__iter__``).
-        len_dataloader (Optional[int]): Number of minibatches to be generated. If `None`, this is set to len(dataset)/batch_size.
-
-    Methods:
-        __len__: Return the length of the batch sampler's sampler.
-        __iter__: Create a sampler that repeats indefinitely.
-        __del__: Ensure workers are properly terminated.
-        reset: Reset the iterator, useful when modifying dataset settings during training.
-
-    Examples:
-        Create an infinite dataloader for training
-        >>> dataset = CenteredInstanceDataset(...)
-        >>> dataloader = InfiniteDataLoader(dataset, batch_size=16, shuffle=True)
-        >>> for batch in dataloader:  # Infinite iteration
-        >>>     train_step(batch)
-
-    Source: https://github.com/ultralytics/ultralytics/blob/main/ultralytics/data/build.py
-    """
-
-    def __init__(self, len_dataloader: Optional[int] = None, *args: Any, **kwargs: Any):
-        """Initialize the InfiniteDataLoader with the same arguments as DataLoader."""
-        super().__init__(*args, **kwargs)
-        object.__setattr__(self, "batch_sampler", _RepeatSampler(self.batch_sampler))
-        self.iterator = None
-        self.len_dataloader = len_dataloader
-
-    def __len__(self) -> int:
-        """Return the length of the batch sampler's sampler."""
-        # set the len to required number of steps per epoch as Lightning Trainer
-        # doesn't use the `__iter__` directly but instead uses the length to set
-        # the number of steps per epoch. If this is just set to len(sampler), then
-        # it only iterates through the samples in the dataset (and doesn't cycle through)
-        # if the required steps per epoch is more than batches in dataset.
-        return (
-            self.len_dataloader
-            if self.len_dataloader is not None
-            else len(self.batch_sampler.sampler)
-        )
-
-    def __iter__(self) -> Iterator:
-        """Create an iterator that yields indefinitely from the underlying iterator."""
-        if self.iterator is None:
-            self.iterator = super().__iter__()
-        while True:
-            yield next(self.iterator)
-
-    def __del__(self):
-        """Ensure that workers are properly terminated when the dataloader is deleted."""
-        try:
-            if not hasattr(self.iterator, "_workers"):
-                return
-            for w in self.iterator._workers:  # force terminate
-                if w.is_alive():
-                    w.terminate()
-            self.iterator._shutdown_workers()  # cleanup
-        except Exception:
-            pass
-
-    def reset(self):
-        """Reset the iterator to allow modifications to the dataset during training."""
-        self.iterator = self._get_iterator()
-
-
 class _RepeatSampler:
-    """Sampler that repeats forever for infinite iteration.
+    """Batch sampler that replays a wrapped batch sampler without end.
 
-    This sampler wraps another sampler and yields its contents indefinitely, allowing for infinite iteration
-    over a dataset without recreating the sampler.
-
-    An epoch-aware sampler (one with ``set_epoch``, e.g. ``DistributedSampler``,
-    either this sampler or the one inside its ``BatchSampler``) is set to one epoch
-    more for each pass: pass ``k`` uses the epoch it had when iteration started,
-    plus ``k``. Persistent workers start a pass a few batches before Lightning's
-    ``set_epoch`` for that epoch, so waiting for Lightning would repeat the
-    previous epoch's order.
+    Each pass over the wrapped sampler advances the epoch of whichever
+    sampler in the chain exposes ``set_epoch`` (the batch sampler itself or
+    the index sampler it draws from). Pass ``k`` uses the epoch that sampler
+    had when iteration began plus ``k``. The epoch is set here rather than
+    left to Lightning because persistent workers already request the next
+    pass's indices before Lightning's ``set_epoch`` call arrives.
 
     Attributes:
-        sampler (Dataset.sampler): The sampler to repeat.
-
-    Source: https://github.com/ultralytics/ultralytics/blob/main/ultralytics/data/build.py
+        sampler: The wrapped batch sampler.
     """
 
-    def __init__(self, sampler: Any):
-        """Initialize the _RepeatSampler with a sampler to repeat indefinitely."""
+    def __init__(self, sampler):
+        """Wrap a batch sampler.
+
+        Args:
+            sampler: Batch sampler to replay; yields lists of indices.
+        """
         self.sampler = sampler
 
-    def __iter__(self) -> Iterator:
-        """Iterate over the sampler indefinitely, yielding its contents."""
-        inner = self.sampler
-        if not hasattr(inner, "set_epoch"):
-            inner = getattr(inner, "sampler", None)
-        epoch = getattr(inner, "epoch", None) if hasattr(inner, "set_epoch") else None
+    def _epoch_owner(self):
+        """Return the first sampler in the chain with ``set_epoch``, or None."""
+        for candidate in (self.sampler, getattr(self.sampler, "sampler", None)):
+            if candidate is not None and callable(
+                getattr(candidate, "set_epoch", None)
+            ):
+                return candidate
+        return None
+
+    def __iter__(self):
+        """Yield batches pass after pass, setting the epoch before each pass."""
+        owner = self._epoch_owner()
+        first_epoch = 0 if owner is None else int(getattr(owner, "epoch", 0) or 0)
+        pass_idx = 0
         while True:
-            if epoch is not None:
-                inner.set_epoch(epoch)
-                epoch += 1
-            yield from iter(self.sampler)
+            if owner is not None:
+                owner.set_epoch(first_epoch + pass_idx)
+            produced = False
+            for batch in self.sampler:
+                produced = True
+                yield batch
+            if not produced:
+                # An empty pass would otherwise spin forever.
+                return
+            pass_idx += 1
+
+    def __len__(self):
+        """Number of batches in one pass of the wrapped sampler."""
+        return len(self.sampler)
+
+
+class InfiniteDataLoader(DataLoader):
+    """``DataLoader`` whose single iterator (and worker pool) spans all epochs.
+
+    Iteration never ends; Lightning stops it by step count, taking the steps
+    per epoch from ``len()``. The batch sampler is wrapped in
+    :class:`_RepeatSampler` (``loader.batch_sampler``, with the original at
+    ``loader.batch_sampler.sampler``). The underlying iterator is created on
+    the first ``__iter__`` call so the first pass sees the epoch Lightning has
+    already set on the sampler (e.g. after a resume); later calls continue it.
+
+    Attributes:
+        len_dataloader: Fixed length reported by ``len()``, or None.
+        iterator: The shared batch iterator, or None before the first
+            ``__iter__`` call and after :meth:`reset`.
+    """
+
+    def __init__(self, len_dataloader: Optional[int] = None, *args, **kwargs):
+        """Build the loader.
+
+        Args:
+            len_dataloader: Value for ``len()``. If None, the number of batches
+                in one pass over the data.
+            *args: Positional arguments for ``torch.utils.data.DataLoader``.
+            **kwargs: Keyword arguments for ``torch.utils.data.DataLoader``.
+                Either ``batch_size`` (not None) or ``batch_sampler`` is
+                required, since batches are drawn from a batch sampler.
+        """
+        # Set first so cleanup works even if DataLoader.__init__ raises.
+        self.iterator = None
+        self.len_dataloader = len_dataloader
+        super().__init__(*args, **kwargs)
+        if self.batch_sampler is None:
+            raise ValueError(
+                "InfiniteDataLoader needs batching: pass batch_size or batch_sampler."
+            )
+        # DataLoader.__setattr__ refuses a new batch_sampler once initialized,
+        # so install the wrapper directly in the instance dict.
+        object.__setattr__(self, "batch_sampler", _RepeatSampler(self.batch_sampler))
+
+    def __len__(self) -> int:
+        """Steps per epoch: ``len_dataloader`` if set, else batches per pass."""
+        if self.len_dataloader is not None:
+            return self.len_dataloader
+        return super().__len__()
+
+    def __iter__(self):
+        """Return the shared iterator, creating it on first use."""
+        if self.iterator is None:
+            self.iterator = self._get_iterator()
+        return self.iterator
+
+    def reset(self) -> None:
+        """Discard the current iterator so the next pass starts a fresh one.
+
+        New workers are started on the next ``__iter__`` call, so changes to
+        the dataset made since then take effect.
+        """
+        self._stop_iterator()
+
+    def _stop_iterator(self) -> None:
+        """Shut down the current iterator's workers, if any, and drop it."""
+        current = self.__dict__.get("iterator")
+        self.__dict__["iterator"] = None
+        shutdown = getattr(current, "_shutdown_workers", None)
+        if shutdown is not None:
+            shutdown()
+
+    def __del__(self):
+        """Stop worker processes; never raise (also at interpreter exit)."""
+        try:
+            self._stop_iterator()
+        except Exception:
+            pass
 
 
 def _masks_to_frame_canvas(
@@ -10506,10 +10520,10 @@ def get_train_val_dataloaders(
         # Use a plain DataLoader (NOT InfiniteDataLoader): the GroupAwareBatchSampler
         # is already epoch-bounded (yields `batches_per_epoch` batches per __iter__,
         # re-randomized each epoch via its rng), so the infinite-recycling wrapper is
-        # unnecessary. Critically, InfiniteDataLoader eagerly creates its worker
-        # iterator + wraps the sampler in an infinite _RepeatSampler, which deadlocks
-        # under Lightning with num_workers>0; the plain loader iterates with workers
-        # correctly (so heavy CPU/skia aug can be parallelized).
+        # unnecessary. An earlier InfiniteDataLoader that built its worker iterator
+        # eagerly deadlocked here under Lightning with num_workers>0; the plain
+        # loader iterates with workers correctly (so heavy CPU/skia aug can be
+        # parallelized).
         train_nw = config.trainer_config.train_data_loader.num_workers
         val_nw = config.trainer_config.val_data_loader.num_workers
         train_data_loader = DataLoader(
