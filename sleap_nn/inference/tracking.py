@@ -571,21 +571,26 @@ def resolve_tracked_carrier(
     has_masks: bool,
     has_predicted_instances: bool,
     has_boxes: bool = False,
+    mot: bool = False,
 ) -> str:
     """The carrier :func:`apply_tracking` tracks by geometry.
 
     In order:
 
     - the boxes (``lf.bboxes``, unlinked) for ``features="bboxes"`` when the labels
-      hold such boxes;
+      hold such boxes and, with the classic tracker, no predicted pose;
     - the masks (``lf.masks``) when the labels hold masks and either no predicted
       pose or ``features="masks"``;
     - the boxes when the labels hold unlinked boxes and no predicted pose (a box
       detector's output, or boxes the user labeled);
     - the poses otherwise.
 
-    ``features="bboxes"`` on labels WITHOUT boxes keeps its historical meaning:
-    the poses are tracked, scored by the box around their visible nodes.
+    With the classic tracker, ``features="bboxes"`` on labels with predicted poses
+    keeps its historical meaning: the poses are tracked, scored by the box around
+    their visible nodes. That holds next to unlinked boxes too, which top-down
+    output with boxes has wherever a detection gave no pose: one such box must not
+    leave every pose untracked. The MOT trackers have no such meaning to keep, so
+    there it always names the boxes.
 
     It is also the carrier an ``appearance_weight`` blend reads its vectors from.
     (``features="embeddings"`` instead follows the vectors to the carrier holding
@@ -596,8 +601,9 @@ def resolve_tracked_carrier(
         has_masks: Whether any frame holds a mask.
         has_predicted_instances: Whether any frame holds a predicted pose.
         has_boxes: Whether any frame holds a bounding box not linked to a pose.
+        mot: Whether a MOT tracker does the tracking, not the classic one.
     """
-    if has_boxes and features == "bboxes":
+    if has_boxes and features == "bboxes" and (mot or not has_predicted_instances):
         return BBOX_CARRIER
     if has_masks and (not has_predicted_instances or features == "masks"):
         return MASK_CARRIER
@@ -965,7 +971,7 @@ def _check_mot_tracking_plan(
     """
     validate_mot_config(config)
     tracked = resolve_tracked_carrier(
-        config.features, has_masks, has_predicted_instances, has_boxes
+        config.features, has_masks, has_predicted_instances, has_boxes, mot=True
     )
     if config.follows_vector_carrier and vector_carrier is not None:
         tracked = vector_carrier
@@ -1617,6 +1623,17 @@ def _log_box_inheritance(n_boxes_inherited: int) -> None:
         )
 
 
+def _warn_untracked_poses(labels: sio.Labels) -> None:
+    """Warn that tracking the boxes leaves the poses of ``labels`` untracked."""
+    n_poses = sum(len(lf.instances) for lf in labels.labeled_frames)
+    if n_poses:
+        logger.warning(
+            f"Tracking the bounding boxes that are not linked to a pose: the "
+            f"{n_poses} pose(s) in these labels are not tracked, and keep the tracks "
+            "they had."
+        )
+
+
 def _apply_mot_tracking(
     labels: sio.Labels,
     config: TrackerConfig,
@@ -1650,7 +1667,7 @@ def _apply_mot_tracking(
     )
     counts = embedding_carriers(labels) if config.uses_appearance else CarrierCounts()
     carrier = resolve_tracked_carrier(
-        config.features, has_masks, has_predicted, has_boxes
+        config.features, has_masks, has_predicted, has_boxes, mot=True
     )
     if config.follows_vector_carrier and counts.dominant is not None:
         # An appearance tracker follows its vectors (a pose+mask file may carry
@@ -1745,6 +1762,8 @@ def _apply_mot_tracking(
         logger.info("0 frames to track; skipping tracking post-processing.")
     _log_mask_inheritance(n_poses_inherited, n_poses_mask_mode, stale="cleared")
     _log_box_inheritance(n_boxes_inherited)
+    if carrier == BBOX_CARRIER:
+        _warn_untracked_poses(labels)
     _finish_tracked_labels(labels, ordered_lfs)
     # After `_finish_tracked_labels`, which lists every tracked video.
     record["videos"] = _video_records(labels, video_entries)
@@ -2310,6 +2329,8 @@ def apply_tracking(
         stale="cleared_linked" if config.link_tracklets else "kept",
     )
     _log_box_inheritance(n_boxes_inherited)
+    if is_bbox_mode:
+        _warn_untracked_poses(labels)
     _finish_tracked_labels(labels, ordered_lfs)
     if config.link_tracklets:
         labels.provenance[TRACKING_PROVENANCE_KEY] = _json_safe(

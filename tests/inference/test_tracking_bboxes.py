@@ -115,8 +115,11 @@ def test_resolve_tracked_carrier_boxes():
     assert resolve_tracked_carrier("keypoints", False, False, True) == BBOX_CARRIER
     # Poses win when there are predicted poses (and no explicit bboxes).
     assert resolve_tracked_carrier("keypoints", False, True, True) == POSE_CARRIER
-    # An explicit `bboxes` tracks the boxes even next to poses and masks.
-    assert resolve_tracked_carrier("bboxes", True, True, True) == BBOX_CARRIER
+    # An explicit `bboxes` tracks the boxes next to masks, and with a MOT tracker next
+    # to poses. The classic tracker tracks the poses, scored by the box around them.
+    assert resolve_tracked_carrier("bboxes", True, False, True) == BBOX_CARRIER
+    assert resolve_tracked_carrier("bboxes", True, True, True, mot=True) == BBOX_CARRIER
+    assert resolve_tracked_carrier("bboxes", False, True, True) == POSE_CARRIER
     # Masks keep priority over boxes when there is no predicted pose.
     assert resolve_tracked_carrier("keypoints", True, False, True) == MASK_CARRIER
     # `bboxes` on labels without boxes: the historical pose-box feature.
@@ -355,11 +358,32 @@ def test_unlinked_boxes_next_to_poses_are_left_alone(skeleton, video):
     assert unlinked and all(b.track is None for b in unlinked)
 
 
-def test_explicit_bboxes_tracks_unlinked_boxes_next_to_poses(skeleton, video):
-    """`--features bboxes` tracks the unlinked boxes; linked ones still follow
-    their (untracked here) pose."""
+def test_classic_explicit_bboxes_tracks_poses_next_to_unlinked_boxes(skeleton, video):
+    """A box without a pose (a detection whose crop gave none) must not leave every
+    pose untracked: classic `--features bboxes` scores poses by the box around them."""
     labels = _make_linked_labels(skeleton, video, unlinked=True)
+    # One unlinked box in the whole file is enough to trigger the mix-up.
+    for lf in labels.labeled_frames[1:]:
+        lf.bboxes = [b for b in lf.bboxes if b.instance is not None]
     out = apply_tracking(labels, TrackerConfig(features="bboxes", scoring_method="iou"))
+    assert all(inst.track is not None for lf in out for inst in lf.instances)
+    assert len(out.tracks) == 2
+    unlinked = [b for lf in out for b in lf.bboxes if b.instance is None]
+    assert len(unlinked) == 1 and unlinked[0].track is None
+    linked = [b for lf in out for b in lf.bboxes if b.instance is not None]
+    assert linked and all(b.track is b.instance.track for b in linked)
+
+
+def test_mot_explicit_bboxes_tracks_unlinked_boxes_next_to_poses(
+    skeleton, video, caplog
+):
+    """With a MOT tracker, `--features bboxes` tracks the unlinked boxes; linked ones
+    still follow their (untracked here) pose, and the run says so."""
+    labels = _make_linked_labels(skeleton, video, unlinked=True)
+    out = apply_tracking(
+        labels, _box_cfg(tracker="sort", features="bboxes", features_explicit=True)
+    )
+    assert "12 pose(s) in these labels are not tracked" in caplog.text
     unlinked = [b for lf in out for b in lf.bboxes if b.instance is None]
     assert unlinked and all(b.track is not None for b in unlinked)
     assert len({b.track.name for b in unlinked}) == 1
@@ -395,6 +419,7 @@ def test_box_mode_linked_box_follows_user_instance(skeleton, video, caplog):
     assert {_lane_of(b) for b in unlinked} == {"A", "B"}
     assert all(b.track is not None and b.track is not mouse for b in unlinked)
     assert "uses the same track as its pose" in caplog.text
+    assert "4 pose(s) in these labels are not tracked" in caplog.text
 
 
 # ──────────────────────────────────────────────────────────────────────

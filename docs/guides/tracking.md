@@ -227,8 +227,10 @@ sleap-nn predict -i boxes.slp -t
 sleap-nn predict -i boxes.slp -t --tracker bytetrack
 ```
 
-The boxes are tracked when the file holds boxes and no predicted pose, or with
-`--features bboxes` when it holds boxes. With `--tracker classic`, `--features`
+The boxes are tracked when the file holds boxes and no predicted pose. With a
+[MOT tracker](#modern-mot-trackers), `--features bboxes` also tracks the boxes of a
+file that has predicted poses; the poses are then not tracked, and the run logs a
+warning. With `--tracker classic`, `--features`
 and `--scoring_method` left unset become `bboxes` and `iou`. The IoU is that of the
 boxes themselves (the axis-aligned extent of a rotated box), not of a box drawn
 around a pose. A frame with user-labeled boxes tracks those, and passes its
@@ -240,10 +242,10 @@ tracking, it takes its pose's track and tracking score, and the run logs a warni
 saying how many boxes did. On a file with predicted poses, the poses are tracked
 and every linked box follows its pose.
 
-On a file **without** boxes, `--features bboxes` keeps its older meaning with
+On a file with predicted poses, `--features bboxes` keeps its older meaning with
 `--tracker classic`: the poses are tracked, scored by the box around their
-visible nodes. With a MOT tracker it is an error, since there are no boxes to
-track.
+visible nodes, and boxes not linked to a pose stay untracked. With a MOT tracker it
+is an error when there are no boxes to track.
 
 Box tracking refuses the options it cannot honor: `--use_flow` and
 `--use_kalman`, which shift keypoints (the MOT trackers have a Kalman motion
