@@ -9806,6 +9806,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#v040a6" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v0.4.0a6
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#v040a5" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10164,6 +10175,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#v040a6" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v0.4.0a6
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#v040a5" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10478,6 +10500,37 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="v040a6"><a href="https://github.com/talmolab/sleap-nn/releases/tag/v0.4.0a6">v0.4.0a6</a><a class="headerlink" href="#v040a6" title="Permanent link">&para;</a></h2>
+<h2>Overview</h2>
+<p><code>sleap-nn</code> <code>v0.4.0a6</code> is the seventh pre-release of the 0.4.0 series. Predicting on projects with hundreds of videos no longer runs out of memory, bounding boxes can be tracked, and top-down models with a ProbPose head can report which points are occluded.</p>
+<h2>Installation</h2>
+<p>Plain <code>pip install sleap-nn</code> keeps installing the stable 0.3 line. To get this pre-release:</p>
+<div class="highlight highlight-source-shell notranslate position-relative overflow-auto" data-snippet-clipboard-copy-content="# uv: name sleap-io's pre-release as well (0.10.0a3 or newer is required)
+uv tool install &quot;sleap-nn==0.4.0a6&quot; --with &quot;sleap-io&gt;=0.10.0a3&quot; --torch-backend auto
+
+# pip
+pip install &quot;sleap-nn==0.4.0a6&quot;"><pre><span class="pl-c"><span class="pl-c">#</span> uv: name sleap-io's pre-release as well (0.10.0a3 or newer is required)</span>
+uv tool install <span class="pl-s"><span class="pl-pds">"</span>sleap-nn==0.4.0a6<span class="pl-pds">"</span></span> --with <span class="pl-s"><span class="pl-pds">"</span>sleap-io&gt;=0.10.0a3<span class="pl-pds">"</span></span> --torch-backend auto
+
+<span class="pl-c"><span class="pl-c">#</span> pip</span>
+pip install <span class="pl-s"><span class="pl-pds">"</span>sleap-nn==0.4.0a6<span class="pl-pds">"</span></span></pre></div>
+<h2>Highlights</h2>
+<ul>
+<li><strong>Predicting on projects with many videos (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="6986990934" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/967" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/967/hovercard" href="https://github.com/talmolab/sleap-nn/pull/967">#967</a>).</strong> <code>sleap-nn predict</code> on a <code>.slp</code> kept up to two decoders open for every video. It now keeps at most 8 videos open. With 60 videos, peak memory went from 3.9 GB to 1.0 GB, with the same predictions.</li>
+<li><strong>Tracking bounding boxes (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="7057619132" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/976" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/976/hovercard" href="https://github.com/talmolab/sleap-nn/pull/976">#976</a>, <a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="7067007637" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/980" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/980/hovercard" href="https://github.com/talmolab/sleap-nn/pull/980">#980</a>).</strong> <code>sleap-nn predict -t</code> now gives tracks to the boxes of a box detector (<code>bbox_centernet</code>, <code>bbox_ssd</code>, <code>bbox_detr</code>), and to the boxes in a <code>.slp</code> without predicted poses. It works with <code>--tracker classic</code>, <code>sort</code>, <code>bytetrack</code> and <code>ocsort</code>; the appearance trackers need re-ID vectors already on the boxes. On a file with poses and boxes, <code>--features bboxes</code> tracks each animal by its box, or by its pose when it has no box, so an animal keeps its track through a frame where no pose was found.</li>
+<li><strong>Occluded points from ProbPose models (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="7041629123" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/969" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/969/hovercard" href="https://github.com/talmolab/sleap-nn/pull/969">#969</a>, <a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="7041630750" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/971" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/971/hovercard" href="https://github.com/talmolab/sleap-nn/pull/971">#971</a>, <a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="7057294869" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/975" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/975/hovercard" href="https://github.com/talmolab/sleap-nn/pull/975">#975</a>; experimental).</strong> Models with a ProbPose head learn which points are visible, occluded or outside the crop. <code>--probpose_vis_threshold</code> marks occluded points, <code>--probpose_drop_occluded</code> removes them, <code>--probpose_score_mode</code> picks the point score, and <code>--probpose_save_metadata</code> saves the probabilities.</li>
+<li><strong>Left/right check from the camera side (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="7041631470" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/972" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/972/hovercard" href="https://github.com/talmolab/sleap-nn/pull/972">#972</a>, <a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="7057294869" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/975" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/975/hovercard" href="https://github.com/talmolab/sleap-nn/pull/975">#975</a>).</strong> <code>--chirality_sign_enforce positive</code> (camera below the animal) or <code>negative</code> (camera above) swaps left and right points of animals whose handedness can't be right for that view.</li>
+<li><strong>Training (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="7041629911" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/970" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/970/hovercard" href="https://github.com/talmolab/sleap-nn/pull/970">#970</a>, <a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="7057770687" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/977" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/977/hovercard" href="https://github.com/talmolab/sleap-nn/pull/977">#977</a>).</strong> Videos are opened when they are first read. <code>frame_weight_key</code> works with <code>crop_pipeline: warp</code> and with <code>data_config.split</code>.</li>
+</ul>
+<h2>Changes to note</h2>
+<p>Full list: <a href="https://nn.sleap.ai/v0.4.0a6/guides/upgrading-0.4/#between-04-pre-releases" rel="nofollow">Between 0.4 pre-releases</a>.</p>
+<ul>
+<li><strong>ProbPose heads train on different targets</strong>, so a model trained with <code>probpose_head: true</code> does not reproduce 0.4.0a5. <code>--probpose_threshold</code> removes fewer absent points with the new models.</li>
+<li><strong><code>--probpose_vis_threshold</code> and <code>--probpose_save_metadata</code> make a default save write SLP format 3.0</strong>, which SLEAP 1.x and sleap-io older than 0.10 can't open.</li>
+<li><strong>Warp training on more than 64 videos</strong> closes and reopens videos as it reads, and can be slower. It logs a warning.</li>
+<li><strong>The license file is now BSD-3-Clause (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="7057079632" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/974" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/974/hovercard" href="https://github.com/talmolab/sleap-nn/pull/974">#974</a>)</strong>, as the package metadata already said. <code>LICENSE</code> held the GPL-3.0 text that came with the repository template. The new <code>THIRD_PARTY_NOTICES.md</code> lists the code adapted from other projects.</li>
+</ul>
+<p><strong>Full Changelog</strong>: <a class="commit-link" href="https://github.com/talmolab/sleap-nn/compare/v0.4.0a5...v0.4.0a6"><tt>v0.4.0a5...v0.4.0a6</tt></a></p>
 <h2 id="v040a5"><a href="https://github.com/talmolab/sleap-nn/releases/tag/v0.4.0a5">v0.4.0a5</a><a class="headerlink" href="#v040a5" title="Permanent link">&para;</a></h2>
 <h2>Overview</h2>
 <p><code>sleap-nn</code> <code>v0.4.0a5</code> is the sixth pre-release of the 0.4.0 series. Tracking is much faster with the same tracks, and predictions with very large skeletons can be saved. It requires sleap-io 0.10.0a3.</p>

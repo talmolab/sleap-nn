@@ -10537,6 +10537,10 @@
 <div class="admonition tip">
 <p class="admonition-title">With caching, you can use <code>num_workers &gt; 0</code></p>
 </div>
+<div class="admonition note">
+<p class="admonition-title">Projects with many videos</p>
+<p>While it streams frames, each data loader worker keeps at most 32 videos open per dataset (64 with <code>crop_pipeline: warp</code>); training and validation count separately. A project with more videos closes and reopens them as it reads, which is slow. Set <code>max_open_videos</code> to change the limit; each open video can hold tens of MB, so raise it only with memory to spare. The cache options read each video once, one at a time, and keep none open afterwards.</p>
+</div>
 <hr />
 <h2 id="preprocessing">Preprocessing<a class="headerlink" href="#preprocessing" title="Permanent link">&para;</a></h2>
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nt">data_config</span><span class="p">:</span>
@@ -10790,6 +10794,12 @@ rotation, scale and translation together with one probability, use
 <td>int</td>
 <td><code>0</code></td>
 <td>Number of workers for parallel caching (0 = auto: min(4, cpu_count))</td>
+</tr>
+<tr>
+<td><code>max_open_videos</code></td>
+<td>int</td>
+<td><code>null</code></td>
+<td>Most videos each data loader worker keeps open per dataset while it streams frames (<code>torch_dataset</code>). <code>null</code> = 32, or 64 with <code>crop_pipeline: warp</code>. Saved in <code>training_config.yaml</code> only when set. See <a href="#data-pipeline">Data Pipeline</a></td>
 </tr>
 <tr>
 <td><code>use_augmentations_train</code></td>
