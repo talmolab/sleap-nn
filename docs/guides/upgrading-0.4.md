@@ -468,6 +468,24 @@ otherwise.
 - **Configs that use two new options do not work in 0.4.0a5:**
   `data_config.supervise_occluded_exclude_nodes` and
   `data_config.preprocessing.probpose_vis_ignore_files`. They are saved only when set.
+- **Training keeps few videos open from 0.4.0a7.** Training that reads frames from the
+  videos as it goes (no image cache) keeps at most 32 videos open per data loader
+  worker; the one read longest ago is closed and reopens on its next read. Filling the
+  memory or disk cache reads one video after the other and closes them all at the
+  end. 0.4.0a6 kept every video it read open, and could run out of memory on projects
+  with hundreds of videos. Samples do not change. Who: training without a cache on
+  more than 32 videos, which can be slower; a warning says so the first time a video
+  is closed, and suggests caching the images. `data_config.max_open_videos` changes
+  the limit, also the 64 of `crop_pipeline: warp`. It is saved only when set, and a
+  config that sets it does not work in 0.4.0a6.
+- **The boxes of a detector share one category per class from 0.4.0a7.** Up to
+  0.4.0a6, every predicted box had a `Category` object of its own, so predictions of
+  24,000 frames listed 24,000 categories of one name, and with sleap-io up to
+  0.10.0a4 the saved file stored as many. Who: Python code that counts
+  `labels.categories` of predictions, which now holds one per class, or that changes
+  the `category` object of one box, which the other boxes of that class now share.
+  Files written by older versions are not changed: sleap-io 0.10.0a5 or newer loads
+  them with each category once.
 
 ## Configs saved by other builds
 
