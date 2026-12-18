@@ -47,6 +47,33 @@ _HEAVY_FIELDS: Tuple[str, ...] = (
 )
 
 
+def shared_bbox_categories(
+    categories: Optional[List[Union[str, "sio.Category"]]],
+) -> Optional[List["sio.Category"]]:
+    """One ``sio.Category`` per class of a detector, in class order.
+
+    A box given its category as a string gets a ``sio.Category`` of its own, so a
+    run over N frames would make N objects for one class. Resolve the detector's
+    class names with this once per run and hand the result to every
+    :meth:`Outputs.to_labels` / :meth:`Outputs.to_bboxes` call, so that all the
+    boxes of a class share one object.
+
+    Args:
+        categories: Ordered class names, ``sio.Category`` objects (kept as they
+            are), or ``None``.
+
+    Returns:
+        A list with one ``sio.Category`` per entry, or ``None`` for ``None``.
+    """
+    if categories is None:
+        return None
+    import sleap_io as sio
+
+    return [
+        c if isinstance(c, sio.Category) else sio.Category(name=c) for c in categories
+    ]
+
+
 def _tensor_repr(name: str, value: Any) -> Optional[str]:
     """Compact field representation: shape + dtype, no tensor contents."""
     if value is None:
@@ -727,9 +754,14 @@ class Outputs:
         boxes: np.ndarray,
         scores: Optional[np.ndarray],
         classes: Optional[np.ndarray],
-        categories: Optional[List[str]] = None,
+        categories: Optional[List[Union[str, "sio.Category"]]] = None,
     ) -> Tuple[List["sio.PredictedBoundingBox"], List[int]]:
-        """Build ``PredictedBoundingBox`` objects + active slot indices from CPU numpy."""
+        """Build ``PredictedBoundingBox`` objects + active slot indices from CPU numpy.
+
+        The boxes of a class share one ``sio.Category``: the object given in
+        ``categories``, or one made here for a class given by name (see
+        :func:`shared_bbox_categories`).
+        """
         import sleap_io as sio
 
         from sleap_nn.config.model_config import DEFAULT_BBOX_CATEGORY
@@ -738,7 +770,10 @@ class Outputs:
             scores = np.ones((boxes.shape[0],), dtype=np.float32)
         if classes is None:
             classes = np.zeros((boxes.shape[0],), dtype=np.int64)
-        named = categories is not None and list(categories) != [DEFAULT_BBOX_CATEGORY]
+        categories = shared_bbox_categories(categories)
+        named = categories is not None and [c.name for c in categories] != [
+            DEFAULT_BBOX_CATEGORY
+        ]
         out: List["sio.PredictedBoundingBox"] = []
         slots = Outputs._bbox_slots(boxes, scores)
         for idx in slots:
@@ -763,7 +798,7 @@ class Outputs:
     def to_bboxes(
         self,
         batch_index: int = 0,
-        categories: Optional[List[str]] = None,
+        categories: Optional[List[Union[str, "sio.Category"]]] = None,
     ) -> list["sio.PredictedBoundingBox"]:
         """Convert one batch slot's boxes into ``sio.PredictedBoundingBox``es.
 
@@ -775,7 +810,10 @@ class Outputs:
 
         Args:
             batch_index: Which sample in the batch to convert.
-            categories: Ordered class names of the detector, or ``None``.
+            categories: The detector's classes in order, as names or as
+                ``sio.Category`` objects, or ``None``. Pass the objects from
+                :func:`shared_bbox_categories` to share one ``sio.Category`` per
+                class across calls; names give each call objects of its own.
         """
         if self.pred_bboxes is None:
             return []
@@ -881,7 +919,7 @@ class Outputs:
         mask_output: str = "mask",
         polygon_epsilon: float = 0.01,
         keep_empty_frames: bool = False,
-        bbox_categories: Optional[List[str]] = None,
+        bbox_categories: Optional[List[Union[str, "sio.Category"]]] = None,
     ) -> "sio.Labels":
         """Convert this ``Outputs`` to a ``sleap_io.Labels``.
 
@@ -922,9 +960,12 @@ class Outputs:
                 tracker sees every processed frame in order -- including
                 detection gaps -- matching the legacy pipeline's per-frame
                 ``tracker.track()`` cadence (#714).
-            bbox_categories: Ordered class names of a ``bbox_*`` detector, used to
-                give its ``PredictedBoundingBox``es a category (see
-                :meth:`to_bboxes`).
+            bbox_categories: The classes of a ``bbox_*`` detector in order, as
+                names or as ``sio.Category`` objects, used to give its
+                ``PredictedBoundingBox``es a category (see :meth:`to_bboxes`).
+                The boxes of a class share one ``sio.Category`` within this call;
+                pass the objects from :func:`shared_bbox_categories` to share
+                them across calls (one per batch) too.
 
         Returns:
             A ``sleap_io.Labels`` containing one ``LabeledFrame`` per batch
@@ -939,6 +980,8 @@ class Outputs:
         import sleap_io as sio
 
         videos = list(videos) if videos else [None]
+        # One `sio.Category` per detector class for every frame of this batch.
+        bbox_categories = shared_bbox_categories(bbox_categories)
         # Skeleton attached to emitted PredictedInstances and to Labels.skeletons.
         # ``collapse_skeleton`` (a 1-node 'centroid' skeleton) wins when a
         # standalone centroid model trained on a multi-node skeleton collapses.

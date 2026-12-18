@@ -35,7 +35,11 @@ import pytest
 import sleap_io as sio
 import torch
 
-from sleap_nn.inference.outputs import _HEAVY_FIELDS, Outputs
+from sleap_nn.inference.outputs import (
+    _HEAVY_FIELDS,
+    Outputs,
+    shared_bbox_categories,
+)
 from sleap_nn.inference.preprocess_info import PreprocInfo
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -557,6 +561,57 @@ def test_slots_match_the_per_slot_test(seed):
         assert (b.x1, b.y1, b.x2, b.y2) == tuple(map(float, boxes[i]))
         assert b.score == float(scores[i])
         assert (b.category.name if b.category else None) == ("x", "y", None)[i % 3]
+
+
+def test_boxes_of_a_class_share_one_category():
+    """Class names become one ``sio.Category`` per class, not one per box."""
+    boxes = np.array([[0.0, 0, 10, 10], [1, 1, 5, 5], [2, 2, 8, 8], [3, 3, 9, 9]])
+    classes = np.array([1, 0, 1, 1])
+
+    named, _ = Outputs._bboxes_from_numpy(boxes, None, classes, categories=["x", "y"])
+    assert [b.category.name for b in named] == ["y", "x", "y", "y"]
+    assert named[0].category is named[2].category is named[3].category
+    assert named[0].category is not named[1].category
+
+    # Objects from `shared_bbox_categories` are used as they are, so boxes built
+    # by separate calls (one per frame, one per batch) share them too.
+    shared = shared_bbox_categories(["x", "y"])
+    assert [type(c) for c in shared] == [sio.Category, sio.Category]
+    assert shared_bbox_categories(shared) == shared
+    assert shared_bbox_categories(None) is None
+    first, _ = Outputs._bboxes_from_numpy(boxes, None, classes, categories=shared)
+    second, _ = Outputs._bboxes_from_numpy(boxes, None, classes, categories=shared)
+    assert all(
+        b.category is shared[c] for b, c in zip(first + second, [1, 0, 1, 1] * 2)
+    )
+
+    # A single-class ``["object"]`` detector keeps its boxes uncategorized, given
+    # as a name or as an object.
+    for categories in (["object"], shared_bbox_categories(["object"])):
+        plain, _ = Outputs._bboxes_from_numpy(boxes, None, None, categories=categories)
+        assert all(b.category is None for b in plain)
+
+
+def test_to_labels_registers_one_category_per_class():
+    """A batch of several frames holds one category per class its boxes use."""
+    out = Outputs(
+        pred_bboxes=torch.tensor(
+            [
+                [[0.0, 0, 10, 10], [1.0, 1, 5, 5]],
+                [[2.0, 2, 8, 8], [float("nan")] * 4],
+                [[3.0, 3, 9, 9], [4.0, 4, 7, 7]],
+            ]
+        ),
+        pred_bbox_scores=torch.tensor([[0.7, 0.6], [0.5, float("nan")], [0.9, 0.8]]),
+        pred_bbox_classes=torch.tensor([[1, 1], [1, -1], [0, 1]]),
+    )
+
+    labels = out.to_labels(skeleton=None, bbox_categories=["mouse", "fly"])
+
+    boxes = [b for lf in labels for b in lf.bboxes]
+    assert [b.category.name for b in boxes] == ["fly", "fly", "fly", "mouse", "fly"]
+    assert sorted(c.name for c in labels.categories) == ["fly", "mouse"]
+    assert len({id(b.category) for b in boxes}) == 2
 
 
 def test_bbox_defaults_without_scores_and_classes():
