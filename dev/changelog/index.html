@@ -9806,6 +9806,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#v040a7" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v0.4.0a7
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#v040a6" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10175,6 +10186,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#v040a7" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        v0.4.0a7
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#v040a6" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -10500,6 +10522,33 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="v040a7"><a href="https://github.com/talmolab/sleap-nn/releases/tag/v0.4.0a7">v0.4.0a7</a><a class="headerlink" href="#v040a7" title="Permanent link">&para;</a></h2>
+<h2>Overview</h2>
+<p><code>sleap-nn</code> <code>v0.4.0a7</code> is the eighth pre-release of the 0.4.0 series. Training on projects with hundreds of videos no longer runs out of memory, and the predictions of a box detector hold one category per class instead of one per box.</p>
+<h2>Installation</h2>
+<p>Plain <code>pip install sleap-nn</code> keeps installing the stable 0.3 line. To get this pre-release:</p>
+<div class="highlight highlight-source-shell notranslate position-relative overflow-auto" data-snippet-clipboard-copy-content="# uv: name sleap-io's pre-release as well (0.10.0a3 or newer is required)
+uv tool install &quot;sleap-nn==0.4.0a7&quot; --with &quot;sleap-io&gt;=0.10.0a3&quot; --torch-backend auto
+
+# pip
+pip install &quot;sleap-nn==0.4.0a7&quot;"><pre><span class="pl-c"><span class="pl-c">#</span> uv: name sleap-io's pre-release as well (0.10.0a3 or newer is required)</span>
+uv tool install <span class="pl-s"><span class="pl-pds">"</span>sleap-nn==0.4.0a7<span class="pl-pds">"</span></span> --with <span class="pl-s"><span class="pl-pds">"</span>sleap-io&gt;=0.10.0a3<span class="pl-pds">"</span></span> --torch-backend auto
+
+<span class="pl-c"><span class="pl-c">#</span> pip</span>
+pip install <span class="pl-s"><span class="pl-pds">"</span>sleap-nn==0.4.0a7<span class="pl-pds">"</span></span></pre></div>
+<h2>Highlights</h2>
+<ul>
+<li><strong>Training on projects with many videos (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="7070718822" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/982" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/982/hovercard" href="https://github.com/talmolab/sleap-nn/pull/982">#982</a>).</strong> Training kept every video it read from open, each with a decoder of its own. Training that streams frames (no image cache) now keeps at most 32 videos open per data loader worker, and filling the memory or disk cache reads one video after the other and closes them all at the end. <code>data_config.max_open_videos</code> changes the limit. Samples do not change.</li>
+<li><strong>One category per class for predicted boxes (<a class="issue-link js-issue-link" data-error-text="Failed to load title" data-id="7106523253" data-permission-text="Title is private" data-url="https://github.com/talmolab/sleap-nn/issues/983" data-hovercard-type="pull_request" data-hovercard-url="/talmolab/sleap-nn/pull/983/hovercard" href="https://github.com/talmolab/sleap-nn/pull/983">#983</a>).</strong> Every box a detector predicted had a <code>Category</code> object of its own, so predictions of 24,000 frames listed 24,000 categories of one name, and files saved with sleap-io up to 0.10.0a4 stored as many. The boxes of a class now share one category.</li>
+</ul>
+<h2>Changes to note</h2>
+<p>Full list: <a href="https://nn.sleap.ai/v0.4.0a7/guides/upgrading-0.4/#between-04-pre-releases" rel="nofollow">Between 0.4 pre-releases</a>.</p>
+<ul>
+<li><strong>Training without an image cache on more than 32 videos</strong> closes and reopens videos as it reads, and can be slower. It logs a warning that suggests caching the images. A config that sets <code>data_config.max_open_videos</code> does not work in 0.4.0a6.</li>
+<li><strong><code>labels.categories</code> of a detector's predictions holds one category per class</strong>, and the boxes of a class share that object. Prediction files written by older versions are not changed; sleap-io 0.10.0a5 or newer loads them with each category once.</li>
+<li><strong>The lockfile uses sleap-io 0.10.0a5</strong> (was 0.10.0a3), so development environments and CI run on it. The minimum stays at 0.10.0a3.</li>
+</ul>
+<p><strong>Full Changelog</strong>: <a class="commit-link" href="https://github.com/talmolab/sleap-nn/compare/v0.4.0a6...v0.4.0a7"><tt>v0.4.0a6...v0.4.0a7</tt></a></p>
 <h2 id="v040a6"><a href="https://github.com/talmolab/sleap-nn/releases/tag/v0.4.0a6">v0.4.0a6</a><a class="headerlink" href="#v040a6" title="Permanent link">&para;</a></h2>
 <h2>Overview</h2>
 <p><code>sleap-nn</code> <code>v0.4.0a6</code> is the seventh pre-release of the 0.4.0 series. Predicting on projects with hundreds of videos no longer runs out of memory, bounding boxes can be tracked, and top-down models with a ProbPose head can report which points are occluded.</p>
