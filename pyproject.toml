@@ -148,6 +148,16 @@ sam = [
 sam3 = [
     "transformers>=5.0",
 ]
+# SAM3 through ONNX Runtime (`mask_backend="sam3-onnx"`): the ungated ONNX export
+# (`onnx-community/sam3-tracker-ONNX`, the files the SLEAP app runs in the
+# browser), so no Hugging Face sign-in. Downloaded on first use by
+# huggingface_hub. The weights are Meta's SAM 3 weights under the SAM License.
+# CUDA machines get onnxruntime-gpu (fp16 encoder); others the CPU build (int8).
+sam3-onnx = [
+    "onnxruntime>=1.20.0; sys_platform == 'darwin' or (sys_platform == 'linux' and platform_machine != 'x86_64') or (sys_platform == 'win32' and platform_machine != 'AMD64')",
+    "onnxruntime-gpu>=1.20.0; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')",
+    "huggingface_hub>=0.24",
+]
 # External pretrained image backbones (`model_config.backbone_config.pretrained`).
 # Reuses HuggingFace `transformers` `AutoBackbone`/`*Backbone` encoders (ConvNeXtV2,
 # ResNet, Swinv2, DINOv2, ...) as sleap-nn backbones. Lazy: imported only when a

@@ -32,9 +32,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Sequence, Union
 
-from sleap_nn.inference.sam.backends import MaskBackend, Sam3Backend, SamBackend
+from sleap_nn.inference.sam.backends import (
+    SAM3_ONNX_REPO,
+    MaskBackend,
+    Sam3Backend,
+    Sam3OnnxBackend,
+    SamBackend,
+)
 from sleap_nn.inference.sam.mask_layer import SamSegmentationLayer
-from sleap_nn.inference.sam.prompts import PROMPT_MODES, SamPrompt
+from sleap_nn.inference.sam.prompts import FILE_BOXES_MODE, PROMPT_MODES, SamPrompt
 from sleap_nn.inference.sam.reconciliation import (
     IDReconciler,
     MaskAssignment,
@@ -57,9 +63,12 @@ __all__ = [
     "MaskBackend",
     "SamBackend",
     "Sam3Backend",
+    "Sam3OnnxBackend",
+    "SAM3_ONNX_REPO",
     "SamSegmentationLayer",
     "SamPrompt",
     "PROMPT_MODES",
+    "FILE_BOXES_MODE",
     "MASK_BACKENDS",
     "get_mask_backend",
     "run_sam_segmentation",
@@ -82,7 +91,7 @@ __all__ = [
 ]
 
 #: Registered explicit ``mask_backend`` names (PLAN L2 — no default).
-MASK_BACKENDS = ("sam", "sam3")
+MASK_BACKENDS = ("sam", "sam3", "sam3-onnx")
 
 
 def get_mask_backend(
@@ -104,7 +113,10 @@ def get_mask_backend(
         sam_checkpoint: Path to the SAM1 checkpoint (required for ``"sam"``).
         sam_model_type: SAM1 model registry key.
         sam3_model_id: Hugging Face model id for the SAM3 path (gated; the
-            ``sleap_nn[sam3]`` extra). Used only for ``"sam3"``.
+            ``sleap_nn[sam3]`` extra). For ``"sam3-onnx"`` (the ungated ONNX
+            export, the ``sleap_nn[sam3-onnx]`` extra; no sign-in) its default is
+            replaced by :data:`~.backends.SAM3_ONNX_REPO`; any other value (a repo
+            id or a local directory) is used as given.
         device: Torch device for the model.
         **kwargs: Forwarded to the backend constructor (e.g. ``clahe``).
 
@@ -134,6 +146,18 @@ def get_mask_backend(
             model_id=sam3_model_id,
             device=device,
             **kwargs,
+        )
+    if name == "sam3-onnx":
+        # The ungated ONNX export (no Hugging Face sign-in). ``sam3_model_id``'s
+        # default names the gated torch repo, so it only overrides the ONNX repo
+        # when set to something else (another repo id, or a local directory).
+        model_id = (
+            SAM3_ONNX_REPO
+            if sam3_model_id in (None, "", "facebook/sam3")
+            else sam3_model_id
+        )
+        return Sam3OnnxBackend.from_pretrained(
+            model_id=model_id, device=device, **kwargs
         )
     raise ValueError(
         f"Unknown mask_backend {mask_backend!r}; expected one of {MASK_BACKENDS}."
@@ -291,7 +315,9 @@ def run_sam_segmentation(
 
     new_lfs = []
     for lf in source_lfs:
-        frame_masks = layer.masks_for_frame(lf.image, lf.instances)
+        frame_masks = layer.masks_for_frame(
+            lf.image, lf.instances, getattr(lf, "bboxes", ())
+        )
         # Always emit the frame for review continuity (§3.5b): when SAM yields no
         # mask, keep the frame (video/frame_idx/instances unchanged) with an empty
         # ``masks=[]`` rather than dropping it — the poses must survive for

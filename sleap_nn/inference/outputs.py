@@ -745,6 +745,9 @@ class Outputs:
                     instance=inst.get("instance"),
                     track=inst.get("track"),
                     tracking_score=inst.get("tracking_score"),
+                    name=inst.get("name", ""),
+                    category=inst.get("category", ""),
+                    source=inst.get("source", ""),
                 )
             )
         return out
