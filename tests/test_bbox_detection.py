@@ -1263,6 +1263,52 @@ def test_predictor_fits_detector_frames_on_cpu(tmp_path, monkeypatch):
         np.testing.assert_allclose(xa, xb, atol=1e-3)
 
 
+def test_predictor_shares_one_category_per_class(tmp_path, monkeypatch):
+    """The boxes of a class share one ``sio.Category``, whatever their batch.
+
+    A category per box is a category per frame in the saved file: predictions of
+    24k frames used to hold 24k categories of one name.
+    """
+    from sleap_nn.inference.predictor import Predictor
+    from sleap_nn.inference.writer import IncrementalLabelsWriter
+
+    layer = _tiny_ssd_layer()
+    monkeypatch.setattr(layer.decoder, "categories", ["mouse"])
+    labels, _ = _png_labels(tmp_path, [(128, 128)] * 3)
+    predictor = Predictor(layer=layer, batch_size=1)  # One batch per frame.
+
+    categories = predictor._bbox_categories()
+    assert [(type(c), c.name) for c in categories] == [(sio.Category, "mouse")]
+
+    pred = predictor.predict(labels)
+    boxes = [b for lf in pred for b in lf.bboxes]
+    assert len({id(lf) for lf in pred if lf.bboxes}) == 3
+    assert {b.category.name for b in boxes} == {"mouse"}
+    assert len({id(b.category) for b in boxes}) == 1
+    assert [c.name for c in pred.categories] == ["mouse"]
+    # Another run has objects of its own.
+    assert predictor.predict(labels).categories[0] is not pred.categories[0]
+
+    # The streaming writer resolves names once, for every batch it writes.
+    outputs = predictor.predict(labels, make_labels=False)
+    assert len(outputs) == 3
+    out = tmp_path / "pred.slp"
+    with IncrementalLabelsWriter(
+        path=out.as_posix(), skeleton=None, bbox_categories=["mouse"]
+    ) as writer:
+        for batch in outputs:
+            writer.write(batch)
+        written = [b for lf in writer._buffer for b in lf.bboxes]
+        assert len(written) == len(boxes)
+        assert all(b.category is writer.bbox_categories[0] for b in written)
+    assert [c.name for c in sio.load_slp(out.as_posix()).categories] == ["mouse"]
+
+    predictor.predict_to_file(labels, (tmp_path / "streamed.slp").as_posix())
+    streamed = sio.load_slp((tmp_path / "streamed.slp").as_posix())
+    assert [c.name for c in streamed.categories] == ["mouse"]
+    assert len(streamed.bboxes) == len(boxes)
+
+
 def test_frame_fit_only_for_whole_frame_detectors_with_fixed_size():
     """No ``FrameFit`` without a fixed input size or for a non-detector layer."""
     from sleap_nn.inference.predictor import Predictor

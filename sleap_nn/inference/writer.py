@@ -31,6 +31,8 @@ from typing import Any, List, Optional
 
 import attrs
 
+from sleap_nn.inference.outputs import shared_bbox_categories
+
 
 @attrs.define
 class IncrementalLabelsWriter:
@@ -81,7 +83,12 @@ class IncrementalLabelsWriter:
     # matches the in-memory ``predict()`` output (mask / polygon ROI / both).
     mask_output: str = "mask"
     polygon_epsilon: float = 0.01
-    bbox_categories: Optional[List[str]] = None
+    # The classes of a ``bbox_*`` detector, as names or ``sio.Category`` objects.
+    # Resolved once here to one ``sio.Category`` per class, shared by the boxes of
+    # every batch written, so the file holds one category per class.
+    bbox_categories: Optional[List[Any]] = attrs.field(
+        default=None, converter=shared_bbox_categories
+    )
     save_options: Optional[dict] = attrs.field(default=None)
 
     @save_options.validator

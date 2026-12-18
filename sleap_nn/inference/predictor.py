@@ -4873,6 +4873,8 @@ class Predictor:
         pkg = self._resolve_centroid_packaging()
         tracks = self._multiclass_tracks()
         identities = self._multiclass_identities()
+        # One `sio.Category` per detector class, shared by every batch below.
+        bbox_categories = self._bbox_categories()
         videos = list(videos) if videos else [None]
         # When a standalone centroid model collapses to a 1-node 'centroid'
         # skeleton, that is the skeleton attached to emitted instances and to
@@ -4902,7 +4904,7 @@ class Predictor:
                 mask_output=mask_output,
                 polygon_epsilon=polygon_epsilon,
                 keep_empty_frames=keep_empty_frames,
-                bbox_categories=self._bbox_categories(),
+                bbox_categories=bbox_categories,
             )
             all_lf.extend(sub.labeled_frames)
             for trk in sub.tracks:
@@ -5053,18 +5055,27 @@ class Predictor:
         """
         return isinstance(self.layer, BBoxLayer)
 
-    def _bbox_categories(self) -> Optional[List[str]]:
-        """The detector's ordered class names (``None`` without a detector).
+    def _bbox_categories(self) -> Optional[List["sio.Category"]]:
+        """One ``sio.Category`` per detector class, in order (``None``: no detector).
 
         A box-seeded top-down layer packages its stage-1 detections too, so its
-        detector's names apply to them.
+        detector's classes apply to them.
+
+        Every call makes new objects, like `_multiclass_identities`: call it once
+        per run and pass the result to every batch's ``to_labels``, so that all
+        the boxes of a class share one ``sio.Category`` and the saved file holds
+        one category per class.
         """
+        from sleap_nn.inference.outputs import shared_bbox_categories
+
+        names = None
         if self._is_bbox_layer():
-            return self.layer.categories
-        stage_1 = getattr(self.layer, "centroid_layer", None)
-        if isinstance(stage_1, BBoxStageLayer) and not stage_1.use_gt_boxes:
-            return stage_1.categories
-        return None
+            names = self.layer.categories
+        else:
+            stage_1 = getattr(self.layer, "centroid_layer", None)
+            if isinstance(stage_1, BBoxStageLayer) and not stage_1.use_gt_boxes:
+                names = stage_1.categories
+        return shared_bbox_categories(names)
 
     def _is_embedding_layer(self) -> bool:
         """``True`` iff ``layer`` is an appearance-embedding (re-ID) layer.
