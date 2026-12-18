@@ -4282,7 +4282,7 @@ wheels = [
 
 [[package]]
 name = "sleap-io"
-version = "0.10.0a3"
+version = "0.10.0a5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -4307,9 +4307,9 @@ dependencies = [
     { name = "tifffile" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/95/8f/8182fbcd4bd776fcaef66ca36d9052262c38b08f6752c3b7c85f20bbea6a/sleap_io-0.10.0a3.tar.gz", hash = "sha256:4e4831796f14a72ea5598745da08a9ee0d4dff90eb07941e128edba25625dbb7", size = 1500718, upload-time = "2026-12-10T23:01:50.308Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1c/e6/580894590d223f4b5f4c7c4a1f81841f1bc832154d5fc8e12496361fc2b6/sleap_io-0.10.0a5.tar.gz", hash = "sha256:424cae37bf3460dba1b03c0ae4d73f4097195c7e0d803b61072f909d42bfd284", size = 1543592, upload-time = "2026-12-18T15:43:29.774Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/52/5b/08a57c49906f76e99729b273b996ea6754370f4eadc8324e08608dc752c7/sleap_io-0.10.0a3-py3-none-any.whl", hash = "sha256:1656419e12953632fd1bcb4330aa482f597db487c565ef8a8cd828f8d2c4b09c", size = 1577035, upload-time = "2026-12-10T23:01:48.778Z" },
+    { url = "https://files.pythonhosted.org/packages/43/86/602a1c0ae014bbc215abe98f50d91ca75e9f16e71b13748b29e8717cdf56/sleap_io-0.10.0a5-py3-none-any.whl", hash = "sha256:18aece989069b03bec02a07aaa719dc7cb7073f0a789440a26385626f2ea57fc", size = 1620002, upload-time = "2026-12-18T15:43:28.095Z" },
 ]
 
 [package.optional-dependencies]
