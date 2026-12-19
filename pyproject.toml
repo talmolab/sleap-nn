@@ -95,8 +95,15 @@ dependencies = [
 ]
 dynamic = ["version", "readme"]
 
-[tool.setuptools]
-packages = ["sleap_nn"]
+# Discover every subpackage explicitly. Listing only "sleap_nn" worked only when a
+# .git directory was present (setuptools-scm's file finder then added every tracked
+# file); a wheel built from a GitHub source archive shipped just the top-level
+# modules, and `import sleap_nn` failed on `sleap_nn.data`.
+[tool.setuptools.packages.find]
+include = ["sleap_nn*"]
+
+[tool.setuptools.package-data]
+"sleap_nn.config_generator.tui" = ["styles/*.tcss"]
 
 [tool.setuptools.dynamic]
 version = { attr = "sleap_nn.__version__" }
