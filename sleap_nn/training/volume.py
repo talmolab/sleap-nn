@@ -80,7 +80,7 @@ def default_passes(center_nodes: Sequence[str], anchor_part: Optional[str]) -> i
 
     The study's rule. The second pass re-centres the cube (and the crops) on the first
     pass's centre. It helped whenever the cube was centred on other nodes than the 2D
-    model's anchor (SLAP -10 %, Ivan's rig -3 %, MultiCam_18 -1 to -9 %, the May 6 hand
+    model's anchor (SLAP -10 %, a 5-camera rig -3 %, MultiCam_18 -1 to -9 %, the May 6 hand
     labels -3 to -7 %), and did nothing or lost when they were the same node
     (DoublePoke's Trunk: the anchor's map only repeats the crop centre).
     """
