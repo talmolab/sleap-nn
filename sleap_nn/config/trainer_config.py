@@ -1432,7 +1432,7 @@ class TrainerConfig:
         ckpt_dir: (str) Directory path where the `<run_name>` folder is created. **Default**: `"."` (the working dir)
         run_name: (str) Name of the current run. The ckpts will be created in `<ckpt_dir>/<run_name>`. If `None`, a run name is generated with `<timestamp>_<head_name>`. *Default*: `None`.
         resume_ckpt_path: (str) Path to `.ckpt` file from which training is resumed. *Default*: `None`.
-        reseed_on_resume: (bool) When training resumes from `resume_ckpt_path`, seed `random`, numpy and torch with `seed + current_epoch` before the first resumed epoch. Without it a resumed run is seeded with `seed` again, so on one device (without `balanced_sampler`) its first epoch repeats the original run's first epoch: the same order and the same augmentation draws. Off by default, so a resumed run trains as in earlier releases. *Default*: `False`.
+        reseed_on_resume: (bool) When training resumes from `resume_ckpt_path`, seed `random`, numpy and torch with `seed + current_epoch` before the first resumed epoch. Without it a resumed run is seeded with `seed` again, so on one device without an epoch-aware sampler its first epoch repeats the original run's first epoch: the same order and the same augmentation draws. The embedding sampler uses the epoch and rank to choose batches independently of this flag. *Default*: `False`.
         wandb: (Only if use_wandb is True, else skip this)
         optimizer_name: (str) Optimizer to be used. One of ["Adam", "AdamW", "SPDAdamW"] (``SPDAdamW``: AdamW with Selective Projection Decay of a ``pretrained`` encoder toward its pretrained weights, see ``optimizer.spd_lambda``). *Default*: `"Adam"`.
         optimizer: create an optimizer configuration

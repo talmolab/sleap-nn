@@ -152,6 +152,47 @@ def test_epoch_length_counts_pk_batches(
     assert loader.batch_sampler.samples_per_batch == P * K
 
 
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_embedding_batches_continue_on_resume(
+    tracked_slp, tmp_path, monkeypatch, num_workers
+):
+    """A resume must deliver the same crops as uninterrupted training."""
+    from sleap_nn.training.lightning_modules import EmbeddingLightningModule
+
+    batches = {}
+
+    def record(self, batch, batch_idx):
+        batches.setdefault(self.current_epoch, []).append(batch["item_id"].tolist())
+
+    monkeypatch.setattr(EmbeddingLightningModule, "on_train_batch_start", record)
+
+    def train(name, epochs, resume=None):
+        batches.clear()
+        cfg = _config(
+            tracked_slp,
+            tmp_path,
+            name,
+            **{
+                # Workers must not inherit an open video decoder.
+                "data_config.data_pipeline_fw": "torch_dataset_cache_img_memory",
+                "trainer_config.max_epochs": epochs,
+                "trainer_config.train_steps_per_epoch": 3,
+                "trainer_config.train_data_loader.num_workers": num_workers,
+                "trainer_config.model_ckpt.save_last": True,
+                "trainer_config.resume_ckpt_path": resume,
+            },
+        )
+        ModelTrainer.get_model_trainer_from_config(cfg).train()
+        return batches.copy()
+
+    full = train("full", 4)
+    first = train("first", 2)
+    resumed = train("resumed", 4, (tmp_path / "first" / "last.ckpt").as_posix())
+    assert first == {0: full[0], 1: full[1]}
+    assert resumed == {2: full[2], 3: full[3]}
+    assert resumed[2] != first[0]
+
+
 def test_early_stopping_waits_for_evals_and_last_ckpt_is_final(tracked_slp, tmp_path):
     """Patience counts evaluations; `last.ckpt` is the last epoch (FINDINGS #4, T3).
 
