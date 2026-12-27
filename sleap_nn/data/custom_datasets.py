@@ -5778,12 +5778,10 @@ class GroupAwareBatchSampler(torch.utils.data.Sampler):
     ):
         """Initialize the sampler from the dataset's per-crop arrays.
 
-        Under multi-GPU (DDP) training, ``rank`` / ``world_size`` make each replica
-        draw a DIFFERENT batch stream (the RNG is seeded per ``(seed, rank)``). With the
-        per-replica ``batches_per_epoch``, the replicas process distinct batches whose
-        gradients are all-reduced — a genuinely larger effective batch instead of every
-        rank recomputing the identical batch. ``rank=0`` / ``world_size=1`` reproduces
-        the single-GPU stream exactly.
+        Each replica draws its own batches from the full dataset. Rank zero
+        draws the same batches regardless of ``world_size``. Training calls
+        ``set_epoch`` before each epoch so resuming does not require replaying
+        previous draws.
         """
         if kind not in EMBEDDING_SAMPLER_KINDS:
             raise ValueError(
@@ -5798,10 +5796,8 @@ class GroupAwareBatchSampler(torch.utils.data.Sampler):
         self.K = K
         self.rank = int(rank)
         self.world_size = int(world_size)
-        # Per-rank stream: offsetting the seed by the rank gives each replica an
-        # independent batch sequence (SeedSequence decorrelates adjacent seeds), while
-        # rank 0 reproduces the single-GPU stream (seed + 0 == seed) byte-for-byte.
-        self.rng = np.random.default_rng(seed + self.rank)
+        self.seed = seed
+        self.set_epoch(0)
         n = len(self.group_ids)
         self.all_idx = np.arange(n)
 
@@ -5826,6 +5822,17 @@ class GroupAwareBatchSampler(torch.utils.data.Sampler):
 
         self.batches_per_epoch = batches_per_epoch or max(
             1, int(np.ceil(n / self.samples_per_batch))
+        )
+
+    def set_epoch(self, epoch: int) -> None:
+        """Start this rank's batch stream for an epoch, including after resume."""
+        # Preserve epoch zero's seed. For later epochs, keep rank and epoch
+        # separate so adjacent ranks do not replay each other's batches.
+        self.epoch = int(epoch)
+        self.rng = np.random.default_rng(
+            self.seed + self.rank
+            if self.epoch == 0
+            else (self.seed, self.rank, self.epoch)
         )
 
     @property
@@ -5893,6 +5900,14 @@ class GroupAwareBatchSampler(torch.utils.data.Sampler):
                 yield self._random_batch()
             else:
                 raise ValueError(f"Unknown sampler kind: {self.kind}")
+
+
+class _EmbeddingDataLoader(DataLoader):
+    """Defer worker prefetch until the training loop requests its first batch."""
+
+    def __iter__(self):
+        """Let Lightning set the resumed epoch before any indices are drawn."""
+        yield from super().__iter__()
 
 
 class BottomUpSegmentationDataset(BaseDataset):
@@ -10526,22 +10541,18 @@ def get_train_val_dataloaders(
             train_dataset,
             config,
             batches_per_epoch=max(1, round(train_steps_per_epoch / trainer_devices)),
-            # DDP: each rank draws an INDEPENDENT (seed + rank) batch stream of the same
+            # DDP: each rank draws an independent batch stream of the same
             # length over the full dataset — not a partition — so the all-reduced gradient
             # aggregates roughly world_size x P x K decorrelated crops per step.
             rank=rank if rank is not None else 0,
             world_size=trainer_devices,
         )
-        # Use a plain DataLoader (NOT InfiniteDataLoader): the GroupAwareBatchSampler
-        # is already epoch-bounded (yields `batches_per_epoch` batches per __iter__,
-        # re-randomized each epoch via its rng), so the infinite-recycling wrapper is
-        # unnecessary. An earlier InfiniteDataLoader that built its worker iterator
-        # eagerly deadlocked here under Lightning with num_workers>0; the plain
-        # loader iterates with workers correctly (so heavy CPU/skia aug can be
-        # parallelized).
+        # The batch sampler already yields exactly one epoch. Lightning creates
+        # the first iterator before on_train_epoch_start, so delay prefetch
+        # until the sampler has the restored epoch.
         train_nw = config.trainer_config.train_data_loader.num_workers
         val_nw = config.trainer_config.val_data_loader.num_workers
-        train_data_loader = DataLoader(
+        train_data_loader = _EmbeddingDataLoader(
             dataset=train_dataset,
             batch_sampler=batch_sampler,
             num_workers=train_nw,

@@ -6227,6 +6227,14 @@ class EmbeddingLightningModule(LightningModel):
             # convnext/swint -- see `EmbeddingHeadConfig.freeze_backbone`.
             self.model.backbone.freeze_encoder()
 
+    def on_train_epoch_start(self):
+        """Start the embedding sampler at the current epoch on every rank."""
+        super().on_train_epoch_start()
+        # Lightning calls set_epoch on index samplers, not the batch sampler.
+        sampler = getattr(self.trainer.train_dataloader, "batch_sampler", None)
+        if hasattr(sampler, "set_epoch"):
+            sampler.set_epoch(self.current_epoch)
+
     # ---- objective helpers ----
     def _project(self, e: torch.Tensor) -> torch.Tensor:
         if self.projection is None:
